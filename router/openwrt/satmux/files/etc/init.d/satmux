@@ -1,0 +1,87 @@
+#!/bin/sh /etc/rc.common
+# satmux router service: the client with transparent TCP for the listed LAN networks, carriers bonded
+# over the uplinks that are up. Mode "stealth" stops satmux (AmneziaWG carries everything instead).
+USE_PROCD=1
+EXTRA_COMMANDS="lan_devices"
+EXTRA_HELP="	lan_devices	print the LAN devices whose TCP goes through satmux"
+START=95
+STOP=10
+
+PROG=/usr/share/satmux/satmux.py
+NFT_TABLE=satmux_router
+
+uplink_devices() {
+	# uci interface names -> Linux devices that are up (e.g. wwan -> phy0-sta0)
+	. /lib/functions/network.sh
+	local devs="" iface dev
+	for iface in $(uci -q get satmux.main.uplink); do
+		network_get_device dev "$iface" || continue
+		[ -n "$dev" ] && [ "$(cat /sys/class/net/$dev/operstate 2>/dev/null)" != down ] && devs="${devs:+$devs,}$dev"
+	done
+	echo "$devs"
+}
+
+lan_devices() {
+	. /lib/functions/network.sh
+	local sec net dev out=""
+	for sec in $(uci -q show satmux | sed -n "s/^satmux\.\([^.=]*\)=lan$/\1/p"); do
+		net=$(uci -q get "satmux.$sec.network") || continue
+		network_get_device dev "$net" && out="$out $dev"
+	done
+	echo "$out"
+}
+
+nft_apply() {
+	local port="$1" devs="$2" set=""
+	for d in $devs; do set="${set:+$set, }\"$d\""; done
+	[ -n "$set" ] || return 0
+	nft -f - <<NFT
+table inet $NFT_TABLE
+delete table inet $NFT_TABLE
+table inet $NFT_TABLE {
+	set private4 { type ipv4_addr; flags interval; elements = { 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 100.64.0.0/10, 169.254.0.0/16, 127.0.0.0/8 } }
+	chain prerouting {
+		type nat hook prerouting priority dstnat; policy accept;
+		# LAN TCP to the internet -> satmux (0-RTT streams); the router and private ranges go direct
+		# (login mode marks packets 0x5a01: those leave through one uplink directly, see login.sh)
+		iifname { $set } ip daddr != @private4 meta mark != 0x5a01 meta l4proto tcp redirect to :$port
+		# QUIC cannot ride stream mode: refuse it so browsers fall back to TCP at once
+		iifname { $set } ip daddr != @private4 meta mark != 0x5a01 udp dport 443 reject
+	}
+}
+NFT
+}
+
+nft_clear() { nft delete table inet "$NFT_TABLE" 2>/dev/null || true; }
+
+start_service() {
+	config_load satmux
+	local mode profile_file port carriers profile uplinks
+	config_get mode main mode satmux
+	config_get profile_file main profile_file /etc/satmux/profile
+	config_get port main transparent_port 18082
+	config_get carriers main carriers 12
+	nft_clear
+	[ "$mode" = satmux ] || { logger -t satmux "mode $mode: satmux not started"; return 0; }
+	[ -s "$profile_file" ] || { logger -t satmux "no profile in $profile_file"; return 0; }
+	profile=$(cat "$profile_file")
+	uplinks=$(uplink_devices)
+	nft_apply "$port" "$(lan_devices)"
+	procd_open_instance
+	procd_set_param command python3 "$PROG" client --profile "$profile" --carriers "$carriers" \
+		--transparent-port "$port" --listen 127.0.0.1 --socks-port 1080 --http-port 18080 --fast-port 18081 --gh-sock "" \
+		--status-file /tmp/satmux-status.json
+	[ -n "$uplinks" ] && procd_append_param command --bind-iface "$uplinks"
+	procd_set_param respawn 3600 5 0
+	procd_set_param stdout 1
+	procd_set_param stderr 1
+	procd_close_instance
+}
+
+stop_service() { nft_clear; }
+
+service_triggers() {
+	procd_add_reload_trigger satmux
+	# an uplink coming or going changes the bonding set
+	for iface in $(uci -q get satmux.main.uplink); do procd_add_interface_trigger "interface.*" "$iface" /etc/init.d/satmux restart; done
+}

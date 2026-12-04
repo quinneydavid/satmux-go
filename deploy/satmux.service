@@ -1,0 +1,45 @@
+[Unit]
+Description=satmux ground relay
+Documentation=https://github.com/Th0rgal/satmux
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+EnvironmentFile=-/etc/default/satmux
+ExecStart=/usr/bin/python3 /opt/satmux/satmux.py server --state-dir /var/lib/satmux --keyring /var/lib/satmux/keyring.txt --health-port 8445 $SATMUX_ARGS
+ExecReload=/bin/kill -HUP $MAINPID
+Restart=always
+RestartSec=2
+StateDirectory=satmux
+StateDirectoryMode=0700
+# Root only for the TUN device, forwarding and NAT setup; everything else is locked down.
+CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW CAP_NET_BIND_SERVICE
+NoNewPrivileges=yes
+ProtectSystem=strict
+ReadWritePaths=/var/lib/satmux /proc/sys/net
+ProtectHome=yes
+PrivateTmp=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+# Only the TUN device; no other device nodes.
+DevicePolicy=closed
+DeviceAllow=/dev/net/tun rw
+# Sockets: IP, local (systemd/journal) and netlink (ip, iptables-nft).
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
+RestrictNamespaces=yes
+RestrictRealtime=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectKernelLogs=yes
+ProtectProc=invisible
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+UMask=0077
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target

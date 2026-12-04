@@ -1,0 +1,224 @@
+{
+ "minutes": 5,
+ "window": {
+  "wire_up": 60000,
+  "wire_down": 320000,
+  "payload_up": 20000,
+  "payload_down": 106588,
+  "dwire_up": 8000,
+  "dwire_down": 38665,
+  "opens": 1,
+  "fetches": 0,
+  "redirects": 0,
+  "rtt_saved": 15,
+  "tun_bytes_up": 50000,
+  "tun_bytes_down": 204867,
+  "tun_packets_up": 10,
+  "tun_packets_down": 297,
+  "drops": 3,
+  "denied": 0,
+  "handshakes": 26,
+  "auth_failures": 0,
+  "rtt_p50": 620.0,
+  "rtt_p90": 760.0,
+  "connect_p50": 23.8,
+  "connect_p90": 23.8
+ },
+ "series": {
+  "t": [
+   1767225360,
+   1767225420,
+   1767225480,
+   1767225540,
+   1767225600
+  ],
+  "payload": [
+   0,
+   120000,
+   6588,
+   0,
+   0
+  ],
+  "wire": [
+   0,
+   40000,
+   6665,
+   0,
+   0
+  ],
+  "rtt_p50": [
+   null,
+   612.5,
+   640.0,
+   null,
+   598.1
+  ],
+  "rtt_p90": [
+   null,
+   700.0,
+   810.2,
+   null,
+   650.0
+  ],
+  "opens": [
+   0,
+   12,
+   1,
+   0,
+   0
+  ],
+  "fetches": [
+   0,
+   2,
+   0,
+   0,
+   0
+  ],
+  "tun_bytes": [
+   0,
+   0,
+   78,
+   4539,
+   250000
+  ]
+ },
+ "keys": {
+  "phone": {
+   "wire_up": 5507,
+   "wire_down": 10586,
+   "payload_up": 1929,
+   "payload_down": 4659,
+   "dwire_up": 1978,
+   "dwire_down": 4687,
+   "opens": 1,
+   "fetches": 0,
+   "tun_bytes_up": 1799,
+   "tun_bytes_down": 2818,
+   "rtt_saved": 2,
+   "last_seen": 1767225600
+  },
+  "work_laptop": {
+   "wire_up": 5507,
+   "wire_down": 10586,
+   "payload_up": 1929,
+   "payload_down": 4659,
+   "dwire_up": 1978,
+   "dwire_down": 4687,
+   "opens": 1,
+   "fetches": 0,
+   "tun_bytes_up": 1799,
+   "tun_bytes_down": 2818,
+   "rtt_saved": 2,
+   "last_seen": 1767225420
+  }
+ },
+ "totals": {
+  "wire_up": 60000,
+  "wire_down": 320000,
+  "payload_up": 20000,
+  "payload_down": 106588,
+  "dwire_up": 8000,
+  "dwire_down": 38665,
+  "opens": 1,
+  "fetches": 0,
+  "redirects": 0,
+  "rtt_saved": 15,
+  "tun_bytes_up": 50000,
+  "tun_bytes_down": 204867,
+  "tun_packets_up": 10,
+  "tun_packets_down": 297,
+  "drops": 3,
+  "denied": 0,
+  "handshakes": 26,
+  "auth_failures": 0
+ },
+ "first_start": 1767225000,
+ "server": "satmux/0.2.0",
+ "uptime": 600,
+ "now": 1767225600,
+ "carriers": [
+  {
+   "id": 1,
+   "key": "phone",
+   "peer": "198.51.100.7",
+   "version": 4,
+   "age": 240,
+   "rtt_ms": 601.0,
+   "streams": 0,
+   "packet": true,
+   "tx": 120000,
+   "rx": 480000
+  },
+  {
+   "id": 2,
+   "key": "phone",
+   "peer": "198.51.100.7",
+   "version": 4,
+   "age": 240,
+   "rtt_ms": 602.0,
+   "streams": 0,
+   "packet": true,
+   "tx": 120000,
+   "rx": 480000
+  }
+ ],
+ "sessions": 1,
+ "tun_sessions": 1,
+ "keys_active": [
+  "phone",
+  "work_laptop"
+ ],
+ "places": {
+  "relay": {
+   "ip": "203.0.113.10",
+   "city": "Singapore",
+   "region": "Singapore",
+   "country": "SG",
+   "org": "AS64500 Example Hosting",
+   "loc": [
+    1.29,
+    103.85
+   ]
+  },
+  "exits": [
+   {
+    "ip": "198.51.100.7",
+    "carriers": 6,
+    "first_seen": 1767225360,
+    "last_seen": 1767225600,
+    "rtt_p50": 620.0,
+    "geo": {
+     "ip": "198.51.100.7",
+     "city": "Frankfurt am Main",
+     "region": "Hesse",
+     "country": "DE",
+     "org": "AS64501 Example Satellite",
+     "loc": [
+      50.11,
+      8.68
+     ]
+    },
+    "ground_ms": 143.2,
+    "method": "distance estimate",
+    "distance_km": 10229,
+    "verdict": "far"
+   },
+   {
+    "ip": "192.0.2.44",
+    "carriers": 1,
+    "first_seen": 1767225360,
+    "last_seen": 1767225360,
+    "rtt_p50": null,
+    "geo": null,
+    "ground_ms": null,
+    "method": null,
+    "verdict": null
+   }
+  ],
+  "lookups": true
+ },
+ "features": {
+  "tun": true,
+  "legacy": false
+ }
+}

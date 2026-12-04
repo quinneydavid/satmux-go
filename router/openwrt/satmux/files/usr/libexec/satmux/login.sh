@@ -1,0 +1,65 @@
+#!/bin/sh
+# "Log in" for one cabin uplink: for a few minutes, web traffic from the LAN skips satmux and leaves
+# through that uplink only, so the airline's login page sees (and ties the purchase to) that uplink's
+# Wi-Fi address. Then everything goes back through satmux.
+#
+#   login.sh <uci-interface> [minutes]        start (default 5 minutes)
+#   login.sh --dev <dev> --gw <ip> [minutes]   the same with the device and gateway given (lab, tests)
+#   login.sh --stop                            end it now
+#   login.sh --status                          "<dev> <seconds left>" or nothing
+set -eu
+STATE=/tmp/satmux-login
+MARK=0x5a01
+TABLE=201
+NFT_TABLE=satmux_login
+
+stop() {
+	nft delete table inet "$NFT_TABLE" 2>/dev/null || true
+	ip rule del fwmark "$MARK" table "$TABLE" 2>/dev/null || true
+	ip route flush table "$TABLE" 2>/dev/null || true
+	rm -f "$STATE"
+}
+
+case "${1:-}" in
+	--stop) stop; exit 0 ;;
+	--status)
+		[ -f "$STATE" ] || exit 0
+		read -r dev until < "$STATE"
+		left=$((until - $(date +%s)))
+		if [ "$left" -gt 0 ]; then echo "$dev $left"; else stop; fi
+		exit 0 ;;
+	--dev) dev="$2"; gw="$4"; minutes="${5:-5}" ;;
+	"") echo "usage: login.sh <interface> [minutes] | --stop | --status" >&2; exit 2 ;;
+	*)
+		# shellcheck disable=SC1091  # OpenWrt library, present on the router
+		. /lib/functions/network.sh
+		network_get_device dev "$1" || { echo "no device for $1" >&2; exit 1; }
+		network_get_gateway gw "$1" || { echo "no gateway for $1 (not connected?)" >&2; exit 1; }
+		minutes="${2:-5}" ;;
+esac
+case "$minutes" in ''|*[!0-9]*) echo "minutes: a number" >&2; exit 2 ;; esac
+
+stop
+lan_set=""
+for d in ${SATMUX_LAN_DEVS:-$(/etc/init.d/satmux lan_devices 2>/dev/null)}; do lan_set="${lan_set:+$lan_set, }\"$d\""; done
+[ -n "$lan_set" ] || { echo "no LAN networks configured" >&2; exit 1; }
+# mark LAN traffic to the internet (before the satmux redirect, which skips marked packets) ...
+nft -f - <<NFT
+table inet $NFT_TABLE {
+	chain prerouting {
+		type filter hook prerouting priority mangle; policy accept;
+		iifname { $lan_set } ip daddr != { ${SATMUX_PRIVATE:-10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 169.254.0.0/16} } meta mark set $MARK
+	}
+	chain postrouting {
+		type nat hook postrouting priority srcnat; policy accept;
+		oifname "$dev" meta mark $MARK masquerade
+	}
+}
+NFT
+# ... and route it out of that uplink only
+ip route replace default via "$gw" dev "$dev" table "$TABLE"
+ip rule add fwmark "$MARK" table "$TABLE" priority 100
+echo "$dev $(( $(date +%s) + minutes * 60 ))" > "$STATE"
+( sleep $((minutes * 60)); "$0" --status >/dev/null ) >/dev/null 2>&1 &
+logger -t satmux "login mode: web traffic leaves via $dev for $minutes min" 2>/dev/null || true
+echo "login mode on $dev for $minutes min"

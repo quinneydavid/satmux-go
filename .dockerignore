@@ -1,0 +1,9 @@
+*
+!satmux.py
+!VERSION
+!satmuxctl.py
+!scripts/relay-userdata.py
+!deploy/ground-relay.sh
+!deploy/satmux.service
+!deploy/relay-vm.sh
+!satmuxctl.html

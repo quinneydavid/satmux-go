@@ -1,0 +1,32 @@
+included:
+  - SatmuxKit/Sources
+  - SatmuxKit/Tests
+  - SatmuxKit/Package.swift
+  - App
+excluded:
+  - SatmuxKit/.build
+  - App/build
+line_length:
+  warning: 140
+  error: 160
+identifier_name:
+  min_length: 2
+  excluded: [id, ip, fd, ok]
+type_body_length:
+  warning: 300
+file_length:
+  warning: 500
+function_body_length:
+  warning: 80
+cyclomatic_complexity:
+  warning: 15
+nesting:
+  type_level: 2   # Codable CodingKeys inside nested model types
+large_tuple:
+  warning: 3
+disabled_rules:
+  - todo
+opt_in_rules:
+  - empty_count
+  - force_unwrapping
+  - implicitly_unwrapped_optional

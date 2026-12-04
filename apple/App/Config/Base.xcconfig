@@ -1,0 +1,14 @@
+// Build settings shared by all satmux targets. Override any of these in Config/Local.xcconfig
+// (git-ignored), e.g.
+//   DEVELOPMENT_TEAM = ABCDE12345
+//   SATMUX_BUNDLE_ID = com.yourname.satmux
+// or on the command line: xcodebuild ... DEVELOPMENT_TEAM=ABCDE12345 SATMUX_BUNDLE_ID=...
+SATMUX_BUNDLE_ID = com.example.satmux
+DEVELOPMENT_TEAM =
+MARKETING_VERSION = 0.7.0
+CURRENT_PROJECT_VERSION = 1
+// Shared keychain group: the app stores the PSK, the tunnel extension reads it. Built from the team id,
+// which App IDs use as their prefix (the same value as $(AppIdentifierPrefix), and also set in unsigned builds).
+SATMUX_KEYCHAIN_GROUP = $(DEVELOPMENT_TEAM).$(SATMUX_BUNDLE_ID).shared
+
+#include? "Local.xcconfig"

@@ -1,0 +1,127 @@
+{
+  "psk": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+  "server_nonce": "6465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f80818283",
+  "session_id": "c8c9cacbcccdcecfd0d1d2d3d4d5d6d7",
+  "cert_sha256": "5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a",
+  "client_hello_flags0": "534d58340400c8c9cacbcccdcecfd0d1d2d3d4d5d6d7e215ae825f9bfcb9d2defdb96e530ad6b680292e48099dcaa89317a8066f6b08",
+  "client_hello_flags1": "534d58340401c8c9cacbcccdcecfd0d1d2d3d4d5d6d79efae2d3ddb987c793003afbeeece48ea92fec30449008bbb516da73c58d1539",
+  "server_mac": "f10d10b417b87d9a57758e97ac01ee1546093d21547b4e7c9919821c9796cb9f",
+  "v5": {
+    "time": 1767225600,
+    "client_nonce": "32333435363738393a3b3c3d3e3f4041",
+    "client_hello_flags1": "534d58350501c8c9cacbcccdcecfd0d1d2d3d4d5d6d7000000006955b90032333435363738393a3b3c3d3e3f404159d68d591d015784dfed455a004dd7b0da134949e7f08cd50e770aee9775c122",
+    "server_mac": "c4c33533b5eaef697cffe35302310e5766d9fb4034b20fbbf9264891caa8e90b"
+  },
+  "frames": [
+    {
+      "type": 1,
+      "sid": 1,
+      "payload": "6578616d706c652e636f6d0001bb",
+      "wire": "0100000001000e6578616d706c652e636f6d0001bb"
+    },
+    {
+      "type": 8,
+      "sid": 0,
+      "payload": "3ff8000000000000",
+      "wire": "080000000000083ff8000000000000"
+    },
+    {
+      "type": 14,
+      "sid": 0,
+      "payload": "45000022000100004001607c0a4d0002080808080800aea300070009766563746f72",
+      "wire": "0e00000000002245000022000100004001607c0a4d0002080808080800aea300070009766563746f72"
+    },
+    {
+      "type": 6,
+      "sid": 4294967295,
+      "payload": "",
+      "wire": "06ffffffff0000"
+    }
+  ],
+  "packets": [
+    {
+      "hex": "45000022000100004001607c0a4d0002080808080800aea300070009766563746f72",
+      "proto": 1,
+      "src": "10.77.0.2",
+      "dst": "8.8.8.8",
+      "flow_hash": 883557192,
+      "loopback_reply": "45000022000100004001607c080808080a4d00020000b6a300070009766563746f72"
+    },
+    {
+      "hex": "450000200001000040116e7c0a4d0002010101019c400035000c0000646e733f",
+      "proto": 17,
+      "src": "10.77.0.2",
+      "dst": "1.1.1.1",
+      "flow_hash": 2541269132,
+      "loopback_reply": "450000200001000040116e7c010101010a4d000200359c40000c0000646e733f"
+    }
+  ],
+  "profiles": [
+    {
+      "uri": "satmux://000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f@relay.example.net:8444?pin=5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a&name=Laptop",
+      "host": "relay.example.net",
+      "port": 8444,
+      "name": "Laptop",
+      "proto": 4,
+      "alt_ports": []
+    },
+    {
+      "uri": "satmux://000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f@[2001:db8::7]:9443?pin=5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a",
+      "host": "2001:db8::7",
+      "port": 9443,
+      "name": "",
+      "proto": 4,
+      "alt_ports": []
+    },
+    {
+      "uri": "satmux://000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f@relay.example.net:443?pin=5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a&name=Phone&proto=5&alt=8444",
+      "host": "relay.example.net",
+      "port": 443,
+      "name": "Phone",
+      "proto": 5,
+      "alt_ports": [
+        8444
+      ]
+    },
+    {
+      "uri": "satmux://000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f@relay.example.net:443?pin=5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a&name=Phone&proto=5&alt=8444&kd=1&relay=nl.relay.example.net:443~6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b&relay=[2001:db8::9]:8444~7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c",
+      "host": "relay.example.net",
+      "port": 443,
+      "name": "Phone",
+      "proto": 5,
+      "alt_ports": [
+        8444
+      ],
+      "kd": true,
+      "relays": [
+        {
+          "host": "nl.relay.example.net",
+          "port": 443,
+          "pin": "6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b"
+        },
+        {
+          "host": "2001:db8::9",
+          "port": 8444,
+          "pin": "7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c"
+        }
+      ],
+      "relay_keys": {
+        "relay.example.net": "0f6e7db42d437e9da9eb040efdc00a76c1c4160a38d1453624475b15e2766e10",
+        "nl.relay.example.net": "40698ab7804347c2e9afedbf3ead1bde48e88678e84f36bfe790bc76bac5e515",
+        "2001:db8::9": "304388917364a91070318cda5ec7877af857605a1f52da5f749d169249e2820a"
+      }
+    }
+  ],
+  "tun_config": {
+    "ipv4": "10.77.0.2",
+    "prefix": 24,
+    "gateway": "10.77.0.1",
+    "dns": [
+      "1.1.1.1",
+      "9.9.9.9"
+    ],
+    "mtu": 1380,
+    "ipv6": null,
+    "stats_url": "http://10.77.0.1:8445/"
+  }
+}
