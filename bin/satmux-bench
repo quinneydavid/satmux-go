@@ -8,7 +8,6 @@ import concurrent.futures
 import subprocess
 import sys
 import time
-import zlib
 
 BOLD = "\033[1m"
 DIM = "\033[2m"

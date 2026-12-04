@@ -1,0 +1,131 @@
+#!/bin/sh
+# The router page: mode, uplinks (online / login page / down) with a Log in button each, satmux's
+# carriers per uplink. Changes are accepted only from the home networks and with the page's token.
+TOKEN_FILE=/tmp/satmux-page-token
+[ -s "$TOKEN_FILE" ] || head -c 16 /dev/urandom | hexdump -e '16/1 "%02x"' > "$TOKEN_FILE"
+TOKEN=$(cat "$TOKEN_FILE")
+
+from_home() {
+	# the request came in on a network marked home=1 in /etc/config/satmux
+	# shellcheck disable=SC1091  # OpenWrt library, present on the router
+	. /lib/functions/network.sh
+	in_dev=$(ip -o route get "$REMOTE_ADDR" 2>/dev/null | sed -n 's/.* dev \([^ ]*\).*/\1/p')
+	for sec in $(uci -q show satmux | sed -n "s/^satmux\.\([^.=]*\)=lan$/\1/p"); do
+		[ "$(uci -q get "satmux.$sec.home")" = 1 ] || continue
+		network_get_device dev "$(uci -q get "satmux.$sec.network")" && [ "$dev" = "$in_dev" ] && return 0
+	done
+	return 1
+}
+
+field() { printf '%s' "$POST" | tr '&' '\n' | sed -n "s/^$1=//p" | head -1 | tr -cd 'A-Za-z0-9_.-'; }
+
+if [ "$REQUEST_METHOD" = POST ]; then
+	POST=$(head -c 2048)
+	msg=""
+	if [ "$(field token)" != "$TOKEN" ]; then
+		msg="Page expired: reload and try again."
+	elif ! from_home; then
+		msg="Changes are only accepted from your home network (satmux-home Wi-Fi or the LAN port)."
+	else
+		case "$(field action)" in
+			mode)
+				case "$(field value)" in
+					satmux|stealth|off) uci set satmux.main.mode="$(field value)"; uci commit satmux
+						/etc/init.d/satmux restart >/dev/null 2>&1; msg="Mode: $(field value)." ;;
+				esac ;;
+			login) msg=$(/usr/libexec/satmux/login.sh "$(field iface)" 5 2>&1) ;;
+			login_stop) /usr/libexec/satmux/login.sh --stop; msg="Login mode ended." ;;
+		esac
+	fi
+	printf 'Status: 303 See Other\r\nLocation: /cgi-bin/satmux?msg=%s\r\n\r\n' "$(printf '%s' "$msg" | sed 's/ /%20/g' | tr -cd 'A-Za-z0-9%:._()-')"
+	exit 0
+fi
+
+mode=$(uci -q get satmux.main.mode || echo satmux)
+login=$(/usr/libexec/satmux/login.sh --status 2>/dev/null)
+status=/tmp/satmux-status.json
+msg=$(printf '%s' "$QUERY_STRING" | sed -n 's/.*msg=\([^&]*\).*/\1/p' | sed 's/%20/ /g' | tr -cd 'A-Za-z0-9 :._()-')
+carriers() { [ -f "$status" ] && jsonfilter -i "$status" -e "@.uplinks['$1'].carriers" 2>/dev/null || echo 0; }
+
+# a form button that posts one action (the page's token always rides along)
+act() { printf '<form method=post class=inline><input type=hidden name=token value=%s><input type=hidden name=action value=%s>%s<button class="%s">%s</button></form>' "$TOKEN" "$1" "$2" "$3" "$4"; }
+# "wwan" -> Seat Wi-Fi 1, "wwan2" -> Seat Wi-Fi 2, "wan" -> Ethernet
+uplink_name() {
+	case "$1" in
+		wwan) echo "Seat Wi-Fi 1" ;; wwan[0-9]*) echo "Seat Wi-Fi ${1#wwan}" ;; wan|wan6) echo "Ethernet" ;; *) echo "$1" ;;
+	esac
+}
+
+printf 'Content-Type: text/html; charset=utf-8\r\nCache-Control: no-store\r\n\r\n'
+cat <<HTML
+<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="refresh" content="10"><title>Satmux Router</title>
+<style>
+:root{--bg:#f2f2f7;--card:#fff;--ink:#000;--muted:#6b6b70;--line:#d1d1d6;--accent:#0a66d6;--good:#2fb34d;--warn:#e8a33a;--bad:#c62a23;--banner:#fff4e5}
+@media(prefers-color-scheme:dark){:root{--bg:#000;--card:#1c1c1e;--ink:#fff;--muted:#98989f;--line:#38383a;--accent:#3d8bfd;--good:#30d158;--warn:#ffb340;--bad:#ff6961;--banner:#3a2a10}}
+*{box-sizing:border-box}body{margin:0;font:17px/1.35 -apple-system,BlinkMacSystemFont,"Segoe UI",system-ui,sans-serif;background:var(--bg);color:var(--ink)}
+main{max-width:560px;margin:0 auto;padding:24px 16px 40px}h1{font-size:34px;font-weight:700;letter-spacing:-.4px;margin:4px 0 16px}
+.card,.group{background:var(--card);border-radius:12px;overflow:hidden}.status{padding:22px 16px;text-align:center}
+.status b{display:block;font-size:22px;margin-top:6px}.sub{font-size:13px;color:var(--muted);margin-top:2px}.status .sub{font-size:15px}
+.head{font-size:13px;color:var(--muted);text-transform:uppercase;letter-spacing:.2px;margin:22px 16px 8px}
+.row{min-height:48px;display:flex;align-items:center;justify-content:space-between;gap:12px;padding:8px 16px;border-bottom:.5px solid var(--line)}
+.row:last-child{border-bottom:0}.value{color:var(--muted);text-align:right}.foot{font-size:13px;line-height:18px;color:var(--muted);margin:8px 16px 0}
+.dot{display:inline-block;width:8px;height:8px;border-radius:50%;margin-right:6px}.on{background:var(--good)}.wait{background:var(--warn)}.down{background:var(--bad)}
+form.inline{display:inline;margin:0}button{font:inherit;font-size:15px;font-weight:600;border:0;border-radius:15px;padding:6px 14px;background:var(--accent);color:#fff;cursor:pointer}
+button.switch{width:51px;height:31px;border-radius:16px;padding:0;background:var(--line);position:relative}
+button.switch::after{content:"";position:absolute;top:2px;left:2px;width:27px;height:27px;border-radius:50%;background:#fff;box-shadow:0 2px 4px rgba(0,0,0,.2)}
+button.switch.is-on{background:var(--good)}button.switch.is-on::after{left:22px}
+button.plain{background:none;color:var(--accent);font-weight:400;font-size:17px;padding:0}button.wide{width:100%;border-radius:10px;padding:11px;background:var(--card);color:var(--accent);margin-top:12px}
+.banner{background:var(--banner);border-radius:12px;padding:14px 16px;margin-bottom:16px}.banner b{font-size:17px}.banner p{margin:4px 0 0;font-size:15px}
+.msg{margin:0 16px 12px;color:var(--warn);font-size:15px}b{font-weight:600}.gap{margin-top:20px}.off{background:var(--line)}
+</style></head><body><main><h1>Satmux Router</h1>
+HTML
+[ -n "$msg" ] && echo "<p class=msg>$msg</p>"
+uplinks=$(/usr/libexec/satmux/uplinks.sh)
+if [ -n "$login" ]; then
+	# shellcheck disable=SC2086  # "<dev> <seconds>": split on purpose
+	set -- $login
+	login_iface=$(printf '%s\n' "$uplinks" | awk -v d="$1" '$2 == d {print $1; exit}')
+	echo "<div class=banner><b>Logging In on $(uplink_name "${login_iface:-$1}")</b><p>Web traffic from your devices goes straight to this Wi-Fi for the next $(( $2 / 60 + 1 )) minutes. Open any website to see the airline’s login page.</p>"
+	act login_stop "" wide Done
+	echo "</div>"
+fi
+online=0 total=0
+for state in $(printf '%s\n' "$uplinks" | awk '{print $3}'); do
+	total=$((total + 1)); [ "$state" = online ] && online=$((online + 1))
+done
+if [ "$mode" = off ]; then title="Off"; icon=var\(--muted\)
+elif [ "$online" -gt 0 ]; then title="Connected"; icon=var\(--good\)
+else title="Waiting for Internet"; icon=var\(--warn\); fi
+detail="$online of $total uplinks"
+[ "$mode" = stealth ] && detail="Stealth Mode · $detail"
+echo "<div class='card status'><svg width=48 height=48 viewBox='0 0 24 24' fill=none stroke-width=1.8 stroke-linejoin=round style=stroke:$icon><path d='M12 3l7 3v5c0 4.6-3 8.3-7 10-4-1.7-7-5.4-7-10V6l7-3z'/></svg><b>$title</b><div class=sub>$detail</div></div>"
+
+echo "<div class='group gap'><div class=row><span>Stealth Mode</span>"
+if [ "$mode" = stealth ]; then act mode "<input type=hidden name=value value=satmux>" "switch is-on" ""
+else act mode "<input type=hidden name=value value=stealth>" switch ""; fi
+echo "</div></div><p class=foot>Sends all traffic through your home VPN. Use on networks that block VPN connections. The switch on the side of the router does the same.</p>"
+
+echo "<div class=head>Uplinks</div><div class=group>"
+printf '%s\n' "$uplinks" | while read -r iface dev state; do
+	[ -n "$iface" ] || continue
+	echo "<div class=row><div><div>$(uplink_name "$iface")</div><div class=sub>$dev · $(carriers "$dev") connections</div></div>"
+	case "$state" in
+		online) echo "<span class=value><span class='dot on'></span>Online</span>" ;;
+		portal) act login "<input type=hidden name=iface value=$iface>" "" "Log In" ;;
+		*) echo "<span class=value><span class='dot off'></span>Not Connected</span>" ;;
+	esac
+	echo "</div>"
+done
+echo "</div><p class=foot>Connect each uplink to a paid seat’s Wi-Fi. Traffic is spread across every uplink that’s online.</p>"
+
+if [ -f "$status" ]; then
+	echo "<div class=head>Connection</div><div class=group>"
+	echo "<div class=row><span>Server</span><span class=value>$(jsonfilter -i "$status" -e '@.relay')</span></div>"
+	echo "<div class=row><span>Connections</span><span class=value>$(jsonfilter -i "$status" -e '@.carriers') of $(jsonfilter -i "$status" -e '@.wanted')</span></div>"
+	echo "<div class=row><span>0-RTT Streams</span><span class=value>$(jsonfilter -i "$status" -e '@.streams')</span></div>"
+	echo "</div>"
+fi
+if [ "$mode" = off ]; then act mode "<input type=hidden name=value value=satmux>" wide "Turn On Satmux"
+else act mode "<input type=hidden name=value value=off>" wide "Turn Off Satmux"; fi
+echo "</main></body></html>"

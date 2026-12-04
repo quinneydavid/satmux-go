@@ -1,0 +1,129 @@
+# XcodeGen spec for the satmux apps. Generate the project with `xcodegen generate` (scripts/build-apple.sh
+# does it), never commit the .xcodeproj. Team and bundle id come from Config/Base.xcconfig, overridable
+# in Config/Local.xcconfig (git-ignored) or on the xcodebuild command line.
+name: Satmux
+options:
+  deploymentTarget:
+    iOS: "16.0"
+    macOS: "13.0"
+  createIntermediateGroups: true
+  generateEmptyDirectories: true
+configFiles:
+  Debug: Config/Base.xcconfig
+  Release: Config/Base.xcconfig
+packages:
+  SatmuxKit:
+    path: ../SatmuxKit
+settings:
+  base:
+    SWIFT_VERSION: "5.0"
+    CODE_SIGN_STYLE: Automatic
+    ENABLE_USER_SCRIPT_SANDBOXING: YES
+    DEAD_CODE_STRIPPING: YES
+targets:
+  Satmux-iOS:
+    type: application
+    platform: iOS
+    sources:
+      - path: Common
+      - path: Shared
+      - path: iOS
+        excludes: ["*.plist", "*.entitlements"]
+      - path: Resources/iOS.xcassets
+    dependencies:
+      - target: SatmuxTunnel-iOS
+      - package: SatmuxKit
+        product: SatmuxProtocol
+      - package: SatmuxKit
+        product: SatmuxTunnelCore
+    settings:
+      base:
+        PRODUCT_NAME: Satmux
+        PRODUCT_BUNDLE_IDENTIFIER: $(SATMUX_BUNDLE_ID)
+        INFOPLIST_FILE: iOS/Info.plist
+        CODE_SIGN_ENTITLEMENTS: iOS/Satmux.entitlements
+        TARGETED_DEVICE_FAMILY: "1,2"
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        SUPPORTS_MACCATALYST: NO
+  SatmuxTunnel-iOS:
+    type: app-extension
+    platform: iOS
+    sources:
+      - path: Common
+      - path: Tunnel
+        excludes: ["*.plist", "*.entitlements"]
+    dependencies:
+      - package: SatmuxKit
+        product: SatmuxProtocol
+      - package: SatmuxKit
+        product: SatmuxTunnelCore
+      # AmneziaWG (Go, static): scripts/build-awg.sh (build-apple.sh runs it)
+      - framework: ../../build/awg/SatmuxAWG.xcframework
+        embed: false
+    settings:
+      base:
+        PRODUCT_NAME: SatmuxTunnel
+        PRODUCT_BUNDLE_IDENTIFIER: $(SATMUX_BUNDLE_ID).tunnel
+        INFOPLIST_FILE: Tunnel/Info-iOS.plist
+        CODE_SIGN_ENTITLEMENTS: Tunnel/Tunnel-iOS.entitlements
+        OTHER_LDFLAGS: ["-lresolv"]   # the Go runtime's resolver (AmneziaWG)
+        TARGETED_DEVICE_FAMILY: "1,2"
+  Satmux-macOS:
+    type: application
+    platform: macOS
+    sources:
+      - path: Common
+      - path: Shared
+      - path: macOS
+        excludes: ["*.plist", "*.entitlements"]
+      - path: Resources/macOS.xcassets
+    dependencies:
+      - target: SatmuxTunnel-macOS
+      - package: SatmuxKit
+        product: SatmuxProtocol
+      - package: SatmuxKit
+        product: SatmuxTunnelCore
+    settings:
+      base:
+        PRODUCT_NAME: Satmux
+        PRODUCT_BUNDLE_IDENTIFIER: $(SATMUX_BUNDLE_ID)
+        INFOPLIST_FILE: macOS/Info.plist
+        CODE_SIGN_ENTITLEMENTS: macOS/Satmux.entitlements
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        ENABLE_HARDENED_RUNTIME: YES
+  SatmuxTunnel-macOS:
+    type: app-extension
+    platform: macOS
+    sources:
+      - path: Common
+      - path: Tunnel
+        excludes: ["*.plist", "*.entitlements"]
+    dependencies:
+      - package: SatmuxKit
+        product: SatmuxProtocol
+      - package: SatmuxKit
+        product: SatmuxTunnelCore
+      # AmneziaWG (Go, static): scripts/build-awg.sh (build-apple.sh runs it)
+      - framework: ../../build/awg/SatmuxAWG.xcframework
+        embed: false
+    settings:
+      base:
+        PRODUCT_NAME: SatmuxTunnel
+        PRODUCT_BUNDLE_IDENTIFIER: $(SATMUX_BUNDLE_ID).tunnel
+        INFOPLIST_FILE: Tunnel/Info-macOS.plist
+        CODE_SIGN_ENTITLEMENTS: Tunnel/Tunnel-macOS.entitlements
+        OTHER_LDFLAGS: ["-lresolv"]   # the Go runtime's resolver (AmneziaWG)
+        ENABLE_HARDENED_RUNTIME: YES
+schemes:
+  Satmux-iOS:
+    build:
+      targets:
+        Satmux-iOS: all
+    archive:
+      config: Release
+  Satmux-macOS:
+    build:
+      targets:
+        Satmux-macOS: all
+    archive:
+      config: Release

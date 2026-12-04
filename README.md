@@ -1,101 +1,122 @@
-# satmux
+# satmux go
 
-TCP multiplexer and `1-RTT` HTTP/TLS relay for geostationary (GEO) inflight Wi-Fi (Inmarsat GX, Viasat, Panasonic, SITA). Pure Python 3 stdlib, zero external dependencies.
+A self-hosted VPN for GEO in-flight Wi-Fi (Inmarsat GX, Viasat, Panasonic Ku, SITA). Devices keep
+warm TLS carriers to a relay you run at home. Websites open as 0-RTT streams: the relay does DNS
+and the TCP handshake on the ground. Other traffic uses the same carriers as IP packets. On-demand relays in
+cloud regions shorten the path after the satellite, and AmneziaWG gives access to your home network
+and a fallback for networks that block VPNs. Native apps for iOS, iPadOS and macOS (Network
+Extension), a Python client for laptops, and an OpenWrt package for travel routers.
 
-Measured inflight over Inmarsat GX Ka-band (`~620 ms` RTT, SITA `AS206433` Amsterdam ground station):
+Forked from [Th0rgal/satmux](https://github.com/Th0rgal/satmux) (MIT). The relay and the laptop
+client are one Python file with no dependencies.
+
+Upstream's measurements over Inmarsat GX Ka-band (~620 ms RTT, SITA `AS206433`, Amsterdam ground station):
 
 ```text
   ORIGIN (6× PARALLEL)  RAW CABIN WI-FI (:443)    1-RTT BBR + ZLIB MUX    SPEEDUP
-  ────────────────────  ────────────────────────  ──────────────────────  ─────────
   GitHub Repo           ████████████    TIMEOUT  ███░░░░░░░░░    4.66s  FIXED ✓
   GitHub API            ████████████  TCP RESET  ██░░░░░░░░░░    2.66s  FIXED ✓
   Hacker News           ████████████    TIMEOUT  ██░░░░░░░░░░    2.28s  FIXED ✓
   MDN Docs              ████████░░░░     12.01s  ██░░░░░░░░░░    2.30s     5.2×
   Cloudflare            ██░░░░░░░░░░      2.97s  █░░░░░░░░░░░    1.40s     2.1×
   PyPI JSON API         █████░░░░░░░      7.09s  ██░░░░░░░░░░    2.64s     2.7×
-  ──────────────────────────────────────────────────────────────────────────────────
   6-Origin Burst:    19.13s (3/6 failed)  →  5.35s (0/6 failed)   [3.6× faster · -76% TTFB]
 ```
 
-## Problem
+## Screenshots
 
-Non-Starlink inflight Wi-Fi usually breaks on three things unrelated to raw bandwidth:
+iPhone (light or dark, following your GitHub theme): main screen, Location, Statistics, first launch;
+Profiles, Diagnostics, Connect Automatically, Wi-Fi login.
 
-1. **Onboard `:443` middleboxes and DNS interception.** Cabin gateways intercept `:53` DNS and run a transparent `:443` split-TCP proxy (PEP) whose state table drops connections under load (`Connection reset by peer` / TLS timeouts on `github.com`, `api.github.com`, package registries). Non-443 TCP ports pass through untouched.
-2. **Handshake round-trips (`~620 ms` per GEO hop).** Every new origin normally pays multiple satellite round-trips (DNS + TCP + TLS) before transferring payload bytes.
-3. **Cubic congestion collapse.** Cabin Wi-Fi packet loss causes standard TCP to halve `cwnd` repeatedly, leaving most of your per-seat token-bucket cap unused.
+<p>
+<picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/iphone-main-dark.png"><img src="docs/images/iphone-main-light.png" alt="Main screen" width="200"></picture> <picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/iphone-location-dark.png"><img src="docs/images/iphone-location-light.png" alt="Location with regions" width="200"></picture> <picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/iphone-statistics-dark.png"><img src="docs/images/iphone-statistics-light.png" alt="Statistics" width="200"></picture> <picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/iphone-welcome-dark.png"><img src="docs/images/iphone-welcome-light.png" alt="Welcome" width="200"></picture>
+</p>
+<p>
+<picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/iphone-profiles-dark.png"><img src="docs/images/iphone-profiles-light.png" alt="Profiles" width="200"></picture> <picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/iphone-diagnostics-dark.png"><img src="docs/images/iphone-diagnostics-light.png" alt="Diagnostics" width="200"></picture> <picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/iphone-autoconnect-dark.png"><img src="docs/images/iphone-autoconnect-light.png" alt="Connect Automatically" width="200"></picture> <picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/iphone-login-dark.png"><img src="docs/images/iphone-login-light.png" alt="Wi-Fi Login Needed" width="200"></picture>
+</p>
 
-## How it works
+iPad (split view) and the Mac menu bar panel:
+
+<p>
+<picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/ipad-statistics-dark.png"><img src="docs/images/ipad-statistics-light.png" alt="iPad: Statistics in split view" width="560"></picture> <picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/mac-panel-dark.png"><img src="docs/images/mac-panel-light.png" alt="Mac menu bar panel" width="240"></picture>
+</p>
+
+## Why
+
+Non-Starlink in-flight Wi-Fi fails on three things that have little to do with bandwidth:
+
+1. **Round trips.** ~600 ms each. A new HTTPS request costs DNS + TCP + TLS + request: ~2.4 s to
+   the first byte, repeated for every origin on a page.
+2. **Loss.** Random cabin Wi-Fi loss caps Reno/CUBIC at ~0.3 Mbit/s per flow at 600 ms and 0.5 %.
+3. **Middleboxes.** Transparent split-TCP proxies on `:443` that drop connections under load, and
+   intercepted `:53`.
+
+## How
 
 ```text
-Direct (:443):
-  laptop ──▶ cabin DNS + :443 PEP ══(3–4 GEO RTTs)══▶ ground ──▶ origin  (frequent TCP resets)
-
-satmux (:8444):
-  laptop ══(12 persistent TCP :8444 BBR + zlib pipes)══▶ ground VM ──(2 ms)──▶ origin
+direct:   device ── cabin DNS + :443 proxy ══ 3-4 GEO round trips ══▶ ground ──▶ origin   (resets)
+satmux:   device ══ 6-12 warm TLS carriers on :8444 ══▶ relay (BBR, IW64) ──2 ms──▶ origin
 ```
 
-- **Persistent non-443 carrier pool (`:8444`):** Keeps 12 pre-warmed TCP connections open to a Linux VM near the satellite ground station, bypassing the cabin `:443` proxy and onboard DNS. Streams are scheduled onto the carrier with the lowest recent byte load so idle browser keepalives do not cause head-of-line queueing.
-- **0-RTT stream open (`127.0.0.1:1080` SOCKS5 / `127.0.0.1:8080` HTTP CONNECT):** Returns `OK` locally in `<1 ms` and sends `FT_OPEN` + TLS `ClientHello` in the same TCP burst, saving one full satellite RTT while preserving end-to-end TLS from the laptop.
-- **1-RTT ground fetch (`127.0.0.1:8081`):** Sends an encrypted (`BLAKE2b-512` stream + `HMAC-SHA256`) request frame over a warm carrier. The ground VM performs DNS, verified TLS 1.3, and HTTP redirects on fiber (`~2–5 ms`) and compresses plaintext responses with `zlib` before crossing the satellite link.
-- **`git` and `gh` CLI routing:** Go binaries such as `gh` ignore macOS `scutil` proxies. `satmux` exposes a `0600` local Unix socket (`/tmp/satmux-gh-tls.sock`) wired to `gh`'s `http_unix_socket` that wraps requests in verified end-to-end TLS on the laptop and tunnels them over SOCKS5, fixing already-running coding agents without restarting them.
-- **BBR + `MSS 1280`:** Ground-to-cabin sockets enable `TCP_CONGESTION=bbr` and `TCP_MAXSEG=1280`.
+- **Carriers:** long-lived TCP + TLS 1.3 connections on 8444, then 993, then 443. The relay's
+  self-signed certificate is pinned, and a PSK challenge bound to it authenticates both sides. Each
+  device has its own key. Relays store HMAC-SHA256 derivations of it for their own name only.
+- **Streams (0-RTT):** `FT_OPEN host:port` + the app's first bytes (the TLS ClientHello) in one
+  write. The relay resolves and connects on the ground. First byte after ~1.2 s instead of ~2.4 s.
+  TLS is end to end.
+- **Packets:** `FT_IP` carries IP packets for other traffic (UDP, apps that bypass the proxy). Each
+  flow is pinned to one carrier.
+- **Relay tuning:** BBR + fq, initial window 64 segments, no slow start after idle, socket buffers
+  left to autotuning.
+- **Lab** (600 ms, 0.5 % loss, 5/2 Mbit, 6 parallel new connections): 2.90 s direct, 1.66 s with
+  streams; `git clone` 20 MB 196 s → 49 s after the buffer fix.
 
-## Limits
+Full detail: [docs/PERFORMANCE.md](docs/PERFORMANCE.md) (round-trip budget, BBR vs loss, TCP / UDP /
+QUIC, measurements), [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) (diagrams),
+[docs/HOW-IT-WORKS.md](docs/HOW-IT-WORKS.md) (flags and operation), [docs/PROTOCOL.md](docs/PROTOCOL.md)
+(wire format), [docs/SECURITY.md](docs/SECURITY.md) (threat model).
 
-- **Latency floor (`~580–650 ms`):** Speed-of-light propagation to geostationary orbit (`35,786 km`) does not change; `satmux` removes extra round-trips, not the physical RTT of one hop.
-- **Per-seat shaper (`~4–5 Mbps` typical):** Cabin routers police total bandwidth per client lease. Compressible traffic (HTML, JSON, code, APIs) exceeds that rate in effective throughput via `zlib`; already-compressed binaries (`.mp4`, `.zip`) stay bounded by the seat cap (though BBR + parallel `satmux-get` keep throughput near the ceiling).
-- **Single paid session:** Uses your authenticated cabin Wi-Fi lease; it does not bypass captive portals.
+## Components
 
-## Setup
+| Part | What it is | Where |
+|---|---|---|
+| Relay | `satmux.py server`: carriers, streams, packet tunnel (TUN + NAT), signed keyring updates, stats | a small VM at home (Debian 13), rebuilt from cloud-init, keys on a second disk |
+| satmuxctl | key authority, dynamic DNS (Cloudflare), regions on Vultr, web page with Settings | Docker or Kubernetes on your network, behind your login proxy |
+| Region relays | the same relay on Vultr VMs, started on request, stopped 15 min after the last device | any of Vultr's locations, up to 10 per device |
+| Apps | iOS / iPadOS / macOS Network Extension: carriers, Local HTTPS Proxy (streams), packet tunnel, AmneziaWG (amneziawg-go 2.0) | `apple/` |
+| Laptop client | `satmux.py client`: SOCKS5 / HTTP CONNECT, ground fetch, several uplinks | any OS with Python 3.9+ |
+| Router | OpenWrt package: transparent streams for every device, two-seat bonding, captive-portal login, Stealth Mode switch | `router/` |
 
-### 1. Ground VM
+App features: Location (Automatic, Home, or a region with measured or estimated latency), Home
+Network (LAN over AmneziaWG, carried inside satmux when UDP is blocked), Stealth Mode (AmneziaWG
+only), Statistics (live and last hour). There are no accounts. Data is stored on your servers only
+([docs/PRIVACY.md](docs/PRIVACY.md)).
 
-Rent a small Linux VM (`$0.01–$0.03/h`, Python 3.9+, open TCP port `8444`) close to where the satellite downlinks to fiber. Check `curl ipinfo.io` on raw cabin Wi-Fi first to see the egress country/ASN:
+## Get started
 
-- **Emirates / Middle East & European flights (Inmarsat GX / SITA `AS206433`):** Amsterdam, Frankfurt, or Hetzner EU (downlink lands in the Netherlands).
-- **North America:** `us-east` or `us-west`.
-- **Asia-Pacific:** Singapore or Tokyo.
+[docs/SETUP.md](docs/SETUP.md): Cloudflare zone and token, relay VM with port forwards, satmuxctl,
+first device, app. Optional: Vultr key for regions, AmneziaWG server for the home network.
 
-Pause UDP VPNs (Tailscale/WireGuard) inflight—blocked UDP retry traffic competes for cabin airtime.
+## Repository
 
-### 2. Run
-
-With a coding agent:
-
-> Spin up a temporary Ubuntu VM near my current satellite egress IP, start `https://github.com/Th0rgal/satmux` on port `8444`, connect the local 12-carrier client, enable `bin/satmux-macos on`, and run `bin/satmux-bench`.
-
-Or manually:
-
-```bash
-# 1. Laptop: generate PSK
-git clone https://github.com/Th0rgal/satmux.git && cd satmux
-openssl rand -hex 32 > mux.psk && chmod 600 mux.psk
-
-# 2. Ground VM: start server
-scp satmux.py mux.psk root@<SERVER_IP>:/root/
-ssh root@<SERVER_IP> 'nohup env SATMUX_PSK=$(cat /root/mux.psk) python3 /root/satmux.py server --port 8444 >/var/log/satmux.log 2>&1 &'
-
-# 3. Laptop: start client + enable macOS / git / gh routing
-SATMUX_PSK=$(cat mux.psk) python3 satmux.py client --host <SERVER_IP> --port 8444 --carriers 12 &
-./bin/satmux-macos on <SERVER_IP>
+```text
+satmux.py             relay + laptop client (stdlib only)
+satmuxctl.py/.html    key authority, DNS, regions, page
+deploy/               relay install (ground-relay.sh, relay-vm.sh), satmuxctl Dockerfile
+scripts/              relay-userdata.py (cloud-init), lab/ (GEO, SSH, bonding, router labs)
+apple/                SatmuxKit (Swift), App (iOS/macOS), AmneziaWG (Go bridge)
+router/               OpenWrt package
+tests/                pytest suite, protocol vectors
 ```
 
-Benchmark or run parallel range downloads:
+## Credits
 
-```bash
-./bin/satmux-bench
-./bin/satmux-get https://example.com/archive.tar.gz
-```
-
-### 3. Teardown after landing
-
-```bash
-./bin/satmux-macos off
-```
-
-Restores macOS Wi-Fi proxy settings, `~/.gitconfig`, `gh` `http_unix_socket`, and `launchctl` env vars, then destroy the temporary VM.
+satmux go is a fork of [satmux](https://github.com/Th0rgal/satmux) by Thomas Marchand (Th0rgal),
+MIT licensed. The relay, the carrier protocol and the measurements above are his work.
+satmux go adds the iOS, iPadOS and macOS apps, the home relay with satmuxctl (keys, dynamic DNS,
+regions on demand, the page), Home Network and Stealth Mode over AmneziaWG, protocol v4/v5
+hardening, and the travel router.
 
 ## License
 
-MIT
+MIT ([LICENSE](LICENSE)). Original work © 2026 Thomas Marchand.

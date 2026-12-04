@@ -1,0 +1,22 @@
+# satmux on a travel router (OpenWrt / GL.iNet). Edit with uci or on the router page.
+config satmux 'main'
+	# off | satmux (planes: satmux, TCP in stream mode) | stealth (AmneziaWG only; the side switch)
+	option mode 'satmux'
+	# the satmux:// profile of this router (one device on the satmux page); secret: file mode 600
+	option profile_file '/etc/satmux/profile'
+	# Wi-Fi/Ethernet uplinks to bond: the cabin seats (built-in radio, USB adapter) and the WAN port
+	list uplink 'wwan'
+	list uplink 'wwan2'
+	list uplink 'wan'
+	option carriers '12'
+	option transparent_port '18082'
+
+# LAN networks whose TCP goes through satmux (the "satmux" and "satmux-home" Wi-Fi, the LAN port).
+# A "direct" network is simply not listed here.
+config lan 'satmux'
+	option network 'lan'
+	option home '0'
+
+config lan 'home'
+	option network 'home'
+	option home '1'
