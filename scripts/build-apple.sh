@@ -7,6 +7,10 @@
 #   scripts/build-apple.sh --archive               # signed archives + .ipa/.pkg in build/apple/export-*
 #   scripts/build-apple.sh --upload                # signed archives, uploaded to TestFlight
 #   scripts/build-apple.sh --upload --platform ios # just one platform (ios | macos | all)
+#   scripts/build-apple.sh --check --rust          # with the Rust core (Rust Engine in Advanced): builds
+#                                                  # apple/SatmuxKit/Rust/SatmuxRustCore.xcframework first
+#                                                  # and runs it against a real relay. Needs rustup.
+# An existing xcframework is built in without --rust too; delete apple/SatmuxKit/Rust to leave it out.
 #
 # Needs: Xcode 16 or newer (xcode-select), Homebrew (to install xcodegen once).
 # Signing (--archive / --upload) needs, in the environment or apple/App/Config/Local.xcconfig:
@@ -20,7 +24,7 @@
 # iPhone/iPad for iOS, a Mac for macOS; the build Mac itself works): the archive is signed for
 # development, then the export re-signs it for App Store distribution.
 #   ASC_KEY_ID, ASC_ISSUER_ID, ASC_KEY_PATH   (path to the AuthKey_XXXX.p8 file)
-# Build number: SATMUX_BUILD_NUMBER, default the UTC time of the build as YYMMDD.HHMM (e.g. 261203.1405).
+# Build number: SATMUX_BUILD_NUMBER, default the UTC time of the build as YYMMDD.1HHMM (e.g. 261203.11405; the leading 1 keeps App Store Connect from dropping a leading zero).
 # It must grow with every upload; a commit count did not (squash merges and short branches counted less
 # than an earlier upload). Two parts, each small enough for Apple's limits, compared part by part.
 set -euo pipefail
@@ -31,6 +35,7 @@ KIT_DIR="$ROOT/apple/SatmuxKit"
 OUT="$ROOT/build/apple"
 MODE=check
 PLATFORM=all
+RUST=0
 
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -38,7 +43,8 @@ while [ $# -gt 0 ]; do
     --archive) MODE=archive ;;
     --upload) MODE=upload ;;
     --platform) PLATFORM="$2"; shift ;;
-    -h|--help) sed -n '2,21p' "$0"; exit 0 ;;
+    --rust) RUST=1 ;;
+    -h|--help) sed -n '2,25p' "$0"; exit 0 ;;
     *) echo "unknown option: $1" >&2; exit 2 ;;
   esac
   shift
@@ -58,8 +64,16 @@ if ! command -v xcodegen >/dev/null; then
 fi
 
 VERSION="$(tr -d '[:space:]' < "$ROOT/VERSION")"
-BUILD_NUMBER="${SATMUX_BUILD_NUMBER:-$(date -u +%y%m%d.%H%M)}"
+BUILD_NUMBER="${SATMUX_BUILD_NUMBER:-$(date -u +%y%m%d.1%H%M)}"
 mkdir -p "$OUT"
+
+if [ "$RUST" = 1 ]; then
+  step "building SatmuxRustCore.xcframework (Rust core)"
+  "$ROOT/scripts/build-rust-apple.sh" >"$OUT/build-rust.log" 2>&1 || { tail -n 30 "$OUT/build-rust.log" >&2; die "build-rust-apple.sh failed (log $OUT/build-rust.log)"; }
+  # SatmuxKit's manifest looks for the xcframework when it loads; drop cached builds so SwiftPM and
+  # Xcode read it again.
+  rm -rf "$OUT/DerivedData/SourcePackages" "$KIT_DIR/.build"
+fi
 
 step "SatmuxKit: swift test (protocol vectors, carrier pool)"
 (cd "$KIT_DIR" && swift test)
@@ -76,6 +90,12 @@ else
   (cd "$KIT_DIR" && swift build --product satmux-probe)
   $PY "$ROOT/tests/probe_harness.py" "$KIT_DIR/.build/debug/satmux-probe" \
     --profile '{profile}' --connect '{relay}' --echo '{echo}' --carriers 3 --transport nw
+  if [ -d "$KIT_DIR/Rust/SatmuxRustCore.xcframework" ]; then
+    step "Rust core from Swift against a real relay (satmux-rust-probe)"
+    (cd "$KIT_DIR" && swift build --product SatmuxRustProbe)
+    $PY "$ROOT/tests/probe_harness.py" "$KIT_DIR/.build/debug/SatmuxRustProbe" \
+      --profile '{profile}' --relay '{relay}' --echo '{echo}'
+  fi
 fi
 
 # AmneziaWG (Go) for the tunnel extensions: rebuilt when missing or older than its sources.
@@ -180,7 +200,7 @@ check_entitlements() {   # bundle, label, [dist: also require an Apple Distribut
 check_bundles() {   # app path, label, [dist]
   check_entitlements "$1" "$2 app" "${3:-}"
   local ext
-  ext="$(find "$1" -maxdepth 4 -name '*.appex' | head -1)"
+  ext="$(find "$1" -maxdepth 4 -name 'SatmuxTunnel.appex' | head -1)"   # not the widget extension
   [ -n "$ext" ] || die "$2: no tunnel extension inside $1"
   check_entitlements "$ext" "$2 tunnel extension" "${3:-}"
 }

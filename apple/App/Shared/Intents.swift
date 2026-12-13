@@ -30,26 +30,27 @@ struct DisconnectSatmux: AppIntent {
     }
 }
 
+enum SatmuxLocation: String, AppEnum {
+    case automatic, home
+
+    static var typeDisplayRepresentation: TypeDisplayRepresentation = "Location"
+    static var caseDisplayRepresentations: [SatmuxLocation: DisplayRepresentation] = [
+        .automatic: "Automatic", .home: "Home"
+    ]
+}
+
 struct SetSatmuxLocation: AppIntent {
     static var title: LocalizedStringResource = "Set Satmux Location"
-    static var description = IntentDescription("Sets Location to Automatic, Home or a region, by name.")
+    static var description = IntentDescription("Sets Location to Automatic or Home.")
 
-    @Parameter(title: "Location", description: "Automatic, Home, or a region such as Tokyo")
-    var location: String
+    @Parameter(title: "Location")
+    var location: SatmuxLocation
 
     @MainActor
     func perform() async throws -> some IntentResult & ProvidesDialog {
         let controller = TunnelController.shared
         await controller.load()
-        let wanted = location.trimmingCharacters(in: .whitespaces).lowercased()
-        let key: String?
-        switch wanted {
-        case "automatic", "auto": key = "auto"
-        case "home": key = "home"
-        default: key = controller.regions?.regions.first { $0.city.lowercased() == wanted || $0.key == wanted }?.key
-        }
-        guard let key = key else { return .result(dialog: "Satmux has no location called \(location).") }
-        controller.choose(location: key)
+        controller.choose(location: location == .home ? "home" : "auto")
         return .result(dialog: "Location set to \(controller.locationName).")
     }
 }

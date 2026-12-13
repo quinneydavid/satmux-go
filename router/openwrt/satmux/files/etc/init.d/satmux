@@ -1,6 +1,8 @@
 #!/bin/sh /etc/rc.common
-# satmux router service: the client with transparent TCP for the listed LAN networks, carriers bonded
-# over the uplinks that are up. Mode "stealth" stops satmux (AmneziaWG carries everything instead).
+# satmux router service: the client with transparent TCP for the listed LAN networks (and UDP on a TUN
+# device with the Rust client), carriers bonded over the uplinks that are up. Mode "stealth" stops satmux (AmneziaWG carries everything instead).
+# A network with `option exit 'home'` (the -home Wi-Fi, uci name "shared") gets a second client pinned
+# to the profile's own relay (the home relay), on its own port and TUN device.
 USE_PROCD=1
 EXTRA_COMMANDS="lan_devices"
 EXTRA_HELP="	lan_devices	print the LAN devices whose TCP goes through satmux"
@@ -9,6 +11,16 @@ STOP=10
 
 PROG=/usr/share/satmux/satmux.py
 NFT_TABLE=satmux_router
+# UDP through satmux: the client's TUN device, the packet mark and the routing table for it
+TUN=satmux0
+UDP_MARK=0x5a02
+UDP_TABLE=202
+# the -home network's client
+HOME_PORT=18083
+HOME_TUN=satmux1
+HOME_MARK=0x5a04
+HOME_TABLE=203
+PRIVATE4=${SATMUX_PRIVATE:-10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 100.64.0.0/10, 169.254.0.0/16, 127.0.0.0/8}
 
 uplink_devices() {
 	# uci interface names -> Linux devices that are up (e.g. wwan -> phy0-sta0)
@@ -22,60 +34,198 @@ uplink_devices() {
 }
 
 lan_devices() {
+	# [home | main]: only the networks that exit at home, or only the others (default: all)
 	. /lib/functions/network.sh
-	local sec net dev out=""
+	local sec net dev out="" ex
 	for sec in $(uci -q show satmux | sed -n "s/^satmux\.\([^.=]*\)=lan$/\1/p"); do
+		ex=$(uci -q get "satmux.$sec.exit")
+		[ "${1:-}" = home ] && [ "$ex" != home ] && continue
+		[ "${1:-}" = main ] && [ "$ex" = home ] && continue
 		net=$(uci -q get "satmux.$sec.network") || continue
 		network_get_device dev "$net" && out="$out $dev"
 	done
 	echo "$out"
 }
 
+home_exit_on() {
+	# the -home network is on and this router has a home connection
+	[ "$(uci -q get satmux.main.home_exit)" != 0 ] && [ "$(uci -q get satmux.main.shared_wifi)" = 1 ] &&
+		[ "$(uci -q get satmux.main.wifi)" != 0 ] && [ -n "$(lan_devices home)" ]
+}
+
 nft_apply() {
-	local port="$1" devs="$2" set=""
+	# <transparent port> <LAN devices> [TUN device: UDP through satmux too] [vpn: 1 = Accelerate VPN]
+	# [home port] [home LAN devices] [home TUN device]: the -home network's client
+	local port="$1" devs="$2" tun="${3:-}" vpn="${4:-1}" hport="${5:-}" hdevs="${6:-}" htun="${7:-}"
+	local set="" hset="" all="" udp="" gp="" htcp="" mark_rules="" path_rules="" masq=""
 	for d in $devs; do set="${set:+$set, }\"$d\""; done
-	[ -n "$set" ] || return 0
+	for d in $hdevs; do hset="${hset:+$hset, }\"$d\""; done
+	all="$set${set:+${hset:+, }}$hset"
+	[ -n "$all" ] || return 0
+	# LAN UDP to the internet -> a TUN device (policy routing on the mark). A flow keeps the path
+	# it started on (conntrack mark: the TUN's mark = satmux, 0x5a03 direct). Without the device, or
+	# with it down, the table has no route and UDP leaves directly.
+	udp_mark() {   # <device set> <mark>
+		mark_rules="$mark_rules
+		iifname { $1 } ct mark & 0xffff == $2 meta mark set meta mark & 0xffff0000 | $2
+		iifname { $1 } ct mark & 0xffff == 0 ip daddr != @private4 fib daddr type != local meta mark & 0xffff != 0x5a01 udp dport != { 443, 4501 } meta mark set meta mark & 0xffff0000 | $2"
+		path_rules="$path_rules
+		meta mark & 0xffff == $2 ct mark & 0xffff == 0 oifname \"$3\" ct mark set ct mark & 0xffff0000 | $2
+		meta mark & 0xffff == $2 ct mark & 0xffff == 0 ct mark set ct mark & 0xffff0000 | 0x5a03"
+		masq="${masq:+$masq, }\"$3\""
+	}
+	[ -n "$tun" ] && [ -n "$set" ] && udp_mark "$set" "$UDP_MARK" "$tun"
+	[ -n "$htun" ] && [ -n "$hset" ] && udp_mark "$hset" "$HOME_MARK" "$htun"
+	[ -n "$masq" ] && udp="
+	chain udp_mark {
+		type filter hook prerouting priority mangle + 1; policy accept;$mark_rules
+	}
+	chain udp_path {
+		type filter hook postrouting priority mangle; policy accept;$path_rules
+	}
+	chain udp_nat {
+		type nat hook postrouting priority srcnat; policy accept;
+		oifname { $masq } masquerade
+	}"
+	# Accelerate VPN: refuse GlobalProtect's IPsec channel so it uses its TLS connection (a stream)
+	[ "$vpn" = 1 ] && gp="
+		iifname { $all } ip daddr != @private4 meta mark & 0xffff != 0x5a01 udp dport 4501 reject"
+	[ -n "$hset" ] && htcp="
+		iifname { $hset } ip daddr != @private4 meta mark & 0xffff != 0x5a01 meta l4proto tcp redirect to :$hport"
+	local mtcp=""
+	[ -n "$set" ] && mtcp="
+		iifname { $set } ip daddr != @private4 meta mark & 0xffff != 0x5a01 meta l4proto tcp redirect to :$port"
 	nft -f - <<NFT
 table inet $NFT_TABLE
 delete table inet $NFT_TABLE
 table inet $NFT_TABLE {
-	set private4 { type ipv4_addr; flags interval; elements = { 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 100.64.0.0/10, 169.254.0.0/16, 127.0.0.0/8 } }
+	set private4 { type ipv4_addr; flags interval; elements = { $PRIVATE4 } }
 	chain prerouting {
 		type nat hook prerouting priority dstnat; policy accept;
 		# LAN TCP to the internet -> satmux (0-RTT streams); the router and private ranges go direct
 		# (login mode marks packets 0x5a01: those leave through one uplink directly, see login.sh)
-		iifname { $set } ip daddr != @private4 meta mark != 0x5a01 meta l4proto tcp redirect to :$port
+$mtcp
+$htcp
 		# QUIC cannot ride stream mode: refuse it so browsers fall back to TCP at once
-		iifname { $set } ip daddr != @private4 meta mark != 0x5a01 udp dport 443 reject
+		iifname { $all } ip daddr != @private4 meta mark & 0xffff != 0x5a01 udp dport 443 reject
+$gp
+	}$udp
+}
+NFT
+	# each client adds "default dev <its TUN>" to its table while a carrier is ready
+	[ -n "$tun" ] && [ -n "$set" ] && ip rule add fwmark "$UDP_MARK/0xffff" table "$UDP_TABLE" priority 101
+	[ -n "$htun" ] && [ -n "$hset" ] && ip rule add fwmark "$HOME_MARK/0xffff" table "$HOME_TABLE" priority 102
+	return 0
+}
+
+nft_clear() {
+	nft delete table inet "$NFT_TABLE" 2>/dev/null || true
+	while ip rule del fwmark "$UDP_MARK/0xffff" table "$UDP_TABLE" 2>/dev/null; do :; done
+	while ip rule del fwmark "$UDP_MARK" table "$UDP_TABLE" 2>/dev/null; do :; done   # 0.8.5
+	while ip rule del fwmark "$HOME_MARK/0xffff" table "$HOME_TABLE" 2>/dev/null; do :; done
+}
+# Per-device bytes (the Devices page) and Pause Internet. Counted before the satmux redirect, so
+# traffic carried by satmux counts too. Kept across satmux restarts; paused devices come from uci.
+acct_apply() {
+	local lan shared nets paused="" paused_el sec mac
+	lan=$(uci -q get network.lan.ipaddr | cut -d/ -f1); lan="${lan%.*}.0/24"  # gitleaks:allow
+	# the -home network's subnet, when the router has one
+	shared=$(uci -q get network.shared.ipaddr | cut -d/ -f1); shared="${shared:+${shared%.*}.0/24}"
+	nets="$lan${shared:+, $shared}"
+	for sec in $(uci -q show satmux | sed -n "s/^satmux\.\([^.=]*\)=device$/\1/p"); do
+		[ "$(uci -q get "satmux.$sec.paused")" = 1 ] || continue
+		mac=$(uci -q get "satmux.$sec.mac") && paused="${paused:+$paused, }$mac"
+	done
+	paused_el=""
+	[ -n "$paused" ] && paused_el="elements = { $paused }"
+	nft list table inet satmux_acct >/dev/null 2>&1 && nft delete table inet satmux_acct
+	nft -f - <<NFT
+table inet satmux_acct {
+	set up { type ipv4_addr; size 1024; flags dynamic; counter; }
+	set down { type ipv4_addr; size 1024; flags dynamic; counter; }
+	set paused { type ether_addr; $paused_el }
+	chain pre {
+		type filter hook prerouting priority -160; policy accept;
+		ether saddr @paused fib daddr type != local drop
+		ip saddr { $nets } ip daddr != { $nets } update @up { ip saddr }
+	}
+	chain post {
+		type filter hook postrouting priority 0; policy accept;
+		ip daddr { $nets } ip saddr != { $nets } update @down { ip daddr }
 	}
 }
 NFT
 }
 
-nft_clear() { nft delete table inet "$NFT_TABLE" 2>/dev/null || true; }
 
 start_service() {
+	# a USB Wi-Fi adapter never runs an access point (GL's default for a new radio is an open one)
+	/usr/libexec/satmux/usb-wifi.sh on
 	config_load satmux
-	local mode profile_file port carriers profile uplinks
+	local mode profile_file port carriers profile uplinks client vpn tun=""
 	config_get mode main mode satmux
 	config_get profile_file main profile_file /etc/satmux/profile
 	config_get port main transparent_port 18082
 	config_get carriers main carriers 12
 	nft_clear
+	acct_apply
 	[ "$mode" = satmux ] || { logger -t satmux "mode $mode: satmux not started"; return 0; }
 	[ -s "$profile_file" ] || { logger -t satmux "no profile in $profile_file"; return 0; }
 	profile=$(cat "$profile_file")
 	uplinks=$(uplink_devices)
-	nft_apply "$port" "$(lan_devices)"
-	procd_open_instance
-	procd_set_param command python3 "$PROG" client --profile "$profile" --carriers "$carriers" \
-		--transparent-port "$port" --listen 127.0.0.1 --socks-port 1080 --http-port 18080 --fast-port 18081 --gh-sock "" \
-		--status-file /tmp/satmux-status.json
+	# the Rust client when its package is installed (satmux-client), unless option client is "python";
+	# UDP through satmux needs it (the Python client has no TUN device)
+	config_get client main client auto
+	# Accelerate VPN (the router page): UDP through satmux and the VPN rules
+	config_get vpn main vpn 1
+	[ "$client" != python ] && [ -x /usr/bin/satmux-client ] || client=python
+	[ "$client" != python ] && [ "$vpn" = 1 ] && [ -c /dev/net/tun ] && tun=$TUN
+	# the -home network: its own client on the profile's own relay (needs the Rust client)
+	local hport="" hdevs="" htun="" mdevs
+	mdevs=$(lan_devices)
+	if home_exit_on; then
+		if [ "$client" != python ]; then
+			hport=$HOME_PORT; hdevs=$(lan_devices home); mdevs=$(lan_devices main)
+			[ -n "$tun" ] && htun=$HOME_TUN
+		else
+			logger -t satmux "-home network: exits at the nearest relay (the Python client has no second instance)"
+		fi
+	fi
+	nft_apply "$port" "$mdevs" "$tun" "$vpn" "$hport" "$hdevs" "$htun"
+	procd_open_instance main
+	# the key goes in the environment (readable by root only), not argv (any process can read that)
+	procd_set_param env SATMUX_PROFILE="$profile" OPENSSL_CONF=/usr/share/satmux/openssl.cnf
+	if [ "$client" != python ]; then
+		procd_set_param command /usr/bin/satmux-client client
+		[ -n "$tun" ] && procd_append_param command --tun "$tun" --tun-table "$UDP_TABLE"
+	else
+		procd_set_param command python3 "$PROG" client --fast-port 18081 --gh-sock ""
+	fi
+	procd_append_param command --carriers "$carriers" --transparent-port "$port" --listen 127.0.0.1 \
+		--socks-port 1080 --http-port 18080 --status-file /tmp/satmux-status.json
 	[ -n "$uplinks" ] && procd_append_param command --bind-iface "$uplinks"
 	procd_set_param respawn 3600 5 0
 	procd_set_param stdout 1
 	procd_set_param stderr 1
 	procd_close_instance
+	[ -n "$hport" ] || return 0
+	procd_open_instance home
+	# the profile without its other relays: always the profile's own relay (the home relay)
+	procd_set_param env SATMUX_PROFILE="$(home_profile "$profile")" OPENSSL_CONF=/usr/share/satmux/openssl.cnf
+	procd_set_param command /usr/bin/satmux-client client
+	[ -n "$htun" ] && procd_append_param command --tun "$htun" --tun-table "$HOME_TABLE"
+	procd_append_param command --carriers "$(( (carriers + 1) / 2 ))" --transparent-port "$hport" --listen 127.0.0.1 \
+		--socks-port 0 --http-port 0 --status-file /tmp/satmux-status-home.json
+	[ -n "$uplinks" ] && procd_append_param command --bind-iface "$uplinks"
+	procd_set_param respawn 3600 5 0
+	procd_set_param stdout 1
+	procd_set_param stderr 1
+	procd_close_instance
+}
+
+home_profile() {
+	# satmux://key@home:8444?pin=..&relay=a~pin&relay=b~pin -> satmux://key@home:8444?pin=..
+	echo "$1" | sed -e 's/&relay=[^&]*//g' -e 's/?relay=[^&]*&/?/' -e 's/?relay=[^&]*$//'
 }
 
 stop_service() { nft_clear; }

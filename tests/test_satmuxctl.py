@@ -193,7 +193,7 @@ def test_ip_sources_must_agree(cf):
         b.text = "ip=8.8.8.8\n"
         with pytest.raises(ctl.DNSError, match="disagree"):
             ctl.detect_ip([a.url, b.url])
-        b.text = "ip=10.1.2.3\n"
+        b.text = "ip=192.0.2.3\n"
         with pytest.raises(ctl.DNSError):
             ctl.detect_ip([a.url, b.url])
     finally:

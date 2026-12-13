@@ -1,6 +1,6 @@
 import Foundation
 
-/// An IPv4 prefix ("192.168.1.0/24"), for deciding which packets go to a second tunnel.
+/// An IPv4 prefix ("192.0.2.0/24"), for deciding which packets go to a second tunnel.
 public struct IPv4Prefix: Equatable, CustomStringConvertible {
     public let network: UInt32
     public let length: Int

@@ -397,6 +397,7 @@ def test_tun_config_and_icmp_round_trip(relay):
         cfg = json.loads(cfg)
         assert cfg["prefix"] == 24 and cfg["gateway"] == "10.77.0.1" and cfg["mtu"] == 1380
         assert cfg["dns"] == ["1.1.1.1", "9.9.9.9"]
+        assert cfg["exit"] == "127.0.0.1", "the client's own address, so it sees when its exit moves"
         me = bytes(int(x) for x in cfg["ipv4"].split("."))
         ping = icmp_echo(me, bytes([8, 8, 8, 8]))
         c.send(enc(FT["IP"], 0, ping))
@@ -525,13 +526,13 @@ def test_tun_disabled(relay_factory):
 
 
 def test_tun_pool_exhaustion(relay_factory):
-    r = relay_factory("--tun", "--tun-backend", "loopback", "--tun-net", "10.250.0.0/30")
+    r = relay_factory("--tun", "--tun-backend", "loopback", "--tun-net", "192.0.2.0/30")
 
     async def go():
         a = await Carrier.connect("127.0.0.1", r.port, r.psk)
         b = await Carrier.connect("127.0.0.1", r.port, r.psk)
         tun_open(a)
-        assert json.loads((await a.recv_type(FT["TUN_CONFIG"]))[1])["ipv4"] == "10.250.0.2"
+        assert json.loads((await a.recv_type(FT["TUN_CONFIG"]))[1])["ipv4"] == "192.0.2.2"
         tun_open(b)
         assert "exhausted" in json.loads((await b.recv_type(FT["TUN_CONFIG"]))[1])["error"]
     run(go())

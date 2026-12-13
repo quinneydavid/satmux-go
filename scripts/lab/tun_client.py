@@ -5,7 +5,7 @@ It opens N carriers with the packet flag, asks for a tunnel address (TUN_OPEN ->
 brings up a TUN device with it, routes --route through it and moves IP packets both ways (one
 carrier per flow, as the apps do). Needs root, /dev/net/tun and tests/wire.py on the path.
 
-    tun_client.py --host ground --port 8444 --psk-hex ... --pin ... --route 172.30.0.0/24
+    tun_client.py --host ground --port 8444 --psk-hex ... --pin ... --route 198.51.100.0/25
 """
 import argparse
 import asyncio

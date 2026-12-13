@@ -1,7 +1,7 @@
 """Packet mode through a real kernel TUN device with NAT (the path the iOS / macOS apps use).
 
 Needs root (or passwordless sudo), /dev/net/tun and internet access, so it only runs when
-SATMUX_ROOT_TESTS=1. It creates the interface smxtest0 on 10.199.0.0/24 and removes its NAT
+SATMUX_ROOT_TESTS=1. It creates the interface smxtest0 on 192.0.2.0/24 and removes its NAT
 rules afterwards (net.ipv4.ip_forward stays 1)."""
 import asyncio
 import json
@@ -20,7 +20,7 @@ pytestmark = pytest.mark.skipif(
     os.environ.get("SATMUX_ROOT_TESTS") != "1" or not os.path.exists("/dev/net/tun"),
     reason="set SATMUX_ROOT_TESTS=1 (needs root/sudo, /dev/net/tun, internet)")
 
-NET, DEV = "10.199.0.0/24", "smxtest0"
+NET, DEV = "192.0.2.0/24", "smxtest0"
 
 
 def sudo():
@@ -67,7 +67,7 @@ def test_real_tun_gateway_ping_and_dns_through_nat(tun_relay):
         cfg = json.loads((await c.recv_type(FT["TUN_CONFIG"]))[1])
         me = bytes(int(x) for x in cfg["ipv4"].split("."))
         # the stats page is served on the TUN gateway for packet-mode clients
-        assert cfg["stats_url"] == f"http://10.199.0.1:{r.health}/"
+        assert cfg["stats_url"] == f"http://192.0.2.1:{r.health}/"
         page = await asyncio.to_thread(lambda: urllib.request.urlopen(cfg["stats_url"] + "healthz", timeout=3).read())
         assert page.startswith(b"ok ")
         # 1. the kernel answers a ping to the TUN gateway address

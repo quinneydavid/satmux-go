@@ -3,7 +3,10 @@ import Network
 import NetworkExtension
 import os.log
 import SatmuxProtocol
+import SatmuxRust
+import SatmuxSpeedTest
 import SatmuxTunnelCore
+import UserNotifications
 
 /// Bridges NEPacketTunnelFlow to the engine.
 final class PacketFlowIO: PacketIO {
@@ -33,21 +36,44 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     /// One queue for every engine and the local proxy (the proxy hands streams to the current engine).
     private let tunnelQueue = DispatchQueue(label: "satmux.tunnel")
     private var proxy: LocalHTTPSProxy?
+    /// The local proxy's port in the tunnel settings (Fast web), nil when off. On tunnelQueue.
+    private var proxyPort: UInt16?
+    private let speedTest = TunnelSpeedTest()
     private var profileOptions = StoredProfile.Options()
     /// The home network over AmneziaWG (Home network on), or everything over it (Amnezia only).
     private var home: HomeNetwork?
     private var stealth: StealthTunnel?
-    private var engine: PacketTunnelEngine?
+    private var engine: (any TunnelEngine)?
+    /// Rust Engine on, but the Rust core failed where the Swift engine worked: Swift for this run.
+    private var rustFailed = false
     private var pathMonitor: NWPathMonitor?
     private var lastPathSignature: String?
     private var running = false
     private var profile: Profile?
     /// With a region chosen: the home relay, used when the region does not answer.
     private var regionFallback: Profile?
+    /// The profile as stored (the home relay and its relays), before any region is chosen.
+    private var homeProfile: Profile?
+    /// Where traffic leaves, for the widgets: set while a chosen region or its Home fallback is in
+    /// use; otherwise worked out from the relay.
+    private var placeOverride: String?
+    /// While running through Home because the chosen region did not answer: checks for it.
+    private var regionTimer: DispatchSourceTimer?
     private var carriers = 6
     /// The single-relay profile in use and its last handshake time.
     private var current: RelayProbe?
     private var recheckTimer: DispatchSourceTimer?
+    /// Shares the system's packet flow between relays: after a move, new connections go to the new
+    /// relay and open ones finish on the relay they started on. Each relay's engine has a lane;
+    /// an engine left behind stops once its lane carries nothing. tunnelQueue only.
+    private var splitter: FlowSplitter?
+    private var lanes: [String: (lane: FlowSplitter.Lane, engine: PacketTunnelEngine)] = [:]
+    private var laneCount = 0
+    /// Engines left behind whose lane is done but whose fast-web streams are still open.
+    private var lingering: [PacketTunnelEngine] = []
+    /// The device's public address moving (a Starlink PoP change): look for a nearer relay. Control queue.
+    private let exitWatch = ExitWatch()
+    private var exitMoved = false
     private var noCarrierSince: Date?
     private var switching = false
     private let events = TunnelEventLog()
@@ -69,20 +95,13 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             profile = loaded.0
             carriers = loaded.1
             profileOptions = StoredProfile.options(from: proto)
+            homeProfile = profile
             if let region = profileOptions.region, let home = profile {   // Location: one region
                 var homeOnly = home
                 homeOnly.relays = []
                 regionFallback = homeOnly
-                if let address = region.address, !address.isEmpty {
-                    // dial the address (a new region's DNS name may be cached as missing); the key is
-                    // the one derived for the region's name, and the pin is still checked
-                    let key = home.keyDerivation ? Profile.relayKey(deviceKey: home.psk, relayName: region.host) : home.psk
-                    profile = Profile(host: address, port: region.port, psk: key, pin: region.pin, name: home.name,
-                                      proto: home.proto, altPorts: home.altPorts, relays: [], keyDerivation: false)
-                } else {
-                    profile = Profile(host: region.host, port: region.port, psk: home.psk, pin: region.pin, name: home.name,
-                                      proto: home.proto, altPorts: home.altPorts, relays: [], keyDerivation: home.keyDerivation)
-                }
+                placeOverride = RegionNames.city(region.key)
+                profile = Self.regionProfile(region, address: region.address, home: home)
             } else if profileOptions.homeOnly {
                 profile?.relays = []   // the home relay only: one exit IP
             }
@@ -123,6 +142,10 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                 self.events.add("region \(profile.host) not reachable: using Home")
                 self.regionFallback = nil
                 self.profile = home
+                self.placeOverride = "Home"
+                if let region = self.profileOptions.region, let stored = self.homeProfile {
+                    self.waitForRegion(region, home: stored)
+                }
                 RelayChooser(factory: NWCarrierTransportFactory(), queue: self.control).probe(home) { [weak self] ranked in
                     self?.startFirst(of: ranked.filter(\.answered), completionHandler: completionHandler)
                 }
@@ -130,6 +153,117 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             }
             self.startFirst(of: answered, completionHandler: completionHandler)
         }
+    }
+
+    /// The relay to dial for a chosen region. With its address known, the address is dialled (a new
+    /// region's DNS name may be cached as missing); the key is the one derived for the region's name,
+    /// and the pin is still checked.
+    static func regionProfile(_ region: StoredProfile.ChosenRegion, address: String?, home: Profile) -> Profile {
+        if let address = address, !address.isEmpty {
+            let key = home.keyDerivation ? Profile.relayKey(deviceKey: home.psk, relayName: region.host) : home.psk
+            return Profile(host: address, port: region.port, psk: key, pin: region.pin, name: home.name,
+                           proto: home.proto, altPorts: home.altPorts, relays: [], keyDerivation: false)
+        }
+        return Profile(host: region.host, port: region.port, psk: home.psk, pin: region.pin, name: home.name,
+                       proto: home.proto, altPorts: home.altPorts, relays: [], keyDerivation: home.keyDerivation)
+    }
+
+    /// Running through Home because the chosen region did not answer (it is starting, or off): checks
+    /// every 15 s, then every 2 minutes after the first 6, and moves to the region once it answers.
+    /// When the app had just asked for it to start, a notification says it is ready, or that it did
+    /// not start. This keeps working with the app closed.
+    private func waitForRegion(_ region: StoredProfile.ChosenRegion, home: Profile) {
+        regionTimer?.cancel()
+        let city = RegionNames.city(region.key)
+        let started = Date()
+        let requested = profileOptions.regionStart.map { Date().timeIntervalSince1970 - $0 < 600 } ?? false
+        var toldFailure = false
+        var lastTry = Date.distantPast
+        let timer = DispatchSource.makeTimerSource(queue: control)
+        timer.schedule(deadline: .now() + 15, repeating: 15)
+        timer.setEventHandler { [weak self] in
+            guard let self = self, self.running, !self.switching else { return }
+            if Date().timeIntervalSince(started) > 360 {
+                if requested, !toldFailure {
+                    toldFailure = true
+                    self.notify("\(city) didn’t start", "Try again in a few minutes.")
+                }
+                guard Date().timeIntervalSince(lastTry) > 120 else { return }
+            }
+            lastTry = Date()
+            self.switching = true
+            Self.resolve(region.host) { address in
+                self.control.async {
+                    let target = Self.regionProfile(region, address: address ?? region.address, home: home)
+                    RelayChooser(factory: NWCarrierTransportFactory(), queue: self.control).probe(target) { ranked in
+                        guard self.running, let best = ranked.first(where: \.answered) else {
+                            self.switching = false
+                            return
+                        }
+                        self.events.add("region \(region.host) is up: moving to it")
+                        self.placeOverride = city
+                        self.startEngine(best) { error in
+                            self.control.async {
+                                self.switching = false
+                                if let error = error {
+                                    self.placeOverride = "Home"
+                                    self.events.add("region \(region.host) failed, staying on Home: \(error)")
+                                    return
+                                }
+                                self.regionTimer?.cancel()
+                                self.regionTimer = nil
+                                self.profile = target
+                                if requested { self.notify("\(city) is ready", "You’re connected through \(city).") }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        timer.resume()
+        regionTimer = timer
+    }
+
+    /// A name's IPv4 address from 1.1.1.1 over HTTPS, bypassing the system's cache, where a region's
+    /// new name may still be remembered as missing. Nil when it has none yet.
+    static func resolve(_ host: String, done: @escaping (String?) -> Void) {
+        var components = URLComponents(string: "https://1.1.1.1/dns-query")
+        components?.queryItems = [URLQueryItem(name: "name", value: host), URLQueryItem(name: "type", value: "A")]
+        guard let url = components?.url else {
+            done(nil)
+            return
+        }
+        var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 8)
+        request.setValue("application/dns-json", forHTTPHeaderField: "Accept")
+        let config = URLSessionConfiguration.ephemeral
+        config.connectionProxyDictionary = [:]
+        URLSession(configuration: config).dataTask(with: request) { data, _, _ in
+            struct Answer: Decodable {
+                let type: Int
+                let data: String
+            }
+            struct Reply: Decodable {
+                let answers: [Answer]?
+                enum CodingKeys: String, CodingKey { case answers = "Answer" }
+            }
+            let reply = data.flatMap { try? JSONDecoder().decode(Reply.self, from: $0) }
+            done(reply?.answers?.first { $0.type == 1 }?.data)
+        }.resume()
+    }
+
+    private func notify(_ title: String, _ body: String) {
+        let content = UNMutableNotificationContent()
+        content.title = title
+        content.body = body
+        UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: UUID().uuidString, content: content, trigger: nil))
+    }
+
+    /// "Home", or the region's city, for the widgets.
+    private func placeName(_ host: String) -> String {
+        if let place = placeOverride { return place }
+        if host == homeProfile?.host { return "Home" }
+        let label = host.split(separator: ".").first.map(String.init) ?? host
+        return RegionNames.cities[label] ?? "Home"
     }
 
     /// Milliseconds to open a TCP connection (nil: no answer within 5 s).
@@ -177,29 +311,54 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         }
     }
 
-    /// Brings up an engine on one relay, applies its settings and moves the packet flow onto it.
-    /// A running engine (the relay being left) is stopped once the new one has its configuration.
-    private func startEngine(_ probe: RelayProbe, completion: @escaping (Error?) -> Void) {
+    /// Starts one engine on its relay. The first one applies the tunnel settings. A move from one Swift
+    /// engine to another keeps them: the new relay gets the new connections and open ones finish on the
+    /// relay they started on (FlowSplitter). With the Rust core, the relay being left is stopped once the
+    /// new one has its configuration.
+    private func run(_ engine: any TunnelEngine, on probe: RelayProbe, completion: @escaping (Error?) -> Void) {
         let relayProfile = probe.profile
-        let engine = PacketTunnelEngine(profile: relayProfile, factory: NWCarrierTransportFactory(),
-                                        options: CarrierPool.Options(carriers: carriers, packetMode: true), queue: tunnelQueue)
-        engine.onConfigChange = { [weak self] config in
-            self?.log.notice("relay assigned a new address \(config.ipv4 ?? "-", privacy: .public); re-applying")
-            self?.apply(config, relayHost: relayProfile.host, proxyPort: self?.proxy?.port) { _ in }
+        let swift = engine as? PacketTunnelEngine
+        engine.onConfigChange = { [weak self, weak engine] config in   // on tunnelQueue
+            guard let self = self, let engine = engine else { return }
+            if let entry = self.lanes.values.first(where: { $0.engine === engine }) {
+                guard let address = IPv4Header.parse(config.ipv4 ?? "") else { return }
+                self.log.notice("relay assigned a new address \(config.ipv4 ?? "-", privacy: .public)")
+                self.splitter?.setAddress(address, for: entry.lane)
+                return
+            }
+            self.log.notice("relay assigned a new address \(config.ipv4 ?? "-", privacy: .public); re-applying")
+            self.apply(config, relayHost: relayProfile.host, proxyPort: self.proxyPort) { _ in }
+        }
+        swift?.onExit = { [weak self] address in
+            guard let self = self else { return }
+            self.control.async {
+                if self.exitWatch.observe(address) { self.exitMoved = true }
+            }
         }
         engine.onReadyCountChange = { [weak self] ready in
             guard let self = self, self.running else { return }
             self.reasserting = ready == 0
             self.control.async { self.noCarrierSince = ready == 0 ? (self.noCarrierSince ?? Date()) : nil }
         }
-        engine.start { [weak self] result in
+        engine.start(timeout: 45) { [weak self] result in
             guard let self = self else { return }
             switch result {
             case .failure(let error):
+                engine.stop()
                 completion(error)
             case .success(let config):
-                let previous = self.engine
-                previous?.stop()
+                let address = IPv4Header.parse(config.ipv4 ?? "") ?? []
+                if let swift = swift, let splitter = self.splitter {   // a move: the system keeps its settings
+                    self.startProxy(for: swift) { _ in
+                        self.tunnelQueue.async {
+                            self.addLane(splitter, engine: swift, address: address, probe: probe, config: config)
+                            completion(nil)
+                        }
+                    }
+                    return
+                }
+                if swift == nil { self.dropLanes() }
+                self.engine?.stop()
                 self.startProxy(for: engine) { proxyPort in
                     self.apply(config, relayHost: relayProfile.host, proxyPort: proxyPort) { error in
                         if let error = error {
@@ -207,23 +366,98 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                             completion(error)
                             return
                         }
-                        self.engine = engine
-                        self.control.async {
-                            self.current = probe
-                            self.noCarrierSince = nil
-                        }
-                        if let home = self.home {
+                        self.proxyPort = proxyPort
+                        if let swift = swift {
                             self.tunnelQueue.async {
-                                home.attach(to: engine, tunnelAddress: config.ipv4, tunnelPrefix: config.prefix)
+                                let splitter = FlowSplitter(io: PacketFlowIO(flow: self.packetFlow), systemAddress: address,
+                                                            queue: self.tunnelQueue)
+                                splitter.onLaneIdle = { [weak self] lane in self?.laneDone(lane) }
+                                self.splitter = splitter
+                                self.addLane(splitter, engine: swift, address: address, probe: probe, config: config)
+                                completion(nil)
                             }
+                            return
                         }
-                        engine.attach(PacketFlowIO(flow: self.packetFlow))
-                        self.log.info("up via \(relayProfile.host, privacy: .public): address \(config.ipv4 ?? "-", privacy: .public)")
-                        self.events.add("up via \(relayProfile.host):\(relayProfile.port), address \(config.ipv4 ?? "-")")
+                        self.attachRust(engine, probe: probe, config: config)
                         completion(nil)
                     }
                 }
             }
+        }
+    }
+
+    /// The Rust core takes the whole packet flow.
+    private func attachRust(_ engine: any TunnelEngine, probe: RelayProbe, config: TunnelConfig) {
+        let relayProfile = probe.profile
+        self.engine = engine
+        control.async {
+            self.current = probe
+            self.noCarrierSince = nil
+        }
+        if let home = home {
+            tunnelQueue.async { home.attach(to: engine, tunnelAddress: config.ipv4, tunnelPrefix: config.prefix) }
+        }
+        engine.attach(PacketFlowIO(flow: packetFlow))
+        log.info("up via \(relayProfile.host, privacy: .public): address \(config.ipv4 ?? "-", privacy: .public)")
+        events.add("up via \(relayProfile.host):\(relayProfile.port), address \(config.ipv4 ?? "-"), rust core \(RustCore.version ?? "?")")
+        WidgetState(connected: true, place: placeName(relayProfile.host), ms: nil).save()
+    }
+
+    /// Stops every relay the flow splitter was sharing the flow with (a move to the Rust core, or the
+    /// tunnel stopping). Any queue.
+    private func dropLanes() {
+        tunnelQueue.async {
+            self.lanes.values.forEach { $0.engine.stop() }
+            self.lingering.forEach { $0.stop() }
+            self.lanes = [:]
+            self.lingering = []
+            self.splitter = nil
+        }
+    }
+
+    /// Gives an engine the new connections. On tunnelQueue.
+    private func addLane(_ splitter: FlowSplitter, engine: PacketTunnelEngine, address: [UInt8], probe: RelayProbe,
+                         config: TunnelConfig) {
+        let relayProfile = probe.profile
+        let previous = self.engine
+        laneCount += 1
+        let lane = splitter.addLane(name: "\(relayProfile.host)#\(laneCount)", address: address)
+        lanes[lane.name] = (lane, engine)
+        self.engine = engine
+        control.async {
+            self.current = probe
+            self.noCarrierSince = nil
+        }
+        home?.attach(to: engine, tunnelAddress: config.ipv4, tunnelPrefix: config.prefix)
+        engine.attach(lane)
+        if let previous = previous as? PacketTunnelEngine, previous.pool.readyCarriers.isEmpty,
+           let old = lanes.values.first(where: { $0.engine === previous }) {
+            splitter.retire(old.lane)   // no carriers: its connections cannot finish there
+        }
+        log.info("up via \(relayProfile.host, privacy: .public): address \(config.ipv4 ?? "-", privacy: .public)")
+        events.add("up via \(relayProfile.host):\(relayProfile.port), address \(config.ipv4 ?? "-")")
+        WidgetState(connected: true, place: placeName(relayProfile.host), ms: nil).save()
+    }
+
+    /// A relay left behind carries no connection any more: disconnect it (once its fast-web streams
+    /// are done too). On tunnelQueue.
+    private func laneDone(_ lane: FlowSplitter.Lane) {
+        guard let entry = lanes.removeValue(forKey: lane.name) else { return }
+        events.add("relay \(entry.engine.pool.profile.host): open connections done")
+        if entry.engine.streams.activeStreams > 0 {
+            lingering.append(entry.engine)
+        } else {
+            entry.engine.stop()
+        }
+    }
+
+    /// Every 30 s: drop ended connections and disconnect relays that no longer carry any. On tunnelQueue.
+    private func sweepLanes() {
+        splitter?.sweep()
+        lingering.removeAll { engine in
+            guard engine.streams.activeStreams == 0 else { return false }
+            engine.stop()
+            return true
         }
     }
 
@@ -246,6 +480,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                 }
                 stealth.run()
                 self?.running = true
+                WidgetState(connected: true, place: "Home", ms: nil).save()
                 completionHandler(nil)
             }
         } catch {
@@ -254,10 +489,22 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         }
     }
 
-    /// Fast web: the local HTTPS proxy (stream mode) for this engine. Started once, moved to each new
-    /// engine; nil port when it is off or could not start (the tunnel then runs packet mode only).
-    private func startProxy(for engine: PacketTunnelEngine, completion: @escaping (UInt16?) -> Void) {
+    /// Fast web: the local HTTPS proxy (stream mode) for this engine. The Swift one is started once and
+    /// moved to each new Swift engine; the Rust core runs its own. Nil port when it is off or could not
+    /// start (the tunnel then runs packet mode only).
+    private func startProxy(for engine: any TunnelEngine, completion: @escaping (UInt16?) -> Void) {
         guard profileOptions.fastWeb else { completion(nil); return }
+        if let rust = engine as? ProxyTunnelEngine {
+            tunnelQueue.async {
+                self.proxy?.stop()
+                self.proxy = nil
+                let port = rust.startProxy()
+                self.events.add(port.map { "fast web: rust proxy on 127.0.0.1:\($0)" } ?? "fast web off: rust proxy did not start")
+                completion(port)
+            }
+            return
+        }
+        guard let engine = engine as? PacketTunnelEngine else { completion(nil); return }
         if let proxy = proxy {
             tunnelQueue.async {
                 proxy.mux = engine.streams
@@ -282,17 +529,24 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     }
 
     /// Every few minutes: if the relay has had no carrier for a while, or the half-hourly re-check
-    /// finds a relay that is clearly faster, move to it.
+    /// finds a relay that is clearly faster, move to it. The same check runs at once when the
+    /// device's public address has moved (ExitWatch: a Starlink PoP change).
     private func startRecheckTimer() {
         guard let profile = profile, profile.endpoints.count > 1 else { return }
         let timer = DispatchSource.makeTimerSource(queue: control)
         var lastCheck = Date()
         timer.schedule(deadline: .now() + 30, repeating: 30)
         timer.setEventHandler { [weak self] in
-            guard let self = self, self.running, !self.switching else { return }
+            guard let self = self, self.running else { return }
+            self.tunnelQueue.async { self.sweepLanes() }
+            if self.exitWatch.tick() { self.exitMoved = true }
+            guard !self.switching else { return }
             let dead = self.noCarrierSince.map { Date().timeIntervalSince($0) > Self.deadRelayAfter } ?? false
-            guard dead || Date().timeIntervalSince(lastCheck) > Self.recheckInterval else { return }
+            let moved = self.exitMoved
+            guard dead || moved || Date().timeIntervalSince(lastCheck) > Self.recheckInterval else { return }
             lastCheck = Date()
+            self.exitMoved = false
+            if moved { self.events.add("exit moved: looking for a nearer relay") }
             self.recheck(profile, currentIsDead: dead)
         }
         timer.resume()
@@ -335,10 +589,18 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         memoryTimer = nil
         recheckTimer?.cancel()
         recheckTimer = nil
+        regionTimer?.cancel()
+        regionTimer = nil
         pathMonitor?.cancel()
         pathMonitor = nil
         engine?.stop()
         engine = nil
+        dropLanes()
+        if var state = WidgetState.load() {
+            state.connected = false
+            state.ms = nil
+            state.save()
+        }
         let proxy = self.proxy, home = self.home, stealth = self.stealth
         self.proxy = nil
         self.home = nil
@@ -349,6 +611,59 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             stealth?.stop()
         }
         completionHandler()
+    }
+
+    /// Speed test commands from the app; the answer is SpeedTestStatus as JSON. The satmux side goes
+    /// through Fast web's local proxy (the Rust core's own with the Rust engine), or one started for the test.
+    private func handleSpeedTest(_ command: String, completionHandler: ((Data?) -> Void)?) {
+        let reply = { (status: SpeedTestStatus) in completionHandler?(try? JSONEncoder().encode(status)) }
+        if command == "stop" {
+            speedTest.stop()
+            reply(speedTest.current())
+            return
+        }
+        guard command.hasPrefix("start"), !speedTest.current().running else {
+            reply(speedTest.current())
+            return
+        }
+        guard let engine = engine, stealth == nil else {
+            reply(SpeedTestStatus(running: false, error: "Connect to run a speed test."))
+            return
+        }
+        let name = command.dropFirst("start".count).trimmingCharacters(in: .whitespaces)
+        let network = name.isEmpty ? nil : name
+        let begin = { [weak self] (port: UInt16, finished: @escaping () -> Void) in
+            guard let self = self else { return }
+            self.speedTest.start(proxyPort: port, network: network, finished: finished)
+            reply(self.speedTest.current())
+        }
+        if let rust = engine as? ProxyTunnelEngine {
+            tunnelQueue.async {
+                guard let port = rust.startProxy() else {
+                    reply(SpeedTestStatus(running: false, error: "Speed Test isn’t available right now."))
+                    return
+                }
+                begin(port) {}
+            }
+            return
+        }
+        guard let engine = engine as? PacketTunnelEngine else {
+            reply(SpeedTestStatus(running: false, error: "Speed Test isn’t available right now."))
+            return
+        }
+        if let proxy = proxy, proxy.port != 0 {
+            begin(proxy.port) {}
+            return
+        }
+        let own = LocalHTTPSProxy(queue: tunnelQueue)
+        own.start { [tunnelQueue] result in
+            guard case .success(let port) = result else {
+                reply(SpeedTestStatus(running: false, error: "Speed Test isn’t available right now."))
+                return
+            }
+            own.mux = engine.streams
+            begin(port) { tunnelQueue.async { own.stop() } }
+        }
     }
 
     /// The app asks for statistics with the message "stats"; the answer is TunnelStats as JSON.
@@ -383,6 +698,11 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             }
             return
         }
+        // "speedtest start <network>", "speedtest status", "speedtest stop": see TunnelSpeedTest.
+        if let text = String(data: messageData, encoding: .utf8), text.hasPrefix("speedtest ") {
+            handleSpeedTest(String(text.dropFirst("speedtest ".count)), completionHandler: completionHandler)
+            return
+        }
         if let stealth = stealth {   // Amnezia only: no satmux engine
             var stats = TunnelStats()
             stats.relay = "Home VPN (Stealth Mode)"
@@ -407,6 +727,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             return
         }
         var stats = engine.currentStats()
+        stats.engine = engine is PacketTunnelEngine ? "Swift" : "Rust"
         if let home = home {
             stats.homeNetwork = tunnelQueue.sync { home.status }
         }
@@ -432,6 +753,47 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         engine?.reconnect()
     }
 
+}
+
+// Engine choice: the Rust core (Rust Engine) or the Swift engine.
+extension PacketTunnelProvider {
+    /// Brings up an engine on one relay (the Rust core with Rust Engine on, else the Swift engine),
+    /// applies its settings and moves the packet flow onto it. When the Rust core fails, the Swift
+    /// engine tries the same relay. Call on `control`.
+    private func startEngine(_ probe: RelayProbe, completion: @escaping (Error?) -> Void) {
+        let options = CarrierPool.Options(carriers: carriers, packetMode: true)
+        let host = probe.profile.host
+        if profileOptions.rustCore, !rustFailed {
+            do {
+                if let rust = try RustCore.makeEngine(profile: probe.profile, options: options, client: "satmux-apple",
+                                                      queue: tunnelQueue) {
+                    run(rust, on: probe) { [weak self] error in
+                        guard let error = error else { return completion(nil) }
+                        guard let self = self else { return completion(error) }
+                        self.events.add("rust core failed on \(host): \(error); trying the swift engine")
+                        self.control.async {
+                            self.run(self.swiftEngine(probe, options), on: probe) { swiftError in
+                                if swiftError == nil {
+                                    self.control.async { self.rustFailed = true }
+                                    self.events.add("swift engine for the rest of this run")
+                                }
+                                completion(swiftError)
+                            }
+                        }
+                    }
+                    return
+                }
+            } catch {
+                rustFailed = true
+                events.add("rust core did not start: \(error); using the swift engine")
+            }
+        }
+        run(swiftEngine(probe, options), on: probe, completion: completion)
+    }
+
+    private func swiftEngine(_ probe: RelayProbe, _ options: CarrierPool.Options) -> PacketTunnelEngine {
+        PacketTunnelEngine(profile: probe.profile, factory: NWCarrierTransportFactory(), options: options, queue: tunnelQueue)
+    }
 }
 
 // Helpers: memory watch, settings, address resolution, path monitor.

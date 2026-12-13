@@ -15,6 +15,7 @@ NFT_TABLE=satmux_login
 
 stop() {
 	nft delete table inet "$NFT_TABLE" 2>/dev/null || true
+	ip rule del fwmark "$MARK/0xffff" table "$TABLE" 2>/dev/null || true
 	ip rule del fwmark "$MARK" table "$TABLE" 2>/dev/null || true
 	ip route flush table "$TABLE" 2>/dev/null || true
 	rm -f "$STATE"
@@ -32,9 +33,12 @@ case "${1:-}" in
 	"") echo "usage: login.sh <interface> [minutes] | --stop | --status" >&2; exit 2 ;;
 	*)
 		# shellcheck disable=SC1091  # OpenWrt library, present on the router
+		# OpenWrt's network.sh reads globals it never sets (__NETWORK_CACHE): not under set -u
+		set +u
 		. /lib/functions/network.sh
 		network_get_device dev "$1" || { echo "no device for $1" >&2; exit 1; }
 		network_get_gateway gw "$1" || { echo "no gateway for $1 (not connected?)" >&2; exit 1; }
+		set -u
 		minutes="${2:-5}" ;;
 esac
 case "$minutes" in ''|*[!0-9]*) echo "minutes: a number" >&2; exit 2 ;; esac
@@ -48,17 +52,17 @@ nft -f - <<NFT
 table inet $NFT_TABLE {
 	chain prerouting {
 		type filter hook prerouting priority mangle; policy accept;
-		iifname { $lan_set } ip daddr != { ${SATMUX_PRIVATE:-10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 169.254.0.0/16} } meta mark set $MARK
+		iifname { $lan_set } ip daddr != { ${SATMUX_PRIVATE:-10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 169.254.0.0/16} } meta mark set meta mark & 0xffff0000 | $MARK
 	}
 	chain postrouting {
 		type nat hook postrouting priority srcnat; policy accept;
-		oifname "$dev" meta mark $MARK masquerade
+		oifname "$dev" meta mark & 0xffff == $MARK masquerade
 	}
 }
 NFT
 # ... and route it out of that uplink only
 ip route replace default via "$gw" dev "$dev" table "$TABLE"
-ip rule add fwmark "$MARK" table "$TABLE" priority 100
+ip rule add fwmark "$MARK/0xffff" table "$TABLE" priority 100
 echo "$dev $(( $(date +%s) + minutes * 60 ))" > "$STATE"
 ( sleep $((minutes * 60)); "$0" --status >/dev/null ) >/dev/null 2>&1 &
 logger -t satmux "login mode: web traffic leaves via $dev for $minutes min" 2>/dev/null || true

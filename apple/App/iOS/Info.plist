@@ -31,6 +31,8 @@
 			</array>
 		</dict>
 	</array>
+	<key>NSLocationWhenInUseUsageDescription</key>
+	<string>Satmux reads the name of your Wi-Fi network to stay off on the networks you trust. Your location isn’t stored or sent.</string>
 	<key>NSCameraUsageDescription</key>
 	<string>Scan the QR code of a relay profile.</string>
 	<key>CFBundleDocumentTypes</key>

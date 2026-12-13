@@ -7,7 +7,7 @@ Wants=network-online.target
 [Service]
 Type=simple
 EnvironmentFile=-/etc/default/satmux
-ExecStart=/usr/bin/python3 /opt/satmux/satmux.py server --state-dir /var/lib/satmux --keyring /var/lib/satmux/keyring.txt --health-port 8445 $SATMUX_ARGS
+ExecStart=/opt/satmux/relay-start --state-dir /var/lib/satmux --keyring /var/lib/satmux/keyring.txt --health-port 8445 $SATMUX_ARGS
 ExecReload=/bin/kill -HUP $MAINPID
 Restart=always
 RestartSec=2

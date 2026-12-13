@@ -129,6 +129,6 @@ def test_relay_userdata_carries_the_admin_key(tmp_path, home):
     assert r.returncode == 0, r.stderr
     assert "--admin-pubkey /opt/satmux-release/admin.pub --admin-from 192.0.2.0/24" in r.stdout
     priv = subprocess.run([sys.executable, os.path.join(ROOT, "scripts", "relay-userdata.py"), "--ref", "HEAD",
-                           "--host", "home.example", "--admin-pubkey", auth.signing_key, "--admin-from", "10.0.0.0/8"],
+                           "--host", "home.example", "--admin-pubkey", auth.signing_key, "--admin-from", "198.51.100.0/24"],
                           capture_output=True, text=True, cwd=ROOT)
     assert priv.returncode != 0 and "not a PEM public key" in priv.stderr

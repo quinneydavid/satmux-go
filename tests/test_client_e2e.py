@@ -55,6 +55,8 @@ def client(request, relay_factory, tmp_path):
                                       proto=5 if request.param == "v5" else 0)
         proc, ports = start_client(relay, ["--profile", uri], tmp_path)
     else:
+        if os.environ.get("SATMUX_RELAY"):
+            pytest.skip("the Rust relay has no legacy v3 carrier")
         legacy = free_port()
         relay = relay_factory("--allow-cidr", "127.0.0.0/8", "--legacy-port", str(legacy))
         wait_port(legacy, relay.proc)

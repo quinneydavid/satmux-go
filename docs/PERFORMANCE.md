@@ -109,11 +109,11 @@ will pass.
 
 ## 6. Compression
 
-`FT_DATA_ZLIB` frames carry zlib-compressed stream data. The relay compresses plain-HTTP streams
-and fetch responses (level 6). Streams to port 443 are sent raw (level 0): TLS records are encrypted
-and do not compress. The fetch request itself always goes up
-compressed. The Statistics screen reports bytes before and after compression from the relay's
-counters.
+`FT_DATA_ZLIB` frames carry zlib-compressed stream data. Streams to port 443 are sent raw. Other
+streams start at level 1 and stop compressing for good when the first chunk is a TLS record
+(`0x14`-`0x17`, then `0x03`) or when two chunks do not shrink: SSH, IMAPS, HTTPS on other ports and
+already-compressed data cost no zlib time. Fetch requests and responses use level 6. The Statistics
+screen reports bytes before and after compression from the relay's counters.
 
 ## 7. TCP, UDP and QUIC
 
@@ -156,7 +156,8 @@ Traffic enters the internet at the operator's ground station (GX: often the Neth
 North America; Pacific GEO flights: Hawaii). Each exchange also includes the ground path from there
 to the relay and the origin. The relay records where carriers arrive from (city level) and the round trip; with
 automatic regions, satmuxctl starts the region nearest that exit when it is at least 2000 km closer
-than home. A region that nobody uses for 15 minutes is stopped.
+than home. On Starlink the exit is placed at the PoP city from Starlink's geofeed, and a PoP change
+starts the region nearest the new one. A region that nobody uses for 15 minutes is stopped.
 
 ## 10. Measured
 
@@ -171,6 +172,33 @@ than home. A region that nobody uses for 15 minutes is stopped.
 
 Reproduce (Docker, root): `bash scripts/lab/geo-lab.sh --rtt 600 --loss 0.5 --down 5mbit --up 2mbit`,
 `bash scripts/lab/bond-lab.sh`, `bash scripts/lab/ssh-lab.sh`.
+
+## 11. Relay CPU
+
+`scripts/bench/relay_cpu.py` runs a relay, the satmux client and a local origin on one machine and
+reads the relay's CPU time from `/proc/<pid>/stat` around each workload: 8 parallel stream
+downloads, 1,000 small stream opens, and UDP packets of 1,200 bytes over a carrier to the loopback
+backend (which also computes the echo's checksums in Python, so packet figures are an upper bound).
+4 vCPU VM, Python 3.12:
+
+| | Before | Level 1, stop on TLS or 2 misses | With uvloop |
+|---|---|---|---|
+| Stream download (non-443 port, incompressible) | 25.1 CPU-s/GB, 316 Mbit/s | 3.3 CPU-s/GB, 1,790 Mbit/s | 24.0 CPU-s/GB (before the change) |
+| Stream open | 0.74 ms | 0.81 ms | 0.45 ms |
+| Packet mode | 24.7 µs/packet, 20,000 pps | 27.1 µs/packet | 22.5 µs/packet |
+
+Port-443 streams were already sent raw, so the stream gain applies to encrypted traffic on other
+ports. Packet mode (the apps) is Python's per-packet cost; profiling shows no single hot spot left
+in it.
+
+Rust relay (`rust/satmux-relay`), same 4 vCPU VM (`scripts/bench/relay_cpu.py --gb 1`, median of
+3 runs):
+
+| | Rust relay (before) | Rust relay (after) |
+|---|---|---|
+| Stream download (non-443 port, incompressible) | 2.26 CPU-s/GB, 1,959 Mbit/s | 1.83 CPU-s/GB, 1,881 Mbit/s |
+| Stream open | 0.350 ms | 0.250 ms |
+| Packet mode | 17.8 µs/packet (14.79 CPU-s/GB), 20,381 pps | 3.8 µs/packet (3.17 CPU-s/GB), 28,279 pps |
 
 ## Limits
 

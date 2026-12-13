@@ -82,7 +82,7 @@ QUIC, measurements), [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) (diagrams),
 |---|---|---|
 | Relay | `satmux.py server`: carriers, streams, packet tunnel (TUN + NAT), signed keyring updates, stats | a small VM at home (Debian 13), rebuilt from cloud-init, keys on a second disk |
 | satmuxctl | key authority, dynamic DNS (Cloudflare), regions on Vultr, web page with Settings | Docker or Kubernetes on your network, behind your login proxy |
-| Region relays | the same relay on Vultr VMs, started on request, stopped 15 min after the last device | any of Vultr's locations, up to 10 per device |
+| Region relays | the same relay on Vultr VMs, started on request, stopped 15 min after the last device | near satellite Wi-Fi exits; started automatically |
 | Apps | iOS / iPadOS / macOS Network Extension: carriers, Local HTTPS Proxy (streams), packet tunnel, AmneziaWG (amneziawg-go 2.0) | `apple/` |
 | Laptop client | `satmux.py client`: SOCKS5 / HTTP CONNECT, ground fetch, several uplinks | any OS with Python 3.9+ |
 | Router | OpenWrt package: transparent streams for every device, two-seat bonding, captive-portal login, Stealth Mode switch | `router/` |
@@ -102,6 +102,7 @@ first device, app. Optional: Vultr key for regions, AmneziaWG server for the hom
 ```text
 satmux.py             relay + laptop client (stdlib only)
 satmuxctl.py/.html    key authority, DNS, regions, page
+starlink.py           Starlink exit points from its geofeed (satmuxctl)
 deploy/               relay install (ground-relay.sh, relay-vm.sh), satmuxctl Dockerfile
 scripts/              relay-userdata.py (cloud-init), lab/ (GEO, SSH, bonding, router labs)
 apple/                SatmuxKit (Swift), App (iOS/macOS), AmneziaWG (Go bridge)

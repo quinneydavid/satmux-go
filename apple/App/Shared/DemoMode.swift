@@ -1,6 +1,7 @@
 #if DEBUG
 import Foundation
 import SatmuxProtocol
+import SatmuxSpeedTest
 import SatmuxTunnelCore
 #if os(iOS)
 import UIKit
@@ -8,8 +9,8 @@ import UIKit
 
 /// DEBUG builds only: `-satmuxDemo <screen>` fills the app with made-up data (no profile, no
 /// keys, no VPN) so every screen can be screenshotted in the simulator. iOS screens: main,
-/// location, profiles, diagnostics, statistics, welcome. macOS: panel, or a Settings page (general,
-/// profiles, statistics, diagnostics, advanced).
+/// location, profiles, diagnostics, statistics, speedtest, welcome. macOS: panel, or a Settings page
+/// (general, profiles, statistics, speedtest, diagnostics, advanced).
 enum DemoMode {
     /// The launch argument `-satmuxDemo x` lands in UserDefaults as "satmuxDemo" = "x".
     static var screen: String? { UserDefaults.standard.string(forKey: "satmuxDemo") }
@@ -18,7 +19,7 @@ enum DemoMode {
     static let host = "vpn.example.com"
 
     static var profile: Profile {
-        let relays = ["nl", "jp", "us", "usw", "au", "in"].map {
+        let relays = ["us", "de", "usw", "sg", "jp", "au"].map {
             RelayEndpoint(host: "\($0).\(host)", port: 8444, pin: Data(repeating: 0x5A, count: 32))
         }
         // Not a real key: 32 bytes of 0x01, and a pin no server has.
@@ -44,7 +45,7 @@ enum DemoMode {
         stats.bytesDown = 41_200_000
         stats.reconnects = 1
         stats.rttMs = 121
-        stats.address = "10.77.0.6"
+        stats.address = "192.0.2.6"
         stats.relay = host
         stats.homeNetwork = "connected"
         stats.packetsDiverted = 1_906
@@ -65,6 +66,24 @@ enum DemoMode {
         return stats
     }
 
+    /// Made-up results in the shape of a real one: a flight, then an airport.
+    static var speedTests: [SpeedTestResult] {
+        var flight = SpeedTestResult(time: Date().timeIntervalSince1970 - 20, network: "Inflight Wi-Fi")
+        flight.direct.pages = ["Wikipedia": 6800, "BBC News": 8900, "GitHub": 7400, "Apple": 6200]
+        flight.satmux.pages = ["Wikipedia": 2600, "BBC News": 3900, "GitHub": 3100, "Apple": 2400]
+        (flight.direct.web, flight.direct.ssh, flight.direct.mail) = (2600, 1900, 2700)
+        (flight.satmux.web, flight.satmux.ssh, flight.satmux.mail) = (900, 700, 900)
+        (flight.direct.latency, flight.direct.jitter, flight.direct.loss) = (641, 38, 1.6)
+        (flight.satmux.latency, flight.satmux.jitter, flight.satmux.loss) = (652, 29, 0)
+        var earlier = flight
+        earlier.time -= 3 * 3600
+        earlier.satmux.pages = ["Wikipedia": 3000, "BBC News": 4200, "GitHub": 3400, "Apple": 2900]
+        var airport = SpeedTestResult(time: Date().timeIntervalSince1970 - 26 * 3600, network: "Airport Wi-Fi")
+        airport.direct.pages = ["Wikipedia": 900, "BBC News": 1300, "GitHub": 1000, "Apple": 800]
+        airport.satmux.pages = ["Wikipedia": 850, "BBC News": 1150, "GitHub": 950, "Apple": 750]
+        return [flight, earlier, airport]
+    }
+
     static var live: [TunnelController.LiveSample] {
         let now = Date()
         return (0..<60).map { second in
@@ -79,14 +98,13 @@ enum DemoMode {
 
     static var regions: RegionsInfo? {
         let cities: [(String, String, String, String, [Double], String)] = [
-            ("nl", "Amsterdam", "NL", "Europe", [52.37, 4.90], "off"), ("gb", "London", "GB", "Europe", [51.51, -0.13], "off"),
-            ("de", "Frankfurt", "DE", "Europe", [50.11, 8.68], "off"),
             ("us", "New York", "US", "North America", [40.74, -74.17], "off"),
-            ("dfw", "Dallas", "US", "North America", [32.78, -96.80], "off"),
+            ("de", "Frankfurt", "DE", "Europe", [50.11, 8.68], "off"),
             ("usw", "Los Angeles", "US", "North America", [34.05, -118.24], "off"),
-            ("hnl", "Honolulu", "US", "North America", [21.31, -157.86], "off"),
+            ("sg", "Singapore", "SG", "Asia", [1.35, 103.82], "off"),
             ("jp", "Tokyo", "JP", "Asia", [35.68, 139.69], "on"), ("au", "Sydney", "AU", "Australia", [-33.87, 151.21], "off"),
-            ("in", "Mumbai", "IN", "Asia", [19.08, 72.88], "off")]
+            ("dfw", "Dallas", "US", "North America", [32.78, -96.80], "off"),
+            ("gb", "London", "GB", "Europe", [51.51, -0.13], "off")]
         let regions = cities.map { c in
             ["key": c.0, "city": c.1, "country": c.2, "continent": c.3, "loc": c.4, "host": "\(c.0).\(host)",
              "port": 8444, "pin": String(repeating: "ab", count: 32), "state": c.5] as [String: Any]
@@ -106,7 +124,7 @@ enum DemoMode {
         let now = Date().timeIntervalSince1970
         let minutes = 0..<60
         let json: [String: Any] = [
-            "minutes": 60, "server": "satmux 0.7.0", "uptime": 1_036_800, "now": now,
+            "minutes": 60, "server": "satmux 0.8.7", "uptime": 1_036_800, "now": now,
             "window": ["wire_up": 52_000_000, "wire_down": 244_000_000, "payload_up": 70_000_000,
                        "payload_down": 342_000_000, "dwire_up": 52_000_000, "dwire_down": 244_000_000,
                        "rtt_saved": 1_284, "tun_packets_up": 12_880, "tun_packets_down": 18_402, "drops": 3,

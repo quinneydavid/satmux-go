@@ -225,10 +225,12 @@ For a whole-device VPN the client sends IP packets instead of streams:
 
 1. On each carrier: `TUN_OPEN` with e.g. `{"client":"satmux-swift/0.2.0","want":["ipv4"]}`.
 2. The relay answers `TUN_CONFIG`:
-   `{"ipv4":"10.77.0.2","prefix":24,"gateway":"10.77.0.1","dns":["1.1.1.1","9.9.9.9"],"mtu":1380,"ipv6":null}`,
+   `{"ipv4":"192.0.2.2","prefix":24,"gateway":"192.0.2.1","dns":["1.1.1.1","9.9.9.9"],"mtu":1380,"ipv6":null}`,
    the same address for every carrier of the session, or `{"error":"..."}` (packet mode off,
-   address pool exhausted). It may carry `"stats_url": "http://10.77.0.1:8445/"`, the relay's
+   address pool exhausted). It may carry `"stats_url": "http://192.0.2.1:8445/"`, the relay's
    stats page, reachable through the tunnel; the apps read its `stats.json` for their stats screen.
+   `"exit": "203.0.113.7"` is the client's public address as the relay sees it on that carrier.
+   On Starlink it changes when the plane moves to another point of presence.
 3. Both sides send `IP` frames, one IPv4 packet each. The client puts a flow on the carrier its
    5-tuple hashes to (keeps a TCP flow in order); the relay does the same for replies. The flow
    hash both implementations use is `crc32(proto | min(a,b) | max(a,b))`, `a`/`b` = 4-byte

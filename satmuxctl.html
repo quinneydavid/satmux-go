@@ -1,176 +1,254 @@
 <!doctype html><html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1"><title>Satmux</title>
 <style nonce="__NONCE__">
-:root{--bg:#f2f2f7;--card:#fff;--ink:#000;--muted:#6b6b70;--line:#d1d1d6;--accent:#0a66d6;--bad:#c62a23;--good:#2fb34d;--warn:#e8a33a;--field:#f2f2f7}
-@media (prefers-color-scheme:dark){:root{--bg:#000;--card:#1c1c1e;--ink:#fff;--muted:#98989f;--line:#38383a;--accent:#3d8bfd;--bad:#ff6961;--good:#30d158;--warn:#ffb340;--field:#2c2c2e}}
-*{box-sizing:border-box}body{margin:0;font:17px/1.35 -apple-system,BlinkMacSystemFont,"Inter","Segoe UI",system-ui,sans-serif;background:var(--bg);color:var(--ink);-webkit-font-smoothing:antialiased}
-main{max-width:680px;margin:0 auto;padding:28px 16px 48px}
-h1{font-size:34px;font-weight:700;letter-spacing:-.4px;margin:8px 0 16px}
-.head{font-size:13px;color:var(--muted);text-transform:uppercase;letter-spacing:.2px;margin:22px 16px 8px}
-.group{background:var(--card);border-radius:12px;overflow:hidden}
-.row{min-height:48px;display:flex;align-items:center;justify-content:space-between;gap:12px;padding:8px 16px;border-bottom:.5px solid var(--line)}
-.row:last-child{border-bottom:0}.row.link{cursor:pointer}.row.link:hover{background:color-mix(in srgb,var(--line) 30%,transparent)}
-.sub{font-size:13px;color:var(--muted);margin-top:2px}.value{color:var(--muted);text-align:right}
-.foot{font-size:13px;line-height:18px;color:var(--muted);margin:8px 16px 0}
-.chev{color:var(--line);font-size:20px;line-height:1}
-.status{background:var(--card);border-radius:12px;padding:22px 16px;display:flex;gap:14px;align-items:center}
-.status svg{flex:none}.status b{font-size:20px;display:block}
-button{font:inherit;font-size:15px;border:0;border-radius:8px;padding:7px 14px;cursor:pointer;background:color-mix(in srgb,var(--accent) 14%,transparent);color:var(--accent);font-weight:600}
-button.primary{background:var(--accent);color:#fff}button.danger{background:color-mix(in srgb,var(--bad) 14%,transparent);color:var(--bad)}
-button.plain{background:none;padding:0;font-weight:400;font-size:17px}button:disabled{opacity:.45;cursor:default}
-.wide{width:100%;padding:12px;font-size:17px;margin-top:16px}
-input[type=text],input[type=password],input[type=number],select{font:inherit;font-size:16px;color:var(--ink);background:var(--field);border:0;border-radius:8px;padding:7px 10px;width:min(320px,55vw);text-align:right}
-input[type=number]{width:90px}select{width:auto;text-align:left}
+:root{--bg:#f2f2f7;--side:#ebebf0;--card:#fff;--ink:#000;--ink2:#3a3a3c;--muted:#6b6b70;--line:#d1d1d6;--hair:#e5e5ea;--accent:#0a66d6;--tint:#e8f0fb;--bad:#c62a23;--good:#1f8a3b;--warn:#b26b00;--field:#f2f2f7}
+@media (prefers-color-scheme:dark){:root{--bg:#000;--side:#111113;--card:#1c1c1e;--ink:#fff;--ink2:#d1d1d6;--muted:#98989f;--line:#38383a;--hair:#2c2c2e;--accent:#3d8bfd;--tint:#14243a;--bad:#ff6961;--good:#30d158;--warn:#ffb340;--field:#2c2c2e}}
+*{box-sizing:border-box}html,body{margin:0}
+body{font:15px/1.4 -apple-system,BlinkMacSystemFont,"Inter","Segoe UI",system-ui,sans-serif;background:var(--bg);color:var(--ink);-webkit-font-smoothing:antialiased}
+.app{display:flex;min-height:100vh}
+nav{flex:none;width:220px;background:var(--side);border-right:1px solid var(--line);padding:22px 12px;display:flex;flex-direction:column;gap:2px}
+nav .brand{font-size:20px;font-weight:700;padding:4px 12px 18px}
+nav a{display:block;padding:8px 12px;border-radius:8px;color:var(--ink);text-decoration:none}
+nav a:hover{background:color-mix(in srgb,var(--line) 45%,transparent)}
+nav a.on{background:var(--accent);color:#fff;font-weight:600}
+main{flex:1;min-width:0;padding:28px 40px 56px}
+.wrap{max-width:1000px}
+.top{display:flex;align-items:center;justify-content:space-between;gap:16px;flex-wrap:wrap;margin-bottom:20px}
+h1{font-size:28px;font-weight:700;letter-spacing:-.3px;margin:0}
+h2{font-size:13px;font-weight:500;color:var(--muted);text-transform:uppercase;margin:24px 16px 8px}
+.card{background:var(--card);border-radius:12px}
+.status{display:flex;align-items:center;gap:12px;padding:14px 18px;margin-bottom:20px}
+.status b{display:block;font-size:16px}.sub{font-size:13px;color:var(--muted)}
+.err{color:var(--bad);margin:0 0 16px}
+button,.btn{font:inherit;font-size:15px;font-weight:600;border:0;border-radius:8px;padding:8px 16px;cursor:pointer;background:var(--tint);color:var(--accent);text-decoration:none;display:inline-block;text-align:center}
+.primary{background:var(--accent);color:#fff}.danger{background:color-mix(in srgb,var(--bad) 14%,transparent);color:var(--bad)}
+.link{background:none;padding:0;font-weight:500;font-size:14px;color:var(--accent)}
+button:disabled{opacity:.45;cursor:default}
+.tablebox{overflow-x:auto}
+table{width:100%;border-collapse:collapse;min-width:620px}
+th{text-align:left;font-size:13px;font-weight:500;color:var(--muted);padding:12px 18px;border-bottom:1px solid var(--hair)}
+td{padding:12px 18px;border-bottom:1px solid var(--hair);color:var(--ink2);white-space:nowrap}
+tr:last-child td{border-bottom:0}td.name{color:var(--ink);font-weight:500}
+td.acts{text-align:right;white-space:nowrap}.sep{color:var(--line);padding:0 8px}
+.empty{padding:28px 18px;color:var(--muted);text-align:center}
+.row{min-height:48px;display:flex;align-items:center;justify-content:space-between;gap:12px;padding:8px 16px;border-bottom:1px solid var(--hair)}
+.row:last-child{border-bottom:0}
+input[type=text],input[type=password],input[type=number],select{font:inherit;color:var(--ink);background:var(--field);border:0;border-radius:8px;padding:7px 10px;width:min(220px,45vw);text-align:right}
+.row label{white-space:nowrap}
+input[type=number]{width:80px}select{width:auto;text-align:left}
+.unit{display:flex;align-items:center;gap:6px;color:var(--muted)}
 .switch{appearance:none;width:51px;height:31px;border-radius:16px;background:var(--line);position:relative;cursor:pointer;flex:none;transition:background .15s}
 .switch::after{content:"";position:absolute;top:2px;left:2px;width:27px;height:27px;border-radius:50%;background:#fff;box-shadow:0 2px 4px rgba(0,0,0,.2);transition:left .15s}
 .switch:checked{background:var(--good)}.switch:checked::after{left:22px}
+.cols{display:grid;grid-template-columns:repeat(auto-fit,minmax(380px,1fr));gap:4px 24px;align-items:start}
+.foot{font-size:13px;color:var(--muted);margin:8px 16px 0}
 .dot{display:inline-block;width:8px;height:8px;border-radius:50%;margin-right:6px;vertical-align:1px}
-.err{color:var(--bad);margin:12px 16px 0;font-size:15px}
-.sheet{position:fixed;inset:0;background:rgba(0,0,0,.35);display:flex;align-items:flex-end;justify-content:center;z-index:5}
-.sheet[hidden]{display:none}.panel{background:var(--bg);width:min(680px,100%);max-height:92vh;overflow:auto;border-radius:14px 14px 0 0;padding:8px 16px 32px}
-.bar{display:grid;grid-template-columns:1fr auto 1fr;align-items:center;height:48px}.bar b{font-size:17px}.bar .r{justify-self:end}
-.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(180px,1fr));gap:0 16px;padding:6px 16px 12px}
-.grid h3{grid-column:1/-1;font-size:13px;color:var(--muted);text-transform:uppercase;margin:14px 0 4px;font-weight:500}
-.grid label{display:flex;gap:8px;align-items:center;padding:5px 0;cursor:pointer}.grid input{accent-color:var(--accent);width:18px;height:18px}
-#qr{display:flex;justify-content:center;padding:16px}#qr svg{width:220px;height:220px;background:#fff;padding:10px;border-radius:12px}
-.mt{margin-top:12px}input.full{text-align:left;width:100%}.accent{color:var(--accent);text-decoration:none}.center{text-align:center}
-.dot.on{background:var(--good)}.dot.starting{background:var(--warn)}.dot.off{background:var(--line)}
-code{font-size:12px;word-break:break-all;color:var(--muted)}pre{margin:0;padding:12px 16px;white-space:pre-wrap}
-</style></head><body><main>
-<h1>Satmux</h1>
-<div class="status"><span id="statusicon"></span><div><b id="statustitle">Loading…</b><div class="sub" id="statusdetail"></div></div></div>
-<div class="err" id="err"></div>
+.dot.on{background:var(--good)}.dot.starting{background:var(--warn)}.dot.failing{background:var(--bad)}.dot.off{background:var(--line)}
+code{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px;color:var(--muted);word-break:break-all}
+.keyrow{display:flex;align-items:center;gap:12px;padding:10px 16px}.keyrow code{flex:1;min-width:0}
+.sheet{position:fixed;inset:0;background:rgba(0,0,0,.35);display:flex;align-items:flex-start;justify-content:center;padding:56px 16px;overflow:auto;z-index:5}
+.sheet[hidden]{display:none}
+.panel{background:var(--bg);width:100%;max-width:620px;border-radius:14px;box-shadow:0 20px 60px rgba(0,0,0,.25);padding:4px 24px 26px}
+.bar{display:grid;grid-template-columns:1fr auto 1fr;align-items:center;height:52px}.bar b{font-size:17px}.bar .r{justify-self:end}
+.bar .plain{background:none;padding:0;font-weight:400;font-size:16px;color:var(--accent);justify-self:start}.bar .plain.r{justify-self:end}
+.kinds{display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:8px}
+.kind{min-height:76px;border-radius:12px;border:2px solid transparent;background:var(--card);color:var(--ink);display:flex;flex-direction:column;align-items:center;justify-content:center;gap:6px;font-size:13px;font-weight:500;padding:8px 4px}
+.kind svg{stroke:var(--ink2)}.kind.on{border-color:var(--accent)}.kind.on svg{stroke:var(--accent)}
+ol.steps{list-style:none;margin:0;padding:0}
+ol.steps li{display:flex;align-items:center;gap:14px;padding:14px 16px;border-bottom:1px solid var(--hair)}
+ol.steps li:last-child{border-bottom:0}
+.num{flex:none;width:26px;height:26px;border-radius:50%;background:var(--tint);color:var(--accent);font-size:14px;font-weight:700;display:flex;align-items:center;justify-content:center}
+.grow{flex:1;min-width:0}
+#qr{display:flex;justify-content:center;padding:18px}#qr svg{width:220px;height:220px;background:#fff;padding:10px;border-radius:12px}
+.sr{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0)}
+.center{text-align:center}.mt{margin-top:16px}.full{width:100%;padding:12px;font-size:16px}
+.btns{display:flex;gap:12px;margin-top:20px}.btns>*{flex:1}
+@media (max-width:760px){.app{flex-direction:column}nav{width:auto;flex-direction:row;align-items:center;border-right:0;border-bottom:1px solid var(--line);padding:10px 12px;overflow-x:auto}
+ nav .brand{padding:0 12px 0 4px}main{padding:20px 16px 48px}.kinds{grid-template-columns:repeat(3,minmax(0,1fr))}.cols{grid-template-columns:1fr}}
+</style></head><body>
+<div class="app">
+<nav aria-label="Sections"><div class="brand">Satmux</div>
+<a href="#devices" id="nav-devices">Devices</a><a href="#regions" id="nav-regions">Regions</a><a href="#settings" id="nav-settings">Settings</a></nav>
+<main><div class="wrap">
+<div class="err" id="err" role="alert"></div>
 
-<div id="normal" hidden>
-<div class="head">Devices</div>
-<div class="group" id="devices"></div>
-<div class="group mt"><div class="row"><input type="text" id="newdev" class="full" placeholder="Name, e.g. iPhone" maxlength="40"><button class="primary" id="add">Add</button></div></div>
-<div class="foot">Each device gets its own key. Open its QR code on the device, or scan it with the device’s camera.</div>
+<section id="v-devices" hidden>
+<div class="top"><h1>Devices</h1><button class="primary" id="add">Add Device</button></div>
+<div class="card status"><span id="statusicon"></span><div><b id="statustitle">Loading…</b><div class="sub" id="statusdetail"></div></div></div>
+<div class="card tablebox"><table><thead><tr><th>Name</th><th>Type</th><th>Exit</th><th>Added</th><th><span class="sr">Actions</span></th></tr></thead>
+<tbody id="devices"></tbody></table></div>
+</section>
 
-<div class="head">Regions</div>
-<div class="group" id="regions"></div>
+<section id="v-regions" hidden>
+<div class="top"><h1>Regions</h1></div>
+<div class="card" id="regions"></div>
 <div class="foot" id="regionsfoot"></div>
-</div>
+</section>
 
-<div class="head">Domain</div>
-<div class="group">
-<div class="row"><span>Cloudflare API Token</span><input type="password" id="CF_API_TOKEN" autocomplete="off"></div>
-<div class="row"><span>Zone</span><input type="text" id="SATMUX_DNS_ZONE" placeholder="example.com"></div>
-<div class="row"><span>Server Name</span><input type="text" id="SATMUX_DNS_NAME" placeholder="vpn.example.com"></div>
-</div>
-<div class="foot">Satmux keeps your server name pointed at your home connection. The token needs DNS edit access to the zone.</div>
-
-<div class="head">Home Relay</div>
-<div class="group">
-<div class="row"><span>Address on Your Network</span><input type="text" id="SATMUX_HOME_RELAY" placeholder="192.168.1.20:8444"></div>
-</div>
-<div class="foot">Where Satmux reaches your home relay to send it device keys.</div>
-
-<div class="head">Cloud Regions</div>
-<div class="group">
-<div class="row"><span>Vultr API Key</span><input type="password" id="VULTR_API_KEY" autocomplete="off"></div>
-<div class="row"><span>Regions at Once</span><input type="number" id="SATMUX_MAX_RELAYS" min="1" max="10" placeholder="2"></div>
-<div class="row"><span>Turn Off After</span><span><input type="number" id="SATMUX_IDLE_MINUTES" min="5" max="240" placeholder="15"> min</span></div>
-<div class="row"><span>Longest Run</span><span><input type="number" id="SATMUX_MAX_HOURS" min="1" max="168" placeholder="48"> h</span></div>
-<div class="row"><span>Automatic Regions</span><input type="checkbox" class="switch" id="SATMUX_AUTO_REGIONS"></div>
-</div>
-<div class="foot">Regions turn off after the set time with no device connected. Automatic Regions starts the nearest one when traffic reaches the internet far from home, for example on a flight.</div>
-<button class="primary wide" id="save">Save</button>
+<section id="v-settings" hidden>
+<div class="top"><h1>Settings</h1><button class="primary" id="save">Save</button></div>
 <div class="foot" id="savenote"></div>
-
+<div class="cols">
+<div>
+<h2>Home Relay</h2>
+<div class="card"><div class="row"><label for="SATMUX_HOME_RELAY">Address on Your Network</label><input type="text" id="SATMUX_HOME_RELAY" placeholder="192.0.2.20:8444"></div></div>
+<h2>Domain</h2>
+<div class="card">
+<div class="row"><label for="SATMUX_DNS_NAME">Server Name</label><input type="text" id="SATMUX_DNS_NAME" placeholder="vpn.example.com"></div>
+<div class="row"><label for="SATMUX_DNS_ZONE">Zone</label><input type="text" id="SATMUX_DNS_ZONE" placeholder="example.com"></div>
+<div class="row"><label for="CF_API_TOKEN">Cloudflare API Token</label><input type="password" id="CF_API_TOKEN" autocomplete="off"></div>
+</div>
 <div id="keyblock" hidden>
-<div class="head">Relay Setup</div>
-<div class="group"><pre><code id="pub"></code></pre></div>
-<div class="foot">Your home relay trusts this public key for key updates. It isn’t secret. <button class="plain" id="copy">Copy</button></div>
+<h2>Relay Key</h2>
+<div class="card keyrow"><code id="pub"></code><button id="copy">Copy</button></div>
 </div>
-</main>
+</div>
+<div>
+<h2>Cloud Regions</h2>
+<div class="card">
+<div class="row"><label for="VULTR_API_KEY">Vultr API Key</label><input type="password" id="VULTR_API_KEY" autocomplete="off"></div>
+<div class="row"><label for="SATMUX_AUTO_REGIONS">Automatic Regions</label><input type="checkbox" class="switch" id="SATMUX_AUTO_REGIONS"></div>
+<div class="row"><label for="SATMUX_MAX_RELAYS">Regions at Once</label><input type="number" id="SATMUX_MAX_RELAYS" min="1" max="10" placeholder="2"></div>
+<div class="row"><label for="SATMUX_IDLE_MINUTES">Turn Off After</label><span class="unit"><input type="number" id="SATMUX_IDLE_MINUTES" min="5" max="240" placeholder="15">min</span></div>
+<div class="row"><label for="SATMUX_MAX_HOURS">Longest Run</label><span class="unit"><input type="number" id="SATMUX_MAX_HOURS" min="1" max="168" placeholder="48">h</span></div>
+</div>
+</div>
+</div>
+</section>
+</div></main>
+</div>
 
-<div class="sheet" id="sheet" hidden><div class="panel">
-<div class="bar"><span></span><b id="devtitle"></b><button class="plain r" id="done">Done</button></div>
-<div class="group">
-<div class="row link" id="showqr"><span class="accent">Show QR Code</span><span class="chev">›</span></div>
+<div class="sheet" id="addsheet" hidden role="dialog" aria-modal="true" aria-labelledby="addtitle"><div class="panel">
+<div class="bar"><button class="plain" id="addcancel">Cancel</button><b id="addtitle">Add Device</b><span></span></div>
+<div id="addform">
+<div class="card"><div class="row"><label for="newdev">Name</label><input type="text" id="newdev" placeholder="iphone" maxlength="40"></div></div>
+<h2>Type</h2>
+<div class="kinds" id="kinds" role="radiogroup" aria-label="Type"></div>
+<button class="primary full mt" id="addgo">Add</button>
 </div>
-<div id="qrbox" hidden><div id="qr"></div><div class="center"><a id="open" class="accent">Open in Satmux</a></div>
-<div class="foot center">This is the device’s key. Close it when you’re done.</div></div>
-<div class="head">Location</div>
-<div class="group">
-<div class="row"><span>Default</span><select id="devdefault"></select></div>
-<div class="row"><span>May Start Regions</span><input type="checkbox" class="switch" id="devstart"></div>
-</div>
-<div class="foot">The app uses the default until it’s changed on the device.</div>
-<div class="head" id="devcount">Regions</div>
-<div class="group"><div class="grid" id="devregions"></div></div>
-<div class="foot">Up to 10. Recommended regions are near where satellite Wi-Fi reaches the internet.</div>
-<button class="primary wide" id="devsave">Save</button>
-<button class="danger wide" id="devremove">Remove Device</button>
+<div id="addsetup" hidden></div>
+</div></div>
+
+<div class="sheet" id="devsheet" hidden role="dialog" aria-modal="true" aria-labelledby="devtitle"><div class="panel">
+<div class="bar"><span></span><b id="devtitle"></b><button class="plain r" id="devdone">Done</button></div>
+<div id="devsetup"></div>
+<h2>Exit</h2>
+<div class="card"><div class="row"><label for="devdefault">Exit</label><select id="devdefault"><option value="auto">Automatic</option><option value="home">Home</option></select></div></div>
+<div class="btns"><button class="danger" id="devremove">Remove Device</button><button class="primary" id="devsave">Save</button></div>
 </div></div>
 
 <script nonce="__NONCE__">
 const $=id=>document.getElementById(id);
 const SETTINGS=["CF_API_TOKEN","SATMUX_DNS_ZONE","SATMUX_DNS_NAME","SATMUX_HOME_RELAY","VULTR_API_KEY","SATMUX_MAX_RELAYS","SATMUX_IDLE_MINUTES","SATMUX_MAX_HOURS","SATMUX_AUTO_REGIONS"];
-let state=null,device=null;
+const KINDS=[["iphone","iPhone or iPad","M8 2.5h8a1.5 1.5 0 0 1 1.5 1.5v16a1.5 1.5 0 0 1-1.5 1.5H8A1.5 1.5 0 0 1 6.5 20V4A1.5 1.5 0 0 1 8 2.5zM11 18.5h2"],
+ ["android","Android","M7.5 2.5h9a1 1 0 0 1 1 1v17a1 1 0 0 1-1 1h-9a1 1 0 0 1-1-1v-17a1 1 0 0 1 1-1zM6.5 5.5h11M6.5 18h11"],
+ ["mac","Mac","M4 5h16v10H4zM2 18.5h20M9 15l-.5 3.5M15 15l.5 3.5"],
+ ["windows","Windows PC","M3 4.5h18v12H3zM8 20.5h8M12 16.5v4"],
+ ["router","Router","M3 13h18v6H3zM7 16h.01M11 16h.01M8 13l-2-6M16 13l2-6"]];
+const KIND_NAME=Object.fromEntries(KINDS.map(k=>[k[0],k[1]]));
+let state=null,device=null,kind="iphone";
 async function api(path,body){const r=await fetch(path,{method:body?"POST":"GET",headers:{"X-Satmux":"1","Content-Type":"application/json"},body:body?JSON.stringify(body):undefined});
-const j=await r.json();if(!r.ok)throw new Error(j.error||r.statusText);return j}
+ const j=await r.json();if(!r.ok)throw new Error(j.error||r.statusText);return j}
 function fail(e){$("err").textContent=e.message||String(e)}
 function el(tag,attrs={},...kids){const e=document.createElement(tag);Object.entries(attrs).forEach(([k,v])=>k==="class"?e.className=v:k.startsWith("on")?e[k]=v:e.setAttribute(k,v));e.append(...kids);return e}
+function svg(path,size){const ns="http://www.w3.org/2000/svg",s=document.createElementNS(ns,"svg");
+ [["width",size],["height",size],["viewBox","0 0 24 24"],["fill","none"],["stroke-width","1.6"],["stroke-linecap","round"],["stroke-linejoin","round"],["aria-hidden","true"]].forEach(([k,v])=>s.setAttribute(k,v));
+ const p=document.createElementNS(ns,"path");p.setAttribute("d",path);s.append(p);return s}
 function ago(t){if(!t)return"";const s=Math.round(Date.now()/1000-t);return s<90?"just now":s<5400?`${Math.round(s/60)} min ago`:`${Math.round(s/3600)} h ago`}
-function shield(color,check){return `<svg width="40" height="40" viewBox="0 0 24 24" fill="none" stroke="${color}" stroke-width="1.8" stroke-linejoin="round"><path d="M12 3l7 3v5c0 4.6-3 8.3-7 10-4-1.7-7-5.4-7-10V6l7-3z"/>${check?'<path d="M8.8 12.2l2.3 2.3 4.2-4.6" stroke-linecap="round"/>':''}</svg>`}
-function city(k){return(state.catalog.find(c=>c.key===k)||{}).city||k}
-function locName(k){return k==="auto"?"Automatic":k==="home"?"Home":city(k)}
-function setStatus(ok,title,detail){const css=getComputedStyle(document.documentElement);$("statusicon").innerHTML=shield(css.getPropertyValue(ok?"--good":"--warn").trim(),ok);$("statustitle").textContent=title;$("statusdetail").textContent=detail}
+function day(t){return t?new Date(t*1000).toLocaleDateString(undefined,{month:"short",day:"numeric"}):""}
+function shield(ok){const css=getComputedStyle(document.documentElement),c=css.getPropertyValue(ok?"--good":"--warn").trim();
+ return `<svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="${c}" stroke-width="1.8" stroke-linejoin="round" aria-hidden="true"><path d="M12 3l7 3v5c0 4.6-3 8.3-7 10-4-1.7-7-5.4-7-10V6l7-3z"/>${ok?'<path d="M8.8 12.2l2.3 2.3 4.2-4.6" stroke-linecap="round"/>':''}</svg>`}
+function setStatus(ok,title,detail){$("statusicon").innerHTML=shield(ok);$("statustitle").textContent=title;$("statusdetail").textContent=detail}
+function city(k){return(state.regions.find(r=>r.region===k)||{}).city||k}
+function locName(k){return k==="home"?"Home":"Automatic"}
+
+// ---- views
+function show(){let v=(location.hash||"#devices").slice(1);if(!state&&v!=="settings")v="settings";if(!["devices","regions","settings"].includes(v))v="devices";
+ ["devices","regions","settings"].forEach(n=>{$("v-"+n).hidden=n!==v;$("nav-"+n).classList.toggle("on",n===v);$("nav-"+n).toggleAttribute("aria-current",n===v)})}
+window.addEventListener("hashchange",()=>{if(!$("devsheet").hidden)$("devdone").onclick();if(!$("addsheet").hidden)$("addcancel").onclick();show()});
 
 async function load(){$("err").textContent="";
-  const st=await api("/api/state");const cfg=await api("/api/settings");
-  SETTINGS.forEach(k=>{const f=$(k),v=cfg[k]||{};if(f.type==="checkbox")f.checked=(v.value||"").match(/^(1|on|yes|true)$/i)!=null;
-    else if(f.type==="password"){f.value="";f.placeholder=v.set?`Set ${v.hint||""}`.trim():"Not set"}else f.value=v.value||""});
-  if(st.setup){$("normal").hidden=true;$("keyblock").hidden=true;
-    setStatus(false,"Finish Setup","Enter your domain details below, then Save.");return}
-  state=st;$("normal").hidden=false;$("keyblock").hidden=false;$("pub").textContent=st.home.admin_pubkey;
-  const h=st.relay_health,problems=h?h.problems:[];
-  if(st.home.error)setStatus(false,"Home Relay Not Reached",st.home.error);
-  else if(problems.length)setStatus(false,"Home Relay Needs Attention",problems.join("; "));
-  else if(st.home.last_push)setStatus(true,"Running",`Home relay ${st.home.name} · updated ${ago(st.home.last_push)}`+(h?` · ${h.tun_sessions} connected`:""));
-  else setStatus(false,"Waiting for Home Relay","No contact yet. Check Address on Your Network.");
-  const d=$("devices");d.replaceChildren();
-  if(!st.devices.length)d.append(el("div",{class:"row"},el("span",{class:"value"},"No devices yet")));
-  st.devices.forEach(x=>d.append(el("div",{class:"row link",onclick:()=>openDevice(x)},
-    el("div",{},el("div",{},x.name),el("div",{class:"sub"},`${locName(x.default)} · ${x.regions.length} regions`)),el("span",{class:"chev"},"›"))));
-  const r=$("regions");r.replaceChildren();
-  if(!st.cloud)r.append(el("div",{class:"row"},el("span",{class:"value"},"Add a Vultr API key in Cloud Regions to use regions.")));
-  st.regions.forEach(x=>{
-    const label=x.state==="on"?`On · ${x.carriers||0} connected`:x.state==="starting"?"Starting…":"Off";
-    const b=!st.cloud?"":x.state==="off"?el("button",{onclick:()=>api(`/api/regions/${x.region}/up`,{}).then(load).catch(fail)},"Start")
-      :el("button",{class:"danger",onclick:()=>api(`/api/regions/${x.region}/down`,{}).then(load).catch(fail)},"Stop");
-    r.append(el("div",{class:"row"},el("div",{},el("div",{},x.city||x.region),el("div",{class:"sub"},el("span",{class:`dot ${x.state}`}),label)),b))});
-  const idle=(cfg.SATMUX_IDLE_MINUTES||{}).value||"15";
-  const ev=(st.region_events||[])[0];
-  $("regionsfoot").textContent=`Regions start from the app or here, and turn off ${idle} minutes after the last device disconnects.`+(ev?` ${city(ev.region)} ${ev.what} ${ago(ev.t)}.`:"");
-  if(device){const fresh=st.devices.find(x=>x.name===device.name);if(fresh)device=fresh}
-}
+ const st=await api("/api/state"),cfg=await api("/api/settings");
+ SETTINGS.forEach(k=>{const f=$(k),v=cfg[k]||{};if(f.type==="checkbox")f.checked=(v.value||"").match(/^(1|on|yes|true)$/i)!=null;
+  else if(f.type==="password"){f.value="";f.placeholder=v.set?`Set ${v.hint||""}`.trim():"Not set"}else f.value=v.value||""});
+ if(st.setup){state=null;$("keyblock").hidden=true;$("savenote").textContent="Enter your domain details, then Save.";show();return}
+ state=st;$("keyblock").hidden=false;$("pub").textContent=st.home.admin_pubkey;
+ const h=st.relay_health,problems=h?h.problems:[];
+ if(st.home.error)setStatus(false,"Home Relay Not Reached",st.home.error);
+ else if(problems.length)setStatus(false,"Home Relay Needs Attention",problems.join("; "));
+ else if(st.home.last_push)setStatus(true,"Running",`Home relay ${st.home.name} · updated ${ago(st.home.last_push)}`+(h?` · ${h.tun_sessions} connected`:""));
+ else setStatus(false,"Waiting for Home Relay","No contact yet. Check Address on Your Network in Settings.");
+ const tb=$("devices");tb.replaceChildren();
+ if(!st.devices.length)tb.append(el("tr",{},el("td",{class:"empty",colspan:"5"},"No Devices")));
+ st.devices.forEach(x=>tb.append(el("tr",{},
+  el("td",{class:"name"},x.name),el("td",{},KIND_NAME[x.kind]||"—"),el("td",{},locName(x.default)),el("td",{},day(x.created)),
+  el("td",{class:"acts"},el("button",{class:"link",onclick:e=>copyLink(x,e.target)},"Copy Link"),el("span",{class:"sep","aria-hidden":"true"},"|"),
+   el("button",{class:"link",onclick:()=>openDevice(x,true)},"QR Code"),el("span",{class:"sep","aria-hidden":"true"},"|"),
+   el("button",{class:"link",onclick:()=>openDevice(x,false)},"Edit")))));
+ const r=$("regions");r.replaceChildren();
+ if(!st.cloud)r.append(el("div",{class:"row"},el("span",{class:"sub"},"Add a Vultr API key in Settings to use regions.")));
+ st.regions.forEach(x=>{const label=x.state==="on"?`On · ${x.carriers||0} connected`:x.state==="starting"?"Starting…":x.state==="failing"?"Not Responding":"Off";
+  const b=!st.cloud?"":x.state==="off"?el("button",{onclick:()=>api(`/api/regions/${x.region}/up`,{}).then(load).catch(fail)},"Start")
+   :el("button",{class:"danger",onclick:()=>api(`/api/regions/${x.region}/down`,{}).then(load).catch(fail)},"Stop");
+  r.append(el("div",{class:"row"},el("div",{},el("div",{},x.city||x.region),el("div",{class:"sub"},el("span",{class:`dot ${x.state}`}),label)),b))});
+ const idle=(cfg.SATMUX_IDLE_MINUTES||{}).value||"15",ev=(st.region_events||[])[0];
+ $("regionsfoot").textContent=`Regions turn off ${idle} minutes after the last device disconnects.`+(ev?` ${city(ev.region)} ${ev.what} ${ago(ev.t)}.`:"");
+ if(device){const fresh=st.devices.find(x=>x.name===device.name);if(fresh)device=fresh}
+ show()}
 
-function openDevice(x){device=x;$("devtitle").textContent=x.name;$("qrbox").hidden=true;$("qr").replaceChildren();
-  const sel=$("devdefault");sel.replaceChildren();[["auto","Automatic"],["home","Home"],...x.regions.map(k=>[k,city(k)])].forEach(([v,l])=>sel.append(Object.assign(el("option",{value:v},l),{selected:v===x.default})));
-  $("devstart").checked=x.may_start;const g=$("devregions");g.replaceChildren();let cont=null;
-  const rec=state.recommended,ordered=[...rec.map(k=>state.catalog.find(c=>c.key===k)).filter(Boolean).map(c=>({...c,continent:"Recommended"})),...state.catalog.filter(c=>!rec.includes(c.key))];
-  ordered.forEach(c=>{if(c.continent!==cont){cont=c.continent;g.append(el("h3",{},cont||"Other"))}
-    const cb=el("input",{type:"checkbox",value:c.key});cb.checked=x.regions.includes(c.key);cb.onchange=()=>count(cb);
-    g.append(el("label",{},cb,c.city))});count();$("sheet").hidden=false}
-function count(changed){const n=$("devregions").querySelectorAll("input:checked").length;
-  if(n>10&&changed){changed.checked=false;return count()}$("devcount").textContent=`Regions · ${n} of 10`}
-$("showqr").onclick=async()=>{try{const p=await api(`/api/devices/${encodeURIComponent(device.name)}/profile`);$("qr").innerHTML=p.svg;$("open").href=p.uri;$("qrbox").hidden=false}catch(e){fail(e)}};
-$("done").onclick=()=>{$("sheet").hidden=true;$("qr").replaceChildren();$("open").removeAttribute("href");device=null};
-$("devsave").onclick=async()=>{try{const n=encodeURIComponent(device.name),keys=[...$("devregions").querySelectorAll("input:checked")].map(c=>c.value);
-  await api(`/api/devices/${n}/regions`,{regions:keys});await api(`/api/devices/${n}/may-start`,{on:$("devstart").checked});
-  const def=$("devdefault").value;await api(`/api/devices/${n}/default`,{location:def==="auto"||def==="home"||keys.includes(def)?def:"auto"});
-  $("done").onclick();await load()}catch(e){fail(e)}};
-$("devremove").onclick=async()=>{if(!confirm(`Remove ${device.name}? Its profile stops working.`))return;
-  try{await api(`/api/devices/${encodeURIComponent(device.name)}/remove`,{});$("done").onclick();await load()}catch(e){fail(e)}};
-$("add").onclick=async()=>{const n=$("newdev").value.trim();if(!n)return;try{await api("/api/devices",{name:n});$("newdev").value="";await load();
-  const x=state.devices.find(d=>d.name===n);if(x){openDevice(x);$("showqr").onclick()}}catch(e){fail(e)}};
+// ---- links: the device's key. The router reads its key from the part after #, which the browser never sends.
+const profile=x=>api(`/api/devices/${encodeURIComponent(x.name)}/profile`);
+const routerLink=x=>profile(x).then(p=>"http://satmux.router/satmux/#key="+encodeURIComponent(p.uri));
+// Safari copies only inside the click: hand it the text as a promise rather than awaiting it first.
+async function copyText(promise,btn,label){try{
+ if(window.ClipboardItem)await navigator.clipboard.write([new ClipboardItem({"text/plain":promise.then(t=>new Blob([t],{type:"text/plain"}))})]);
+ else await navigator.clipboard.writeText(await promise);
+ if(btn){btn.textContent="Copied";setTimeout(()=>btn.textContent=label,2000)}}catch(e){fail(e)}}
+const copyLink=(x,btn)=>copyText(profile(x).then(p=>p.uri),btn,"Copy Link");
+
+// ---- set-up steps for a device, by type
+function step(n,text,action){return el("li",{},el("span",{class:"num"},String(n)),el("span",{class:"grow"},text),action||"")}
+async function setup(x,box,qrFirst){box.replaceChildren();const k=x.kind||"iphone";
+ const qr=async()=>{const p=await profile(x),q=el("div",{id:"qr"});q.innerHTML=p.svg;
+  box.append(el("div",{class:"card mt"},q,el("div",{class:"center"},el("a",{class:"btn link",href:p.uri},"Open in Satmux")),el("p",{class:"foot center"},"Anyone with this code can use your connection.")))};
+ if(k==="mac"||k==="windows"){
+  const copy=el("button",{class:"primary"},"Copy Link");copy.onclick=()=>copyText(profile(x).then(p=>p.uri),copy,"Copy Link");
+  box.append(el("h2",{},"Set Up"),el("ol",{class:"card steps"},
+   step(1,`Install Satmux on the ${k==="mac"?"Mac":"PC"}`),step(2,"Copy the device link",copy),step(3,"In Satmux, click Paste Link")),
+   el("p",{class:"foot"},"Anyone with this link can use your connection."));
+  if(qrFirst)await qr();else{const b=el("button",{class:"full mt"},"Show QR Code");b.onclick=()=>{b.remove();qr().catch(fail)};box.append(b)}
+ }else if(k==="router"){
+  const go=el("button",{class:"primary"},"Set Up Router");go.onclick=()=>routerLink(x).then(u=>location.href=u).catch(fail);
+  const copy=el("button",{},"Copy Router Link");copy.onclick=()=>copyText(routerLink(x),copy,"Copy Router Link");
+  box.append(el("h2",{},"Set Up"),el("ol",{class:"card steps"},step(1,"Join the router’s Wi-Fi, or connect by cable"),step(2,"Open the router’s setup page",go)),
+   el("div",{class:"btns"},copy),el("p",{class:"foot"},"Copy Router Link is for a computer already connected to the router."));
+ }else{
+  box.append(el("h2",{},"Set Up"),el("ol",{class:"card steps"},step(1,`Install Satmux on the ${k==="android"?"phone":"iPhone or iPad"}`),step(2,"Scan this code with its camera")));
+  await qr()}}
+
+// ---- add a device
+function drawKinds(){const box=$("kinds");box.replaceChildren();
+ KINDS.forEach(([id,label,icon])=>{const b=el("button",{class:"kind"+(id===kind?" on":""),role:"radio","aria-checked":String(id===kind),type:"button",onclick:()=>{kind=id;drawKinds()}},svg(icon,26),label);box.append(b)})}
+$("add").onclick=()=>{kind="iphone";$("newdev").value="";$("addform").hidden=false;$("addsetup").hidden=true;$("addtitle").textContent="Add Device";$("addcancel").textContent="Cancel";drawKinds();$("addsheet").hidden=false;$("newdev").focus()};
+$("addcancel").onclick=()=>{$("addsheet").hidden=true;$("addsetup").replaceChildren();load().catch(fail)};
+$("addgo").onclick=async()=>{const n=$("newdev").value.trim();if(!n)return;
+ try{await api("/api/devices",{name:n,kind});await load();const x=state.devices.find(d=>d.name===n);
+  $("addform").hidden=true;$("addsetup").hidden=false;$("addtitle").textContent=n;$("addcancel").textContent="Done";
+  await setup(x,$("addsetup"),false)}catch(e){fail(e)}};
+
+// ---- a device
+function openDevice(x,qrFirst){device=x;$("devtitle").textContent=x.name;$("devdefault").value=x.default==="home"?"home":"auto";$("devsheet").hidden=false;setup(x,$("devsetup"),qrFirst).catch(fail)}
+$("devdone").onclick=()=>{$("devsheet").hidden=true;$("devsetup").replaceChildren();device=null};
+$("devsave").onclick=async()=>{try{await api(`/api/devices/${encodeURIComponent(device.name)}/default`,{location:$("devdefault").value});$("devdone").onclick();await load()}catch(e){fail(e)}};
+$("devremove").onclick=async()=>{if(!confirm(`Remove ${device.name}? Its link stops working.`))return;
+ try{await api(`/api/devices/${encodeURIComponent(device.name)}/remove`,{});$("devdone").onclick();await load()}catch(e){fail(e)}};
+document.addEventListener("keydown",e=>{if(e.key!=="Escape")return;if(!$("devsheet").hidden)$("devdone").onclick();else if(!$("addsheet").hidden)$("addcancel").onclick()});
+
+// ---- settings
 $("save").onclick=async()=>{const body={};SETTINGS.forEach(k=>{const f=$(k);body[k]=f.type==="checkbox"?(f.checked?"on":"off"):f.value});
-  try{$("save").disabled=true;const r=await api("/api/settings",body);
-    if(r.restarting){$("savenote").textContent="Saved. Restarting…";setTimeout(()=>location.reload(),6000)}else{$("savenote").textContent="No changes.";$("save").disabled=false}}
-  catch(e){fail(e);$("save").disabled=false}};
-$("copy").onclick=()=>navigator.clipboard.writeText($("pub").textContent).then(()=>$("copy").textContent="Copied");
-load().catch(fail);setInterval(()=>{if($("sheet").hidden)load().catch(()=>{})},15000);
+ try{$("save").disabled=true;const r=await api("/api/settings",body);
+  if(r.restarting){$("savenote").textContent="Saved. Restarting…";setTimeout(()=>location.reload(),6000)}else{$("savenote").textContent="No changes.";$("save").disabled=false}}
+ catch(e){fail(e);$("save").disabled=false}};
+$("copy").onclick=()=>copyText(Promise.resolve($("pub").textContent),$("copy"),"Copy");
+load().catch(fail);setInterval(()=>{if($("devsheet").hidden&&$("addsheet").hidden)load().catch(()=>{})},15000);
 </script></body></html>

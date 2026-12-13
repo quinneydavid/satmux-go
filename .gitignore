@@ -28,3 +28,5 @@ DerivedData/
 xcuserdata/
 apple/Local.xcconfig
 apple/build/
+/satmux-relay
+.android-lab-out/

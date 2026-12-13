@@ -1,0 +1,5 @@
+module SatmuxRustCore {
+    header "satmux_tunnel.h"
+    link "satmux_tunnel"
+    export *
+}

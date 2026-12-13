@@ -83,15 +83,13 @@ def test_catalog_refresh_fetches_daily_caches_and_survives_errors(tmp_path):
         ctl.apply_catalog(ctl.BUILTIN_REGIONS)
 
 
-def test_each_device_has_its_own_list_of_up_to_ten(setup):
+def test_every_device_gets_the_recommended_regions_and_cannot_choose(setup):
     auth, *_ = setup
-    assert auth.device_regions("phone") == ctl.DEFAULT_REGIONS == auth.recommended, "recommended until chosen"
-    assert auth.set_device_regions("partner", ["jp", "nope", "jp", "dfw"]) == ["jp", "dfw"]
-    assert auth.device_regions("partner") == ["jp", "dfw"] and auth.device_regions("phone") == ctl.DEFAULT_REGIONS
-    assert len(auth.set_device_regions("partner", list(ctl.REGIONS))) == 10
-    auth.set_device_regions("phone", ["icn"])
-    auth.set_device_regions("partner", ["jp"])
-    assert auth.regions == ["jp", "icn"], "what may run: every device's regions"
+    assert auth.device_regions("phone") == ctl.DEFAULT_REGIONS == auth.recommended == auth.regions
+    devs = auth.devices()
+    devs["partner"]["regions"] = ["icn"]   # stored by an older version
+    auth._save("devices.json", devs)
+    assert auth.device_regions("partner") == ctl.DEFAULT_REGIONS and auth.regions == ctl.DEFAULT_REGIONS
 
 
 def test_the_document_devices_see(setup):
@@ -101,39 +99,31 @@ def test_the_document_devices_see(setup):
     tokyo = next(r for r in doc["regions"] if r["key"] == "jp")
     assert tokyo["host"] == "jp.satmux.example" and tokyo["state"] == "off" and len(tokyo["pin"]) == 64
     assert tokyo["city"] == "Tokyo" and tokyo["loc"]
-    assert len(doc["catalog"]) == len(ctl.BUILTIN_REGIONS) and doc["idle_minutes"] == 15
-    assert doc["starters"] == ["partner", "phone"] and doc["max"] == 10
-    assert doc["recommended"] == ctl.DEFAULT_REGIONS and doc["devices"]["phone"] == ctl.DEFAULT_REGIONS
-    auth.set_may_start("partner", False)
-    assert control.doc()["starters"] == ["phone"]
+    assert doc["catalog"] == [] and doc["starters"] == [] and doc["max"] == 0, "nothing to choose or start"
+    assert doc["idle_minutes"] == 15 and doc["devices"]["phone"] == ctl.DEFAULT_REGIONS
 
 
-def test_a_device_starts_a_region_and_it_turns_on_when_its_relay_answers(setup):
+def test_a_region_started_on_the_page_turns_on_when_its_relay_answers(setup):
     auth, cloud, control, clock, pushes = setup
-    control.wants([{"device": "phone", "action": "start", "region": "jp"}])
+    control.start("jp", "page")
     assert cloud.ups == [("jp", 48)]
     control.tick()
-    assert control.doc()["regions"][7]["state"] == "starting", "running, relay not answering yet"
+    assert next(r for r in control.doc()["regions"] if r["key"] == "jp")["state"] == "starting", "running, relay not answering yet"
     pushes["jp.satmux.example"] = 1
     control.tick()
     tokyo = next(r for r in control.doc()["regions"] if r["key"] == "jp")
     assert tokyo["state"] == "on" and tokyo["ip"] == "203.0.113.1", "the app dials the address, not the new name"
-    assert next(r for r in control.doc()["regions"] if r["key"] == "nl")["ip"] is None
-    control.wants([{"device": "phone", "action": "start", "region": "jp"}])
+    assert next(r for r in control.doc()["regions"] if r["key"] == "de")["ip"] is None
+    control.start("jp", "page")
     assert len(cloud.ups) == 1, "already running: not started twice"
 
 
-def test_wishes_from_devices_that_may_not_are_ignored(setup):
+def test_devices_cannot_start_or_choose_regions(setup):
     auth, cloud, control, clock, pushes = setup
-    auth.set_may_start("partner", False)
-    control.wants([{"device": "partner", "action": "start", "region": "jp"},
+    control.wants([{"device": "phone", "action": "start", "region": "jp"},
                    {"device": "stranger", "action": "start", "region": "jp"},
-                   {"device": "partner", "action": "choose", "regions": ["jp"]}])
-    assert cloud.ups == [] and auth.device_regions("partner") == ctl.DEFAULT_REGIONS
-    control.wants([{"device": "phone", "action": "choose", "regions": ["jp", "icn"]}])
-    assert auth.device_regions("phone") == ["jp", "icn"] and auth.device_regions("partner") == ctl.DEFAULT_REGIONS
-    control.wants([{"device": "phone", "action": "start", "region": "nl"}])
-    assert cloud.ups == [], "only regions in the device's own list start"
+                   {"device": "phone", "action": "choose", "regions": ["icn"]}])
+    assert cloud.ups == [] and auth.device_regions("phone") == ctl.DEFAULT_REGIONS
 
 
 def test_a_region_stops_15_minutes_after_its_last_device_left(setup):
@@ -182,16 +172,17 @@ def test_an_unused_automatic_region_is_not_started_again_right_away(setup):
     assert cloud.ups == [], "the app stayed on home last time; no flapping"
 
 
-def test_each_device_has_a_default_location_the_app_follows(setup):
+def test_each_device_exits_automatic_or_home(setup):
     auth, cloud, control, clock, pushes = setup
     assert auth.default_location("partner") == "auto"
-    assert auth.set_default_location("partner", "nl") == "nl"
-    assert control.doc()["defaults"] == {"partner": "nl", "phone": "auto"}
+    assert auth.set_default_location("partner", "home") == "home"
+    assert control.doc()["defaults"] == {"partner": "home", "phone": "auto"}
     with pytest.raises(ctl.CloudError):
-        auth.set_default_location("partner", "icn")   # not in its list
-    auth.set_device_regions("partner", ["jp"])
-    assert auth.default_location("partner") == "auto", "a default no longer in the list falls back"
-
+        auth.set_default_location("partner", "nl")
+    devs = auth.devices()
+    devs["phone"]["default"] = "jp"   # set by an older version
+    auth._save("devices.json", devs)
+    assert auth.default_location("phone") == "auto"
 
 
 def test_settings_from_the_page_keep_secrets_and_validate(tmp_path, monkeypatch):
@@ -221,13 +212,11 @@ def test_setup_mode_offers_only_settings(tmp_path, monkeypatch):
     assert console.handle("POST", "/api/devices", {"name": "x"})[0] == 404
 
 
-def test_a_profile_lists_only_its_devices_regions(setup):
+def test_a_profile_lists_the_recommended_regions(setup):
     auth, *_ = setup
     auth._save("home.json", {"pin": "ab" * 32})
-    auth.set_device_regions("phone", ["jp", "icn"])
-    auth.set_device_regions("partner", ["nl", "gb", "de", "us", "dfw", "usw", "hnl", "au", "in", "sea"])
     uri = auth.profile("phone")
-    assert uri.count("relay=") == 2 and "jp.satmux.example" in uri and "nl.satmux" not in uri
+    assert uri.count("relay=") == len(ctl.DEFAULT_REGIONS) and "jp.satmux.example" in uri
 
 
 def test_a_device_can_turn_a_region_off_now(setup):
@@ -235,10 +224,78 @@ def test_a_device_can_turn_a_region_off_now(setup):
     control.start("jp", "phone")
     pushes["jp.satmux.example"] = 1
     control.tick()
-    auth.set_may_start("partner", False)
-    control.wants([{"device": "partner", "action": "stop", "region": "jp"}])
-    assert "jp" in cloud.relays, "only devices that may start regions turn them off"
+    control.wants([{"device": "stranger", "action": "stop", "region": "jp"}])
+    assert "jp" in cloud.relays, "only known devices turn a region off"
     control.wants([{"device": "phone", "action": "stop", "region": "jp"}])
     assert cloud.downs == ["jp"] and next(r for r in control.doc()["regions"] if r["key"] == "jp")["state"] == "off"
     assert control.events[-1]["what"] == "turned off by phone"
 
+
+
+def _tick_for(control, clock, seconds, step=15):
+    for _ in range(int(seconds // step)):
+        clock.t += step
+        control.tick()
+
+
+def test_a_relay_vm_that_stops_answering_is_replaced(setup):
+    auth, cloud, control, clock, pushes = setup
+    control.start("jp", "page")
+    pushes["jp.satmux.example"] = 2
+    control.tick()
+    del pushes["jp.satmux.example"]          # the VM died
+    _tick_for(control, clock, 150)
+    assert cloud.downs == [], "under 3 minutes: a blip, not replaced"
+    _tick_for(control, clock, 45)
+    assert cloud.downs == ["jp"] and cloud.ups == [("jp", 48), ("jp", 48)], "replaced in the same region"
+    assert control.events[-1]["what"] == "not responding; replaced"
+    assert control.state("jp", control.running(fresh=True)) == "starting"
+    pushes["jp.satmux.example"] = 2
+    control.tick()
+    assert control.state("jp", control.running(fresh=True)) == "on"
+
+
+def test_a_new_vm_that_never_answers_is_replaced_after_ten_minutes(setup):
+    auth, cloud, control, clock, pushes = setup
+    control.start("jp", "page")
+    control.tick()
+    _tick_for(control, clock, 580)
+    assert cloud.downs == [], "booting"
+    _tick_for(control, clock, 30)
+    assert cloud.downs == ["jp"]
+
+
+def test_replacing_stops_after_three_in_an_hour(setup):
+    auth, cloud, control, clock, pushes = setup
+    control.start("jp", "page")
+    control.tick()
+    pushes["jp.satmux.example"] = 1          # in use, so the idle stop stays away
+    for _ in range(5):
+        _tick_for(control, clock, 600)
+        auth_seen = control.last_used.get("jp")
+        assert auth_seen is not None
+    assert cloud.downs == []
+    del pushes["jp.satmux.example"]
+    for _ in range(5):
+        control.last_used["jp"] = clock.t     # still wanted
+        _tick_for(control, clock, 615)
+    assert cloud.downs == ["jp"] * 3, "three replacements, then the brake"
+    assert control.state("jp", control.running(fresh=True)) == "failing"
+    assert "left off" in control.events[-1]["what"]
+    control.stop("jp", "page")
+    assert control.state("jp", control.running(fresh=True)) == "off"
+
+
+def test_a_failed_replacement_is_reported(setup):
+    auth, cloud, control, clock, pushes = setup
+    control.start("jp", "page")
+    pushes["jp.satmux.example"] = 1
+    control.tick()
+    del pushes["jp.satmux.example"]
+
+    def no_room(region, hours):
+        raise ctl.CloudError("Vultr is out of capacity")
+    cloud.up = no_room
+    _tick_for(control, clock, 195)
+    assert cloud.downs == ["jp"] and "not replaced (Vultr is out of capacity)" in control.events[-1]["what"]
+    assert control.state("jp", control.running(fresh=True)) == "off"

@@ -64,6 +64,9 @@ struct RegionsInfo: Decodable, Equatable {
 
     func region(_ key: String) -> Region? { regions.first { $0.key == key } }
 
+    /// The server's default Location, as "auto" or "home" (an older server may still name a region).
+    var locationDefault: String { `default` == "home" ? "home" : "auto" }
+
     static func endpoint(statsURL: String, path: String) -> URL? {
         guard var components = URLComponents(string: statsURL) else { return nil }
         var base = components.path
@@ -71,26 +74,5 @@ struct RegionsInfo: Decodable, Equatable {
         components.path = base + path
         components.query = nil
         return components.url
-    }
-}
-
-/// Latency estimates for regions that are off (nothing to measure): light in fibre covers about
-/// 100 km per millisecond of round trip, and real routes are longer, so 0.014 ms per km.
-enum LatencyEstimate {
-    static let msPerKm = 0.014
-
-    static func km(_ a: [Double], _ b: [Double]) -> Double {
-        guard a.count == 2, b.count == 2 else { return 0 }
-        let rad = Double.pi / 180
-        let (la1, lo1, la2, lo2) = (a[0] * rad, a[1] * rad, b[0] * rad, b[1] * rad)
-        let h = pow(sin((la2 - la1) / 2), 2) + cos(la1) * cos(la2) * pow(sin((lo2 - lo1) / 2), 2)
-        return 2 * 6371 * asin(Swift.min(1, sqrt(h)))
-    }
-
-    /// Today's round trip to home, minus the part from where traffic enters the internet to home,
-    /// plus the same for the region. `exit` is where traffic enters the internet (the satellite
-    /// ground station on a flight; on the ground, about home).
-    static func ms(homeRTT: Double, exit: [Double], home: [Double], region: [Double]) -> Double {
-        Swift.max(5, homeRTT - km(exit, home) * msPerKm + km(exit, region) * msPerKm)
     }
 }

@@ -1,0 +1,16 @@
+# Lines from https://geoip.starlinkisp.net/feed.csv (December 2026), plus one that must be skipped.
+9.161.65.0/24,CA,CA-NU,Hope Bay,
+9.161.68.0/24,AU,AU-NSW,Sydney,
+9.161.128.0/24,US,US-TX,Dallas,
+9.161.129.0/24,US,US-TX,Dallas,
+9.161.188.0/24,GB,GB-LND,London,
+9.161.189.0/24,GB,GB-LND,London,
+65.181.4.0/24,JP,JP-13,Tokyo,
+69.195.165.92/30,DE,DE-HE,Frankfurt,
+69.195.165.96/29,DE,DE-HE,Frankfurt,
+69.195.180.112/29,GB,GB-MAN,Manchester,
+135.129.4.0/24,SG,SG-01,Singapore,
+2a0d:3344:5800::/38,GB,GB-LND,London,
+2605:59c7:a000:4c6::/64,PK,,,
+not-a-prefix,US,US-TX,Dallas,
+

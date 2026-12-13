@@ -26,7 +26,10 @@ import subprocess
 import sys
 import tarfile
 
-FILES = ["satmux.py", "VERSION", "deploy/ground-relay.sh", "deploy/satmux.service", "deploy/relay-vm.sh"]
+FILES = ["satmux.py", "VERSION", "deploy/ground-relay.sh", "deploy/satmux.service", "deploy/relay-vm.sh",
+         "deploy/relay-start"]
+# Added when present: the Rust relay (static, x86_64). Relay VMs run it instead of satmux.py.
+OPTIONAL = ["satmux-relay"]
 RELEASE = "/opt/satmux-release"
 NAME_RE = re.compile(r"^(?=.{1,253}$)([A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)*[A-Za-z0-9-]{1,63}$")
 DEVICE_RE = re.compile(r"^/dev/[A-Za-z0-9/_.:+-]+$")   # also /dev/disk/by-id/... names
@@ -38,18 +41,36 @@ def git(*args: str) -> bytes:
     return subprocess.run(["git", *args], check=True, capture_output=True).stdout
 
 
-def release_tarball(ref: str) -> tuple[bytes, str, str]:
+def release_tarball(ref: str, relay_bin: str = "") -> tuple[bytes, str, str]:
     commit = git("rev-parse", "--verify", f"{ref}^{{commit}}").decode().strip()
     # gzip from git archive is deterministic for a given commit and git version
     tar = git("archive", "--format=tar.gz", "--prefix=satmux/", commit, *FILES)
+    if relay_bin:
+        tar = add_file(tar, relay_bin, "satmux/satmux-relay")
     return tar, commit, git("show", f"{commit}:VERSION").decode().strip()
 
 
-def release_from_dir(path: str) -> tuple[bytes, str, str]:
-    """The same release tarball from a plain directory (the satmuxctl image carries one)."""
+def add_file(tar_gz: bytes, path: str, arcname: str) -> bytes:
+    """The tarball with one more file (mode 0755, no owner or time), recompressed."""
+    out = io.BytesIO()
+    with tarfile.open(fileobj=io.BytesIO(tar_gz), mode="r:gz") as src, \
+            tarfile.open(fileobj=out, mode="w:gz", compresslevel=9) as dst:
+        for member in src.getmembers():
+            dst.addfile(member, src.extractfile(member) if member.isfile() else None)
+        info = dst.gettarinfo(path, arcname=arcname)
+        info.mode, info.mtime, info.uid, info.gid, info.uname, info.gname = 0o755, 0, 0, 0, "", ""
+        with open(path, "rb") as f:
+            dst.addfile(info, f)
+    return out.getvalue()
+
+
+def release_from_dir(path: str, rust: bool = True) -> tuple[bytes, str, str]:
+    """The same release tarball from a plain directory (the satmuxctl image carries one). With
+    rust, the Rust relay goes in too when the directory has it."""
     buf = io.BytesIO()
+    extra = [rel for rel in OPTIONAL if rust and os.path.exists(os.path.join(path, rel))]
     with tarfile.open(fileobj=buf, mode="w:gz", compresslevel=9) as tar:
-        for rel in FILES:
+        for rel in FILES + extra:
             info = tar.gettarinfo(os.path.join(path, rel), arcname="satmux/" + rel)
             info.mtime, info.uid, info.gid, info.uname, info.gname = 0, 0, 0, "", ""
             with open(os.path.join(path, rel), "rb") as f:
@@ -157,7 +178,7 @@ def build(args) -> str:
     if args.from_dir:
         tar, commit, version = release_from_dir(args.from_dir)
     else:
-        tar, commit, version = release_tarball(args.ref)
+        tar, commit, version = release_tarball(args.ref, args.relay_bin)
         commit = "commit " + commit
     if args.admin_pubkey:
         if not args.admin_from:
@@ -176,6 +197,7 @@ def parser() -> argparse.ArgumentParser:
     src = ap.add_mutually_exclusive_group(required=True)
     src.add_argument("--ref", help="release tag (or commit) to embed, e.g. v0.3.1")
     src.add_argument("--from-dir", help="embed the release files from this directory instead of git")
+    ap.add_argument("--relay-bin", default="", help="with --ref: also embed this Rust relay binary (make rust-relay)")
     ap.add_argument("--host", required=True, help="the name devices dial")
     ap.add_argument("--public-port", type=int, default=443)
     ap.add_argument("--alt-port", type=int, action="append", default=[])

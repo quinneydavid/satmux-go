@@ -1,0 +1,512 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>satmux relay</title>
+<style>
+:root{color-scheme:light;--plane:#f9f9f9;--surface:#fff;--ink:#191919;--ink2:#666;--grid:#e7e7e7;--axis:#c2c2c2;
+--ring:rgba(11,11,11,.10);--s1:#257de0;--s2:#f47230}
+@media (prefers-color-scheme:dark){:root:where(:not([data-theme="light"])){color-scheme:dark;--plane:#0b0b0b;--surface:#191919;
+--ink:#efefef;--ink2:#9c9c9c;--grid:#303030;--axis:#474747;--ring:rgba(255,255,255,.10);--s1:#338ced;--s2:#e76624}}
+:root[data-theme="dark"]{color-scheme:dark;--plane:#0b0b0b;--surface:#191919;--ink:#efefef;--ink2:#9c9c9c;--grid:#303030;
+--axis:#474747;--ring:rgba(255,255,255,.10);--s1:#338ced;--s2:#e76624}
+*{box-sizing:border-box}
+body{margin:0;background:var(--plane);color:var(--ink);font:14px/1.45 system-ui,-apple-system,"Segoe UI",sans-serif}
+main{max-width:1100px;margin:0 auto;padding:20px 16px 40px}
+header{display:flex;flex-wrap:wrap;align-items:baseline;gap:4px 14px}
+h1{font-size:20px;margin:0}
+.sub{color:var(--ink2);font-size:13px}
+.filters{display:flex;gap:6px;margin:16px 0}
+.filters button{font:inherit;font-size:13px;padding:5px 12px;border-radius:8px;border:1px solid var(--ring);
+background:var(--surface);color:var(--ink);cursor:pointer}
+.filters button[aria-pressed="true"]{font-weight:700;border-color:var(--ink2)}
+.tiles{display:grid;grid-template-columns:repeat(auto-fill,minmax(180px,1fr));gap:12px}
+.tile,.card{background:var(--surface);border:1px solid var(--ring);border-radius:12px}
+.tile{padding:14px}
+.tile .label{color:var(--ink2);font-size:13px}
+.tile .value{font-size:26px;font-weight:600;margin:2px 0}
+.card{padding:16px;margin-top:16px}
+.card h2{font-size:15px;margin:0}
+.card>.sub{margin:2px 0 8px}
+.legend{display:flex;flex-wrap:wrap;gap:4px 16px;font-size:13px;color:var(--ink2);margin-bottom:4px}
+.lk{display:inline-block;width:14px;height:2px;border-radius:1px;vertical-align:middle;margin-right:6px}
+.lb{display:inline-block;width:10px;height:10px;border-radius:2px;vertical-align:-1px;margin-right:6px}
+.chart{position:relative;outline:none}
+.chart svg{display:block;width:100%;overflow:visible}
+.chart text{fill:var(--ink2);font-size:11px;font-variant-numeric:tabular-nums}
+.chart text.dl{fill:var(--ink);font-size:12px}
+.tip{position:fixed;pointer-events:none;background:var(--surface);border:1px solid var(--ring);border-radius:8px;
+padding:8px 10px;box-shadow:0 4px 18px rgba(0,0,0,.18);font-size:12px;display:none;z-index:10;min-width:150px}
+.tip .t{color:var(--ink2);margin-bottom:4px}
+.tip .r{display:flex;align-items:center;gap:6px;white-space:nowrap}
+.tip .r b{font-size:13px}
+.tip .r span{color:var(--ink2)}
+table{border-collapse:collapse;width:100%;font-size:13px}
+th{color:var(--ink2);font-weight:500;text-align:left}
+td,th{padding:6px 8px;border-bottom:1px solid var(--grid);white-space:nowrap}
+td.n,th.n{text-align:right;font-variant-numeric:tabular-nums}
+.scroll{overflow-x:auto}
+details summary{cursor:pointer;color:var(--ink2);font-size:13px;margin-top:8px}
+details .scroll{max-height:320px;overflow:auto}
+.empty{color:var(--ink2);font-size:13px;padding:8px 0}
+.note{color:var(--ink2);font-size:12px;margin-top:20px;max-width:760px}
+.loading .tiles,.loading .card{opacity:.6;transition:opacity .2s}
+.err{color:#dc3c3d;font-size:13px}
+.verdict{margin:8px 0 10px;max-width:820px}
+</style>
+</head>
+<body>
+<main id="app">
+<header><h1>satmux relay</h1><span class="sub" id="meta">loading…</span><span class="err" id="err"></span></header>
+<div class="filters" role="group" aria-label="Time range">
+<button data-m="60">Last hour</button><button data-m="360">6 hours</button><button data-m="1440">24 hours</button>
+</div>
+<section class="tiles" id="tiles" aria-label="Summary"></section>
+<section class="card"><h2>Where your traffic lands</h2>
+<p class="sub" id="relay-at">The relay works best close to where the plane's traffic reaches the internet.</p>
+<p class="verdict" id="verdict"></p><div class="scroll" id="places"></div></section>
+<section class="card"><h2>Data per minute</h2>
+<p class="sub">Streams and ground fetches: bytes the apps moved, and what crossed the satellite link after compression.</p>
+<div id="c-traffic"></div></section>
+<section class="card"><h2>Satellite round trip</h2>
+<p class="sub">Measured by the relay on every carrier (relay → satellite → device and back).</p>
+<div id="c-rtt"></div></section>
+<section class="card"><h2>New connections</h2>
+<p class="sub">Streams opened in one burst with their first bytes (0-RTT) and pages fetched on the ground (1-RTT).</p>
+<div id="c-conn"></div></section>
+<section class="card"><h2>VPN traffic</h2>
+<p class="sub">Packet mode (iPhone, iPad, Mac apps): bytes per minute through the tunnel.</p>
+<div id="c-tun"></div></section>
+<section class="card"><h2>Devices</h2><p class="sub">One row per key, over the selected range.</p>
+<div class="scroll" id="keys"></div></section>
+<section class="card"><h2>Live carriers</h2><p class="sub">Connections open right now.</p>
+<div class="scroll" id="carriers"></div></section>
+<p class="note">How to read this. <b>Saved by compression</b> compares application bytes with the bytes of the frames that
+carried them (VPN packets are not compressed). <b>Round trips saved</b> is an estimate: each stream opened with its first
+bytes saves the connect round trip, plus the DNS lookup when the app gave a host name; each ground fetch saves DNS, TCP
+and TLS (3) plus one per redirect, compared with doing it directly over the satellite. Time saved multiplies that by the
+measured median round trip. Byte counts exclude TLS overhead. History is kept for 24 hours.</p>
+</main>
+<div class="tip" id="tip" role="status"></div>
+<script>
+"use strict";
+const $ = (s) => document.querySelector(s);
+const SVG = "http://www.w3.org/2000/svg";
+let minutes = 60, data = null, timer = null;
+try { minutes = +localStorage.getItem("satmux.minutes") || 60; } catch (e) {}
+
+function fmtBytes(n) {
+  if (n == null) return "–";
+  const u = ["B", "KB", "MB", "GB", "TB"]; let i = 0, v = Math.abs(n);
+  while (v >= 1024 && i < u.length - 1) { v /= 1024; i++; }
+  return (n < 0 ? "-" : "") + (i && v < 10 ? v.toFixed(1) : Math.round(v)) + " " + u[i];
+}
+const fmtMs = (v) => v == null ? "–" : Math.round(v).toLocaleString() + " ms";
+const fmtInt = (v) => v == null ? "–" : Math.round(v).toLocaleString();
+function fmtDur(s) {
+  if (s == null) return "–";
+  if (s < 1) return "< 1 s";
+  if (s < 90) return Math.round(s) + " s";
+  if (s < 5400) return Math.round(s / 60) + " min";
+  return (s / 3600).toFixed(1) + " h";
+}
+const fmtTime = (t) => new Date(t * 1000).toLocaleTimeString([], {hour: "2-digit", minute: "2-digit"});
+function ago(t) { const s = Date.now() / 1000 - t; return s < 120 ? "now" : fmtDur(s) + " ago"; }
+
+function h(tag, attrs, text) {
+  const e = document.createElement(tag);
+  for (const k in attrs || {}) e.setAttribute(k, attrs[k]);
+  if (text != null) e.textContent = text;
+  return e;
+}
+function s(tag, attrs) {
+  const e = document.createElementNS(SVG, tag);
+  for (const k in attrs || {}) e.setAttribute(k, attrs[k]);
+  return e;
+}
+function niceMax(v) {
+  if (!(v > 0)) return 1;
+  const p = Math.pow(10, Math.floor(Math.log10(v))), m = v / p;
+  return (m <= 1 ? 1 : m <= 2 ? 2 : m <= 5 ? 5 : 10) * p;
+}
+// Group per-minute values into at most `cap` buckets (sum, or max for null-able samples).
+function group(xs, values, cap, how) {
+  const step = Math.max(1, Math.ceil(xs.length / cap)), gx = [], gv = values.map(() => []);
+  for (let i = 0; i < xs.length; i += step) {
+    gx.push(xs[i]);
+    values.forEach((vals, k) => {
+      const part = vals.slice(i, i + step).filter((v) => v != null);
+      gv[k].push(!part.length ? (how === "sum" ? 0 : null)
+        : how === "sum" ? part.reduce((a, b) => a + b, 0) : part.reduce((a, b) => a + b, 0) / part.length);
+    });
+  }
+  return {xs: gx, values: gv, step};
+}
+
+const tip = $("#tip");
+function showTip(evX, evY, title, rows) {
+  tip.replaceChildren(h("div", {class: "t"}, title));
+  for (const r of rows) {
+    const row = h("div", {class: "r"});
+    if (r.color) { const k = h("i", {class: "lk"}); k.style.background = r.color; row.append(k); }
+    row.append(h("b", null, r.value), h("span", null, r.name));
+    tip.append(row);
+  }
+  tip.style.display = "block";
+  const w = tip.offsetWidth, ht = tip.offsetHeight;
+  tip.style.left = Math.min(window.innerWidth - w - 8, evX + 14) + "px";
+  tip.style.top = Math.max(8, Math.min(window.innerHeight - ht - 8, evY - ht - 10)) + "px";
+}
+const hideTip = () => { tip.style.display = "none"; };
+
+function legend(series, box) {
+  const lg = h("div", {class: "legend"});
+  for (const sr of series) {
+    const it = h("span"), k = h("i", {class: box ? "lb" : "lk"});
+    k.style.background = sr.color; it.append(k, document.createTextNode(sr.name)); lg.append(it);
+  }
+  return lg;
+}
+
+function tableView(xs, series, fmt) {
+  const d = h("details"), wrap = h("div", {class: "scroll"}), t = h("table"), hr = h("tr");
+  d.append(h("summary", null, "Show as table"));
+  hr.append(h("th", null, "Minute"));
+  series.forEach((sr) => hr.append(h("th", {class: "n"}, sr.name)));
+  t.append(hr);
+  for (let i = xs.length - 1; i >= 0; i--) {
+    if (series.every((sr) => !sr.values[i])) continue;
+    const tr = h("tr");
+    tr.append(h("td", null, fmtTime(xs[i])));
+    series.forEach((sr) => tr.append(h("td", {class: "n"}, fmt(sr.values[i]))));
+    t.append(tr);
+  }
+  if (t.children.length === 1) {
+    const tr = h("tr");
+    tr.append(h("td", {colspan: series.length + 1}, "No data in this range"));
+    t.append(tr);
+  }
+  wrap.append(t); d.append(wrap);
+  return d;
+}
+
+function frame(root, xs, maxY, fmt, height, empty) {
+  const W = Math.max(260, root.clientWidth), H = height || 190, L = 58, T = 10, B = 24;
+  const R = W < 560 ? 12 : 104;   // narrow screens: no room for direct labels, the legend names the series
+  const svg = s("svg", {viewBox: `0 0 ${W} ${H}`, height: H, role: "img"});
+  const x = (i) => L + (xs.length <= 1 ? 0 : i * (W - L - R) / (xs.length - 1));
+  const y = (v) => T + (H - T - B) * (1 - v / maxY);
+  for (let g = 0; g <= (empty ? 0 : 4); g++) {
+    const v = maxY * g / 4, yy = y(v);
+    svg.append(s("line", {x1: L, x2: W - R, y1: yy, y2: yy, stroke: g ? "var(--grid)" : "var(--axis)", "stroke-width": 1}));
+    const t = s("text", {x: L - 8, y: yy + 4, "text-anchor": "end"}); t.textContent = fmt(v); svg.append(t);
+  }
+  if (empty) {
+    const t = s("text", {x: (L + W - R) / 2, y: H / 2, "text-anchor": "middle"});
+    t.textContent = "No data in this range";
+    svg.append(t);
+  }
+  const ticks = tickCount(W - L - R, xs.length);
+  for (let k = 0; k < ticks; k++) {
+    const i = Math.round(k * (xs.length - 1) / Math.max(1, ticks - 1));
+    const t = s("text", {x: x(i), y: H - 6, "text-anchor": k === 0 ? "start" : k === ticks - 1 ? "end" : "middle"});
+    t.textContent = fmtTime(xs[i]); svg.append(t);
+  }
+  return {svg, W, H, L, R, T, B, x, y};
+}
+// One time label per ~80px of plot, between 2 and 6.
+const tickCount = (plotWidth, n) => Math.max(Math.min(2, n), Math.min(6, n, Math.floor(plotWidth / 80)));
+
+const box_narrow = (root) => root.clientWidth < 560;
+function lineChart(root, xs, series, fmt, floor) {
+  root.replaceChildren();
+  const g = group(xs, series.map((sr) => sr.values), 360, series[0].sum ? "sum" : "avg");
+  const gs = series.map((sr, k) => ({...sr, values: g.values[k]}));
+  if (gs.length > 1 || box_narrow(root)) root.append(legend(gs, false));
+  const box = h("div", {class: "chart", tabindex: "0", "aria-label": series.map((x) => x.name).join(", ") + " over time"});
+  root.append(box);
+  const all = gs.flatMap((sr) => sr.values).filter((v) => v != null);
+  const empty = !all.some((v) => v > 0);
+  const f = frame(box, g.xs, niceMax(Math.max(floor || 1, ...all)), fmt, 190, empty);
+  const labels = [];
+  gs.forEach((sr) => {
+    if (empty) return;
+    let d = "", pen = false, last = -1;
+    sr.values.forEach((v, i) => {
+      if (v == null) { pen = false; return; }
+      d += (pen ? "L" : "M") + f.x(i).toFixed(1) + " " + f.y(v).toFixed(1); pen = true; last = i;
+    });
+    if (d) {
+      f.svg.append(s("path", {d, fill: "none", stroke: sr.color, "stroke-width": 2,
+        "stroke-linejoin": "round", "stroke-linecap": "round"}));
+    }
+    if (last >= 0 && sr.values[last] > 0) labels.push({sr, i: last, yy: f.y(sr.values[last])});
+  });
+  labels.sort((a, b) => a.yy - b.yy);
+  for (let k = 1; k < labels.length; k++) if (labels[k].yy - labels[k - 1].yy < 14) labels[k].yy = labels[k - 1].yy + 14;
+  for (const lb of f.R > 40 ? labels : []) {
+    const cx = f.x(lb.i);
+    f.svg.append(s("circle", {cx, cy: f.y(lb.sr.values[lb.i]), r: 4, fill: lb.sr.color, stroke: "var(--surface)", "stroke-width": 2}));
+    const t = s("text", {x: f.W - f.R + 10, y: lb.yy + 4, class: "dl"}); t.textContent = lb.sr.name; f.svg.append(t);
+  }
+  const hair = s("line", {y1: f.T, y2: f.H - f.B, stroke: "var(--axis)", "stroke-width": 1, visibility: "hidden"});
+  const dots = gs.map((sr) => s("circle", {r: 4, fill: sr.color, stroke: "var(--surface)", "stroke-width": 2, visibility: "hidden"}));
+  f.svg.append(hair, ...dots);
+  const hit = s("rect", {x: f.L, y: 0, width: f.W - f.L - f.R + 10, height: f.H, fill: "transparent"});
+  f.svg.append(hit);
+  box.append(f.svg);
+  let cur = -1;
+  function at(i, cx, cy) {
+    cur = Math.max(0, Math.min(g.xs.length - 1, i));
+    const xx = f.x(cur); hair.setAttribute("x1", xx); hair.setAttribute("x2", xx); hair.setAttribute("visibility", "visible");
+    gs.forEach((sr, k) => {
+      const v = sr.values[cur];
+      if (v == null) { dots[k].setAttribute("visibility", "hidden"); return; }
+      dots[k].setAttribute("cx", xx); dots[k].setAttribute("cy", f.y(v)); dots[k].setAttribute("visibility", "visible");
+    });
+    const span = g.step > 1 ? `${fmtTime(g.xs[cur])} (${g.step} min${series[0].sum ? " total" : " average"})` : fmtTime(g.xs[cur]);
+    const r = box.getBoundingClientRect();
+    showTip(cx != null ? cx : r.left + xx * r.width / f.W, cy != null ? cy : r.top + 20, span,
+      gs.map((sr) => ({color: sr.color, name: sr.name, value: fmt(sr.values[cur])})));
+  }
+  hit.addEventListener("pointermove", (e) => {
+    const r = box.getBoundingClientRect(), px = (e.clientX - r.left) * f.W / r.width;
+    at(Math.round((px - f.L) / Math.max(1e-9, (f.W - f.L - f.R)) * (g.xs.length - 1)), e.clientX, e.clientY);
+  });
+  const off = () => {
+    hideTip();
+    hair.setAttribute("visibility", "hidden");
+    dots.forEach((d) => d.setAttribute("visibility", "hidden"));
+  };
+  hit.addEventListener("pointerleave", off);
+  box.addEventListener("blur", off);
+  box.addEventListener("keydown", (e) => {
+    if (e.key === "ArrowLeft" || e.key === "ArrowRight") {
+      e.preventDefault();
+      at((cur < 0 ? g.xs.length - 1 : cur) + (e.key === "ArrowLeft" ? -1 : 1));
+    }
+    if (e.key === "Escape") off();
+  });
+  root.append(tableView(xs, series, fmt));
+}
+
+function barChart(root, xs, series, fmt) {
+  root.replaceChildren();
+  const g = group(xs, series.map((sr) => sr.values), 60, "sum");
+  const gs = series.map((sr, k) => ({...sr, values: g.values[k]}));
+  root.append(legend(gs, true));
+  const box = h("div", {class: "chart", tabindex: "0", "aria-label": "New connections per interval"});
+  root.append(box);
+  const totals = g.xs.map((_, i) => gs.reduce((a, sr) => a + sr.values[i], 0));
+  const f = frame(box, g.xs, niceMax(Math.max(4, ...totals)), (v) => fmtInt(v), 190, !totals.some((v) => v > 0));
+  const n = g.xs.length, band = (f.W - f.L - f.R) / Math.max(1, n), bw = Math.max(2, Math.min(24, band - 2));
+  const xc = (i) => f.L + band * i + band / 2;
+  // re-place x tick labels at band centres
+  [...f.svg.querySelectorAll("text")].filter((t) => t.getAttribute("y") == f.H - 6).forEach((t) => t.remove());
+  const ticks = tickCount(f.W - f.L - f.R, n);
+  for (let k = 0; k < ticks; k++) {
+    const i = Math.round(k * (n - 1) / Math.max(1, ticks - 1));
+    const t = s("text", {x: xc(i), y: f.H - 6, "text-anchor": "middle"}); t.textContent = fmtTime(g.xs[i]); f.svg.append(t);
+  }
+  const marks = [];
+  for (let i = 0; i < n; i++) {
+    let cum = 0, j = 0;
+    const parts = gs.map((sr, k) => ({v: sr.values[i], k})).filter((p) => p.v > 0);
+    for (const p of parts) {
+      const yTop = f.y(cum + p.v), yBottom = f.y(cum) - (j ? 2 : 0);   // 2px surface gap between segments
+      const hgt = Math.max(1, yBottom - yTop), x0 = xc(i) - bw / 2, y0 = yBottom - hgt;
+      const r = Math.min(4, bw / 2, hgt);
+      const d = j === parts.length - 1
+        ? `M${x0} ${yBottom}V${y0 + r}Q${x0} ${y0} ${x0 + r} ${y0}H${x0 + bw - r}Q${x0 + bw} ${y0} ${x0 + bw} ${y0 + r}V${yBottom}Z`
+        : `M${x0} ${yBottom}V${y0}H${x0 + bw}V${yBottom}Z`;
+      const m = s("path", {d, fill: gs[p.k].color});
+      f.svg.append(m);
+      marks.push({m, i});
+      cum += p.v;
+      j++;
+    }
+  }
+  const hits = [];
+  for (let i = 0; i < n; i++) {
+    const r = s("rect", {x: f.L + band * i, y: f.T, width: band, height: f.H - f.T - f.B, fill: "transparent"});
+    r.addEventListener("pointermove", (e) => show(i, e.clientX, e.clientY));
+    r.addEventListener("pointerleave", () => { hideTip(); lift(-1); });
+    hits.push(r); f.svg.append(r);
+  }
+  box.append(f.svg);
+  let cur = -1;
+  function lift(i) { marks.forEach((mk) => mk.m.setAttribute("opacity", i < 0 || mk.i === i ? 1 : 0.55)); }
+  function show(i, cx, cy) {
+    cur = Math.max(0, Math.min(n - 1, i)); lift(cur);
+    const r = box.getBoundingClientRect();
+    const span = g.step > 1 ? `${fmtTime(g.xs[cur])} (${g.step} min)` : fmtTime(g.xs[cur]);
+    showTip(cx != null ? cx : r.left + xc(cur) * r.width / f.W, cy != null ? cy : r.top + 20, span,
+      gs.map((sr) => ({color: sr.color, name: sr.name, value: fmtInt(sr.values[cur])})));
+  }
+  box.addEventListener("keydown", (e) => {
+    if (e.key === "ArrowLeft" || e.key === "ArrowRight") {
+      e.preventDefault();
+      show((cur < 0 ? n - 1 : cur) + (e.key === "ArrowLeft" ? -1 : 1));
+    }
+    if (e.key === "Escape") { hideTip(); lift(-1); }
+  });
+  box.addEventListener("blur", () => { hideTip(); lift(-1); });
+  root.append(tableView(xs, series, fmtInt));
+}
+
+function tile(label, value, sub) {
+  const t = h("div", {class: "tile"});
+  t.append(h("div", {class: "label"}, label), h("div", {class: "value"}, value), h("div", {class: "sub"}, sub));
+  return t;
+}
+
+function table(root, cols, rows, empty) {
+  root.replaceChildren();
+  if (!rows.length) { root.append(h("div", {class: "empty"}, empty)); return; }
+  const t = h("table"), hr = h("tr");
+  cols.forEach((c) => hr.append(h("th", c.n ? {class: "n"} : {}, c.label)));
+  t.append(hr);
+  rows.forEach((r) => {
+    const tr = h("tr");
+    cols.forEach((c) => tr.append(h("td", c.n ? {class: "n"} : {}, c.get(r))));
+    t.append(tr);
+  });
+  root.append(t);
+}
+
+function regionName(cc) {
+  try { return new Intl.DisplayNames(["en"], {type: "region"}).of(cc) || cc; } catch (e) { return cc; }
+}
+function placeName(g) {
+  if (!g) return "an unknown place";
+  const country = g.country ? regionName(g.country) : null;
+  return [g.city, country === g.city ? null : country].filter(Boolean).join(", ") || "an unknown place";
+}
+const VERDICT = {good: "✓ Good", fair: "~ OK", far: "! Far"};
+
+function renderPlaces(p) {
+  const relay = p.relay, top = p.exits[0];
+  $("#relay-at").textContent = relay
+    ? `Relay: ${placeName(relay)}${relay.org ? " · " + relay.org : ""}. It works best close to where the plane's traffic`
+      + " reaches the internet."
+    : p.lookups ? "Looking up the relay's location…" : "Location lookups are off on this relay (--geoip-url).";
+  let txt;
+  if (!top) {
+    txt = "No device connected in this range yet, so there is no exit point to show.";
+  } else {
+    const where = placeName(top.geo);
+    txt = `Your traffic reached the internet in ${where}${top.geo && top.geo.org ? " (" + top.geo.org + ")" : ""}`;
+    if (relay) txt += `; the relay is in ${placeName(relay)}`;
+    if (top.distance_km != null) txt += `, ${top.distance_km.toLocaleString()} km away`;
+    txt += ". ";
+    if (top.ground_ms != null) {
+      const how = top.method === "distance estimate" ? "estimated from the distance" : "measured";
+      const share = top.rtt_p50 ? `, ${Math.round(100 * top.ground_ms / top.rtt_p50)}% of your ${fmtMs(top.rtt_p50)} round trip` : "";
+      txt += `Getting from there to the relay costs about ${fmtMs(top.ground_ms)} on every round trip (${how}${share}). `;
+      txt += top.verdict === "good"
+        ? "Good placement: the relay is close to where your traffic lands."
+        : `A relay near ${top.geo && top.geo.city ? top.geo.city : where} would save about that much on every round trip.`;
+    } else {
+      txt += "The time from there to the relay is not known yet.";
+    }
+  }
+  $("#verdict").textContent = txt;
+  table($("#places"), [
+    {label: "Exit point", get: (r) => placeName(r.geo)},
+    {label: "Network", get: (r) => (r.geo && r.geo.org) || "–"},
+    {label: "Address", get: (r) => r.ip},
+    {label: "Carriers", n: 1, get: (r) => fmtInt(r.carriers)},
+    {label: "Round trip", n: 1, get: (r) => fmtMs(r.rtt_p50)},
+    {label: "Exit → relay", n: 1, get: (r) => r.ground_ms == null ? "–"
+      : fmtMs(r.ground_ms) + (r.method === "distance estimate" ? " (est.)" : "")},
+    {label: "Distance", n: 1, get: (r) => r.distance_km == null ? "–" : r.distance_km.toLocaleString() + " km"},
+    {label: "Placement", get: (r) => VERDICT[r.verdict] || "–"},
+    {label: "Last seen", n: 1, get: (r) => ago(r.last_seen)}], p.exits, "No exit points in this range.");
+}
+
+function render() {
+  const d = data, w = d.window, sr = d.series;
+  const css = getComputedStyle(document.documentElement);
+  const c1 = css.getPropertyValue("--s1").trim(), c2 = css.getPropertyValue("--s2").trim();
+  $("#meta").textContent = `${d.server} · up ${fmtDur(d.uptime)} · updated ${new Date(d.now * 1000).toLocaleTimeString()}`;
+  const saved = w.payload_up + w.payload_down - (w.dwire_up + w.dwire_down);
+  const pay = w.payload_up + w.payload_down;
+  const tiles = $("#tiles");
+  tiles.replaceChildren(
+    tile("Saved by compression", fmtBytes(Math.max(0, saved)),
+      pay ? `${Math.max(0, Math.round(100 * saved / pay))}% fewer bytes than the apps moved` : "no stream or fetch traffic yet"),
+    tile("Satellite round trip", fmtMs(w.rtt_p50), w.rtt_p50 == null ? "no measurement yet" : `median · p90 ${fmtMs(w.rtt_p90)}`),
+    tile("Round trips saved", fmtInt(w.rtt_saved),
+      w.rtt_saved && w.rtt_p50 ? `${w.rtt_saved * w.rtt_p50 >= 1000 ? "≈ " : ""}${fmtDur(w.rtt_saved * w.rtt_p50 / 1000)}`
+        + " less waiting (estimate)" : "estimate, see notes below"),
+    tile("Ground connect", fmtMs(w.connect_p50),
+      w.connect_p50 == null ? "no connections yet" : `relay → origin · p90 ${fmtMs(w.connect_p90)}`),
+    tile("Carriers now", fmtInt(d.carriers.length), `${d.sessions} device session${d.sessions === 1 ? "" : "s"} · ${d.tun_sessions} VPN`),
+    tile("Over the satellite link", fmtBytes(w.wire_up + w.wire_down), `↑ ${fmtBytes(w.wire_up)} · ↓ ${fmtBytes(w.wire_down)}`),
+    tile("VPN packets dropped", fmtInt(w.drops),
+      w.drops ? `${(100 * w.drops / (w.drops + w.tun_packets_down)).toFixed(2)}% of downloads · the link was full`
+        : "dropped only when the link is saturated")
+  );
+  renderPlaces(d.places);
+  lineChart($("#c-traffic"), sr.t, [
+    {name: "App data", color: c1, values: sr.payload, sum: true},
+    {name: "Over the link", color: c2, values: sr.wire, sum: true}], fmtBytes, 4096);
+  lineChart($("#c-rtt"), sr.t, [
+    {name: "Median", color: c1, values: sr.rtt_p50},
+    {name: "90th percentile", color: c2, values: sr.rtt_p90}], fmtMs, 10);
+  barChart($("#c-conn"), sr.t, [
+    {name: "Streams (0-RTT)", color: c1, values: sr.opens},
+    {name: "Ground fetches", color: c2, values: sr.fetches}], fmtInt);
+  lineChart($("#c-tun"), sr.t, [{name: "VPN data", color: c1, values: sr.tun_bytes, sum: true}], fmtBytes, 4096);
+  const keys = Object.entries(d.keys).map(([name, k]) => ({name, ...k})).sort((a, b) => b.last_seen - a.last_seen);
+  table($("#keys"), [
+    {label: "Key", get: (r) => r.name},
+    {label: "App data", n: 1, get: (r) => fmtBytes(r.payload_up + r.payload_down)},
+    {label: "Saved", n: 1, get: (r) => fmtBytes(Math.max(0, r.payload_up + r.payload_down - r.dwire_up - r.dwire_down))},
+    {label: "VPN data", n: 1, get: (r) => fmtBytes(r.tun_bytes_up + r.tun_bytes_down)},
+    {label: "Streams", n: 1, get: (r) => fmtInt(r.opens)},
+    {label: "Fetches", n: 1, get: (r) => fmtInt(r.fetches)},
+    {label: "Round trips saved", n: 1, get: (r) => fmtInt(r.rtt_saved)},
+    {label: "Last seen", n: 1, get: (r) => ago(r.last_seen)}], keys, "No device used the relay in this range.");
+  table($("#carriers"), [
+    {label: "#", n: 1, get: (r) => String(r.id)},
+    {label: "Key", get: (r) => r.key},
+    {label: "From", get: (r) => r.peer},
+    {label: "Mode", get: (r) => (r.packet ? "VPN" : "streams") + (r.version === 3 ? " · legacy v3" : "")},
+    {label: "Open for", n: 1, get: (r) => fmtDur(r.age)},
+    {label: "Round trip", n: 1, get: (r) => fmtMs(r.rtt_ms)},
+    {label: "Streams", n: 1, get: (r) => fmtInt(r.streams)},
+    {label: "Sent", n: 1, get: (r) => fmtBytes(r.tx)},
+    {label: "Received", n: 1, get: (r) => fmtBytes(r.rx)}], d.carriers, "No carrier is connected.");
+}
+
+async function load() {
+  document.body.classList.add("loading");
+  try {
+    const r = await fetch(`stats.json?minutes=${minutes}`, {cache: "no-store"});
+    if (!r.ok) throw new Error(`HTTP ${r.status}`);
+    data = await r.json();
+    $("#err").textContent = "";
+    render();
+  } catch (e) {
+    $("#err").textContent = `Could not refresh: ${e.message}`;
+  } finally {
+    document.body.classList.remove("loading");
+  }
+}
+function setRange(m) {
+  minutes = m;
+  try { localStorage.setItem("satmux.minutes", String(m)); } catch (e) {}
+  document.querySelectorAll(".filters button").forEach((b) => b.setAttribute("aria-pressed", String(+b.dataset.m === m)));
+  load();
+}
+document.querySelectorAll(".filters button").forEach((b) => b.addEventListener("click", () => setRange(+b.dataset.m)));
+let rz = null;
+window.addEventListener("resize", () => { clearTimeout(rz); rz = setTimeout(() => data && render(), 150); });
+window.matchMedia("(prefers-color-scheme: dark)").addEventListener("change", () => data && render());
+setRange([60, 360, 1440].includes(minutes) ? minutes : 60);
+timer = setInterval(load, 15000);
+</script>
+</body>
+</html>

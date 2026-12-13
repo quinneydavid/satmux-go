@@ -1,0 +1,9 @@
+# The router has no AES hardware: offer ChaCha20 first. The relay ranks ChaCha20 above AES-128,
+# so this picks ChaCha20 with it (about 3x cheaper here than AES-256-GCM), and AES-128 elsewhere.
+openssl_conf = satmux
+[satmux]
+ssl_conf = satmux_ssl
+[satmux_ssl]
+system_default = satmux_tls
+[satmux_tls]
+Ciphersuites = TLS_CHACHA20_POLY1305_SHA256:TLS_AES_128_GCM_SHA256

@@ -26,6 +26,7 @@ class FakeVultr:
         self.calls = []
         self.next = 1
         self.ip_after_polls = 2   # main_ip stays 0.0.0.0 for this many GETs
+        self.max_user_data = None  # refuse larger user_data with HTTP 400
         fake = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -65,6 +66,8 @@ class FakeVultr:
                     return self._reply(200, {"instances": [i for i in fake.instances.values()
                                                            if tag is None or tag in i["tags"]]})
                 if parts == ["instances"] and self.command == "POST":
+                    if fake.max_user_data and len(body.get("user_data", "")) > fake.max_user_data:
+                        return self._reply(400, {"error": "user_data is too large"})
                     iid = f"i-{fake.next}"
                     fake.next += 1
                     fake.instances[iid] = dict(body, id=iid, main_ip="0.0.0.0", status="pending", polls=0)
@@ -226,6 +229,43 @@ def test_real_userdata_is_a_cloud_relay_with_the_bundle(env):
     for part in ("--host nl.relay.example.com", "--keys laptop,phone", "--bundle /opt/satmux-release/bundle.json",
                  "--public-port 8444", "--alt-port 993 --alt-port 443", "--redirect-port 443 --redirect-port 993"):
         assert part in cmd
+
+
+def release_with_rust(tmp_path):
+    import shutil
+    rel = tmp_path / "release"
+    for f in ("satmux.py", "VERSION", "deploy/ground-relay.sh", "deploy/satmux.service", "deploy/relay-vm.sh",
+              "deploy/relay-start"):
+        (rel / f).parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy(os.path.join(ROOT, f), rel / f)
+    (rel / "satmux-relay").write_bytes(os.urandom(300_000))
+    return str(rel)
+
+
+def release_members(userdata):
+    import io
+    import tarfile
+    doc = yaml.safe_load(userdata)
+    tar = base64.b64decode(next(f for f in doc["write_files"] if f["path"].endswith("release.tar.gz"))["content"])
+    return tarfile.open(fileobj=io.BytesIO(tar)).getnames()
+
+
+def test_region_vms_get_the_rust_relay(env, tmp_path):
+    cloud, vultr, cf, clock, seen = env
+    cloud.release_dir, cloud.userdata = release_with_rust(tmp_path), cloud._userdata
+    cloud.up("nl", hours=2)
+    (create,) = vultr.creates()
+    assert "satmux/satmux-relay" in release_members(base64.b64decode(create[2]["user_data"]).decode())
+
+
+def test_too_large_for_vultr_falls_back_to_satmux_py(env, tmp_path, caplog):
+    cloud, vultr, cf, clock, seen = env
+    cloud.release_dir, cloud.userdata = release_with_rust(tmp_path), cloud._userdata
+    vultr.max_user_data = 200_000
+    cloud.up("nl", hours=2)
+    first, second = vultr.creates()
+    assert "satmux/satmux-relay" not in release_members(base64.b64decode(second[2]["user_data"]).decode())
+    assert len(vultr.instances) == 1 and "using satmux.py" in caplog.text
 
 
 def test_region_bundle_command(tmp_path):

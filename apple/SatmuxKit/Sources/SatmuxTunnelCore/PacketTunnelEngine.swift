@@ -42,6 +42,8 @@ public struct TunnelStats: Codable, Equatable {
     public var carriers: [CarrierPool.CarrierSnapshot]?
     /// When the tunnel came up (seconds since 1970), for "Connected For".
     public var connectedSince: Double?
+    /// The engine the extension runs: "Swift", or "Rust" (the Rust core). Filled in by the extension.
+    public var engine: String?
 
     public init() {}
 }
@@ -74,6 +76,9 @@ public final class PacketTunnelEngine: CarrierPoolDelegate {
     public var downFilter: ((Data) -> Bool)?
     /// A later TUN_CONFIG with a different address (the relay forgot our session): re-apply settings.
     public var onConfigChange: ((TunnelConfig) -> Void)?
+    /// The device's public address, from each TUN_CONFIG that carries it (one per carrier). Feed it
+    /// to an ExitWatch to notice the exit moving.
+    public var onExit: ((String) -> Void)?
     /// Ready carrier count changed (0 = reasserting).
     public var onReadyCountChange: ((Int) -> Void)?
 
@@ -246,6 +251,7 @@ public final class PacketTunnelEngine: CarrierPoolDelegate {
             return
         }
         guard cfg.ipv4 != nil else { return }
+        if let exit = cfg.exit { onExit?(exit) }
         if config == nil {
             config = cfg
             finishStart(.success(cfg))

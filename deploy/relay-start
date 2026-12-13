@@ -1,0 +1,6 @@
+#!/bin/sh
+# Starts the relay: the Rust build (satmux-relay) when installed, else satmux.py. Same flags.
+if [ -x /opt/satmux/satmux-relay ]; then
+  exec /opt/satmux/satmux-relay server "$@"
+fi
+exec /usr/bin/python3 /opt/satmux/satmux.py server "$@"

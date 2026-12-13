@@ -1,0 +1,3 @@
+#!/bin/sh
+# The router web app's API: /cgi-bin/satmux-api/<path> (see /usr/libexec/satmux/routerapi).
+exec /usr/libexec/satmux/routerapi

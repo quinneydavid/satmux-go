@@ -86,3 +86,11 @@ def test_push_failures_show_on_the_page(console):
     state = json.loads(call(url, "/api/state")[1])
     assert "127.0.0.1:1" in state["home"]["error"]
     assert os.path.exists(os.path.join(auth.dir, "devices.json"))
+
+
+def test_device_type_is_kept_for_the_page(console):
+    url, auth, relay = console
+    assert call(url, "/api/devices", {"name": "laptop", "kind": "windows"})[0] == 200
+    assert call(url, "/api/devices", {"name": "old", "kind": "toaster"})[0] == 200    # unknown: left out
+    kinds = {d["name"]: d["kind"] for d in json.loads(call(url, "/api/state")[1])["devices"]}
+    assert kinds == {"laptop": "windows", "old": ""}

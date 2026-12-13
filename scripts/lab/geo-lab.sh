@@ -33,36 +33,44 @@ FROM debian:trixie
 RUN apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends \
     python3 openssl iptables iproute2 procps curl ca-certificates >/dev/null
 DOCKER
-docker network inspect satlab >/dev/null 2>&1 || docker network create --subnet 172.30.0.0/24 satlab >/dev/null
-docker network inspect satfiber >/dev/null 2>&1 || docker network create --subnet 172.31.0.0/24 satfiber >/dev/null
+# a lab network with this subnet (made again if an older run left it with another)
+labnet() {
+  local cur
+  cur=$(docker network inspect -f '{{range .IPAM.Config}}{{.Subnet}}{{end}}' "$1" 2>/dev/null || true)
+  [ "$cur" = "$2" ] && return 0
+  [ -z "$cur" ] || docker network rm "$1" >/dev/null
+  docker network create ${3:-} --subnet "$2" "$1" >/dev/null
+}
+labnet satlab 198.51.100.0/25
+labnet satfiber 203.0.113.0/24
 for n in ground plane origin; do docker stop -t 1 "satlab-$n" >/dev/null 2>&1 || true; done
 # shellcheck disable=SC2086  # SYSCTLS holds several --sysctl options: split on purpose
 run() { docker run -d --rm --name "satlab-$1" --hostname "$1" --network "$3" --ip "$2" --cap-add NET_ADMIN \
           --device /dev/net/tun --sysctl net.ipv4.ip_forward=1 ${SYSCTLS:-} -v "$PWD:/src:ro" satmux-lab sleep infinity >/dev/null; }
 # plane --(satellite: netem)-- ground (relay) --(fiber)-- origin (the "internet")
-run ground 172.30.0.10 satlab
-docker network connect --ip 172.31.0.2 satfiber satlab-ground
-run plane 172.30.0.20 satlab
-run origin 172.31.0.10 satfiber
+run ground 198.51.100.10 satlab
+docker network connect --ip 203.0.113.2 satfiber satlab-ground
+run plane 198.51.100.20 satlab
+run origin 203.0.113.10 satfiber
 [ "$KEEP" = 1 ] || trap 'docker stop -t 1 satlab-ground satlab-plane satlab-origin >/dev/null 2>&1 || true' EXIT
 O() { docker exec satlab-origin bash -c "$1"; }
 G() { docker exec satlab-ground bash -c "$1"; }
 P() { docker exec satlab-plane bash -c "$1"; }
 
 # origin: the HTTPS site, reachable from the plane only through ground (direct = routed, no relay)
-O "ip route add 172.30.0.0/24 via 172.31.0.2; (python3 /src/scripts/lab/origin.py 4443 >/dev/null 2>&1 &)"
+O "ip route add 198.51.100.0/25 via 203.0.113.2; (python3 /src/scripts/lab/origin.py 4443 >/dev/null 2>&1 &)"
 # ground: the relay and the satellite side of the link (netem on eth0 only; eth1 is fiber)
-G "echo '172.31.0.10 origin.test' >> /etc/hosts
-   python3 /src/satmux.py keygen --state-dir /st --name lab --host 172.30.0.10 >/st.out 2>&1
+G "echo '203.0.113.10 origin.test' >> /etc/hosts
+   python3 /src/satmux.py keygen --state-dir /st --name lab --host 198.51.100.10 >/st.out 2>&1
    (python3 /src/satmux.py server --state-dir /st --keyring /st/keyring.txt --health-port 8445 --tun --allow-private \
       --geoip-url '' --no-ground-probe >/relay.log 2>&1 &)
    tc qdisc add dev eth0 root netem delay ${HALF}ms 10ms loss ${LOSS}% rate ${DOWN}"
 if [ "$TUNED" = 1 ]; then
   G "sysctl -qw net.ipv4.tcp_slow_start_after_idle=0 2>/dev/null || true
-     ip route change 172.30.0.0/24 dev eth0 proto kernel scope link src 172.30.0.10 initcwnd 64 initrwnd 64"
+     ip route change 198.51.100.0/25 dev eth0 proto kernel scope link src 198.51.100.10 initcwnd 64 initrwnd 64"
 fi
 [ -n "${GROUND_SETUP:-}" ] && G "$GROUND_SETUP"
-P "ip route add 172.31.0.10/32 via 172.30.0.10; echo '172.31.0.10 origin.test' >> /etc/hosts
+P "ip route add 203.0.113.10/32 via 198.51.100.10; echo '203.0.113.10 origin.test' >> /etc/hosts
    tc qdisc add dev eth0 root netem delay ${HALF}ms 10ms loss ${LOSS}% rate ${UP}"
 sleep 3
 PROFILE="$(G "grep -o 'satmux://[^ ]*' /st.out | head -1")"
@@ -89,14 +97,14 @@ PY
 
 for m in $MODES; do
   case "$m" in
-    direct) measure direct "" "https://172.31.0.10:4443/page" ;;
+    direct) measure direct "" "https://203.0.113.10:4443/page" ;;
     packet)
-      P "(cd /src && python3 scripts/lab/tun_client.py --host 172.30.0.10 --psk-hex $PSK --pin $PIN \
-          --carriers $CARRIERS --route 172.31.0.10/32 >/tun.log 2>&1 &)"
+      P "(cd /src && python3 scripts/lab/tun_client.py --host 198.51.100.10 --psk-hex $PSK --pin $PIN \
+          --carriers $CARRIERS --route 203.0.113.10/32 >/tun.log 2>&1 &)"
       for _ in $(seq 60); do P "grep -q 'tun-client:' /tun.log" && break; sleep 1; done
       sleep 2
-      measure packet "" "https://172.31.0.10:4443/page"
-      P "pkill -f '[t]un_client.py' || true; ip route add 172.31.0.10/32 via 172.30.0.10 2>/dev/null || true" ;;
+      measure packet "" "https://203.0.113.10:4443/page"
+      P "pkill -f '[t]un_client.py' || true; ip route add 203.0.113.10/32 via 198.51.100.10 2>/dev/null || true" ;;
     stream)
       P "(cd /src && python3 satmux.py client --profile '$PROFILE' --carriers $CARRIERS --socks-port 1080 \
           --http-port 18080 --fast-port 18081 --gh-sock '' >/client.log 2>&1 &)"

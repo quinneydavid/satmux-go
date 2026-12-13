@@ -1,0 +1,16 @@
+#!/bin/sh
+# A phone (USB tethering) or a USB modem appeared: make it the "tethering" uplink.
+[ "$ACTION" = add ] || exit 0
+drv=$(basename "$(readlink -f "/sys/class/net/$INTERFACE/device/driver" 2>/dev/null)" 2>/dev/null)
+case "$drv" in
+	ipheth|rndis_host|cdc_ether|cdc_ncm|huawei_cdc_ncm|qmi_wwan|cdc_mbim) ;;
+	*) exit 0 ;;
+esac
+uci -q set network.tethering=interface
+uci -q set network.tethering.proto=dhcp
+uci -q set network.tethering.device="$INTERFACE"
+uci -q set network.tethering.metric=30
+uci -q set network.tethering.auto="$(uci -q get satmux.main.use_phone || echo 1)"
+uci commit network
+logger -t satmux "phone or modem on $INTERFACE ($drv)"
+[ "$(uci -q get satmux.main.use_phone || echo 1)" = 1 ] && ifup tethering

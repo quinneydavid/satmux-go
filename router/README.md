@@ -1,68 +1,200 @@
 # satmux on a travel router
 
 The apps put **one device** through satmux. A travel router running satmux puts **every device on
-its Wi-Fi** through it, without the app, and can bond **two paid cabin seats** into one connection.
+its Wi-Fi** through it, without the app.
 
 | | App (iPhone, iPad, Mac) | Router |
 |---|---|---|
 | Devices | the one it runs on | everything on its Wi-Fi or LAN port |
 | Needs the app | yes | no |
-| Cabin seats | one | one or two, bonded (the relay recombines them) |
 | Web speed-up (stream mode) | apps that use the system proxy | all TCP, transparently |
-| Stealth Mode (AmneziaWG only) | the Stealth Mode switch | the router's side switch, or the page |
+| UDP (company VPNs, calls) | through the relay | through the relay (Rust client) |
+| Stealth Mode (AmneziaWG only) | the Stealth Mode switch | the router's side switch, or the router page |
 
-Target hardware: GL.iNet routers (OpenWrt inside), first the **Mango 2 (GL-MG1300)**. Any OpenWrt
-router with Python 3 works the same way.
+Target hardware: GL.iNet routers (OpenWrt inside), first the **Mango 2 (GL-MG1300)**: MT7621A
+880 MHz, 128 MB RAM, dual-band Wi-Fi 5, one USB 3.0 port. Any OpenWrt router with Python 3 works
+the same way.
 
 ## Ports and networks
 
 | | Role |
 |---|---|
-| Built-in Wi-Fi (client) | cabin uplink 1 (seat 1) |
-| USB Wi-Fi adapter (client) | cabin uplink 2 (seat 2), optional |
-| WAN Ethernet | a wired uplink (hotel, office, home), preferred when it works |
-| LAN Ethernet | your laptop: the "satmux-home" network by default |
-| Wi-Fi "satmux" | internet through satmux (no home network) |
-| Wi-Fi "satmux-home" | home network (AmneziaWG) plus internet leaving from home; its own strong password |
-| Wi-Fi "direct" (optional) | plain cabin internet: login pages, the airline's own streaming |
+| Built-in Wi-Fi (client) | the uplink: plane, hotel or airport Wi-Fi, joined from the router page, on 2.4 GHz when the network offers it |
+| USB | a second uplink: a phone with USB tethering, a USB 4G/5G modem, or a USB Wi-Fi adapter |
+| WAN Ethernet | a wired uplink, preferred when it is up |
+| LAN Ethernet | the main network |
+| Wi-Fi `satmux-XXXX` | the main network: internet through satmux at the fastest relay, and the home LAN (AmneziaWG) |
+| Wi-Fi `satmux-XXXX-home` | the -home network: internet through the home connection (the profile's own relay), its own password, off until switched on; only with a home connection |
+| `satmux0` | the client's TUN device: UDP from the main network to the relay |
+| `satmux1` | the -home network's client's TUN device |
 
-Every site sees one IP address, the relay's, whichever seat or carrier a connection uses.
+The two radios are split: the uplink gets one to itself, and our networks go on the
+other at low power (12 dBm, a few rows). Planes offer 2.4 GHz, so the uplink joins there and our
+networks run on 5 GHz (channels 36–48). A network seen only on 5 GHz (some hotels) is joined on 5 GHz
+and our networks move to 2.4 GHz. Neither radio has to follow the other's channel, and the cabin
+hears less of ours.
+
+`XXXX` is the last four characters of the router's serial number (GL.iNet factory data,
+`/proc/gl-hw-info/device_sn`; the MAC address if there is none), so the name matches the label and
+no two routers broadcast the same one. The main network starts with the Wi-Fi password printed on
+the label. The -home network is named after the main one (renaming one renames both) and gets a new
+password the first time it is switched on, shown once on the page. It has its own fixed /24 (`SHARED_NET` in
+the router API) and firewall zone: DHCP and DNS from the router, forwarding to `wan` only, no way to the main network.
+Its uci names are still `shared` (`network.shared`, `br-shared`, zone `shared`,
+`wireless.satmux_shared_*`, `satmux.shared` with `option exit 'home'`). A router has a home
+connection when it has a profile, unless `option home_exit '0'`. Routers set up before 0.8.6 turn
+their shared network into the -home network on upgrade (renamed, password kept), or switch it off
+when there is no home connection.
+
+Uplink preference is route metrics: WAN 10, Wi-Fi 20, USB Wi-Fi 25, phone 30. The phone carries traffic only
+when the other two are down ("Phone Backup", on by default). `/etc/hotplug.d/net/30-satmux-tether`
+turns a USB network device with a tethering or modem driver (`ipheth`, `rndis_host`, `cdc_ether`,
+`cdc_ncm`, `qmi_wwan`, `cdc_mbim`) into the `tethering` interface.
+
+### USB Wi-Fi
+
+A USB Wi-Fi adapter joins a second Wi-Fi network while the built-in radios keep theirs (or with the
+phone): two uplinks at once, with the carriers spread over both. The router page shows it as
+**USB Wi-Fi**, with its own network list. `/usr/libexec/satmux/usb-wifi.sh` (on plug-in and at every
+satmux start) makes the adapter's radio the `wwan2` uplink and never an access point: GL.iNet's
+firmware gives a new radio an open access point on the LAN, which it removes, and the radio stays
+off until a network is joined on it. Removing satmux turns USB radios off. The built-in radios
+keep our networks. Adapters with an in-kernel driver: MediaTek MT7610U (`kmod-mt76x0u`), MT7612U
+(`kmod-mt76x2u`), MT7921AU (`kmod-mt7921u`). Install the driver once: `opkg install kmod-mt76x0u`.
 
 ## How it works
 
 - `/etc/init.d/satmux` runs the satmux client with `--transparent-port`, and an nft rule redirects
-  TCP from the listed LAN networks to it. The destination is read from the redirected connection
-  and opened 0-RTT through the relay. Private and router addresses are not redirected.
+  TCP from our networks to it. The destination is read from the redirected
+  connection and opened 0-RTT through the relay. Private and router addresses are not redirected.
 - QUIC (UDP 443) from those networks is refused, so browsers use TCP, which gets stream mode.
-- `--bind-iface` spreads the carriers over the uplinks that are up. An uplink that goes down has
-  its carriers closed within a second, and they come back when it returns.
-- `/usr/libexec/satmux/uplinks.sh` checks each uplink like an iPhone does (Apple's captive-portal
-  page, through that interface only, all uplinks at once): online, login page waiting, or down.
-- **The router page** (`http://<router>/cgi-bin/satmux`) shows the status, the Stealth Mode switch,
-  each uplink's state with Log In, and the connection (from the client's `--status-file`). Changes are accepted only from
-  the home networks (the "satmux-home" Wi-Fi, the LAN port) and with the page's token.
-- **Log in** on an uplink with a login page waiting turns on login mode
-  (`/usr/libexec/satmux/login.sh`). For 5 minutes, web traffic from the LAN skips satmux and leaves
-  through that uplink only, so the airline's page ties the purchase to that uplink. Then it ends by
-  itself, or with Done. Log in seat 1, then seat 2.
+- UDP 4501 (GlobalProtect's IPsec channel) is refused too, so GlobalProtect uses its TLS connection,
+  which gets stream mode.
+- Other UDP to the internet (IPsec and IKEv2 on 500 and 4500, WireGuard, OpenVPN) goes through the
+  relay with the Rust client: it opens `satmux0` (`--tun satmux0 --tun-table 202`), a packet-mode
+  session to the same relay, and the relay assigns the tunnel address. Packets marked `0x5a02` use
+  table 202 (`ip rule` priority 101) and are masqueraded to that address. The client puts the
+  default route in table 202 while a carrier is ready and takes `satmux0` down after 3 s without
+  one; then the table is empty and UDP leaves directly, as it does when the client is not running.
+  A flow keeps the path it started on (conntrack mark). DNS to the router and private addresses
+  stay direct. `satmux0` is in the wan firewall zone. Accelerate VPN off on the router page
+  (`option vpn '0'`) turns this and the UDP 4501 rule off; the Python client has no UDP.
+- With the -home network on, a second client (procd instance `home`) runs on the profile without its
+  other relays, so it always uses the profile's own relay (the home relay): TCP from `br-shared` is
+  redirected to it on port 18083, and its UDP uses `satmux1` (mark `0x5a04`, table 203, `ip rule`
+  priority 102). It needs the Rust client; with the Python client the -home network exits at the
+  fastest relay like the main one.
+- Wi-Fi off on the router page (`option wifi '0'`) turns our networks off: devices connect by
+  Ethernet only. Turning it on again brings the -home network back as it was.
+- The client is the Rust one (`/usr/bin/satmux-client`, package `satmux-client`) when it is
+  installed, else `satmux.py client`. `option client 'python'` in `/etc/config/satmux` picks
+  Python. On the GL-MG1300 the Python client tops out at about 20 Mbit/s with one CPU thread busy.
+- The client writes `/tmp/satmux-status.json` every 2 s: carriers ready per uplink, the median
+  carrier round trip (`rtt_ms`, from PING/PONG), and since start the streams opened (`opens`) and
+  satellite round trips skipped (`rtt_saved`: 1 per open, 2 when the relay resolves the name; the
+  relay's own estimate).
+- Table `inet satmux_acct` counts bytes per device address before the satmux redirect (prerouting
+  for upload, postrouting for download), so traffic carried by satmux counts too. Its `paused` set
+  holds the MAC addresses with Pause Internet on: those reach the router (DHCP, DNS, the page) and
+  nothing else.
+- Login mode (`/usr/libexec/satmux/login.sh`): for 5 minutes, web traffic from the LAN skips
+  satmux and leaves through the Wi-Fi uplink only, so a captive portal sees the devices behind the
+  router. It ends by itself, or with Done.
 - The side switch runs `/etc/gl-switch.d/satmux.sh`: on is **Stealth Mode** (satmux stops and an
-  AmneziaWG interface to your home VPN server carries everything), off is satmux.
+  AmneziaWG interface to the home VPN server carries everything), off is satmux.
+
+## The router page
+
+`http://satmux.router/satmux/` (also the router's address, `/satmux/`). One page
+(`/www/satmux/index.html`, `app.js`), state from a JSON API, `/cgi-bin/satmux-api/<path>`
+(`/usr/libexec/satmux/routerapi`): the Rust one, `/usr/bin/satmux-routerapi` (package
+`satmux-routerapi`, `rust/satmux-routerapi`), when it is installed, else
+`/usr/share/satmux/routerapi.py`. Both answer the same requests the same way. `routerapi serve`
+keeps the API running on `/var/run/satmux-api.sock` (`/etc/init.d/satmux-api`), and GL.iNet's nginx
+sends API requests to it (`/etc/nginx/gl-conf.d/satmux.conf`), so a request doesn't wait about 1.6 s
+for Python to start on the MT7621. When it isn't running, nginx falls back to the CGI.
+Requests:
+
+| | |
+|---|---|
+| `GET state` | everything the page shows: setup step, mode, uplinks, networks, devices, latency, speed tests |
+| `GET scan` | Wi-Fi networks in range (`ubus call iwinfo scan`), strongest first |
+| `GET diagnostics.txt` | the state plus the satmux log, MAC addresses shortened |
+| `POST <action>` | `setup_wifi`, `profile`, `setup_done`, `mode`, `join`, `login`, `login_stop`, `device`, `forget`, `network`, `shared`, `lan`, `settings`, `password`, `speedtest`, `restart`, `erase` |
+
+Access: until first setup sets the router password, the page is open to the home network. After
+that it needs a session (`POST signin`, an `HttpOnly`, `SameSite=Strict` cookie, 7 days), and every
+change needs the page token (`X-Satmux-Token`, an HMAC of the session). The -home network gets
+403 on everything. The router password is also the `root` password (the GL.iNet admin page, SSH).
+
+First setup takes three steps: the Wi-Fi name and password plus the router password; the router's key
+(the satmux page's **Set Up Router** opens `http://satmux.router/satmux/#key=<satmux link>`; the
+key travels after `#`, which the browser never sends, and the page removes it from the address bar
+and history at once; a pasted link works too, and **Copy Router Link** gives one for a laptop plugged
+into the router); done.
+
+Devices come from DHCP leases and the neighbour table, names from `satmux.<device>` sections (or
+the DHCP host name), reservations are `dhcp` host sections. Rates are the change in the
+`satmux_acct` counters between two reads; today's totals live in `/tmp/satmux-acct.json`.
+
+`routerapi sample` runs every minute from cron: one latency sample per minute (60 kept, for the
+graph) and today's `rtt_saved`, carried across client restarts. "Time Saved Today" is that count
+times the typical round trip.
+
+### Speed test
+
+`POST speedtest` starts `routerapi.py speedtest` in the background (about 3 MB). The speed test
+is Python in both APIs. Each test runs
+**Direct** (the router's own connection over the active uplink: `curl --interface`, sockets bound
+with `SO_BINDTODEVICE`) and **Satmux** (through the client's SOCKS port, `127.0.0.1:1080`), to the
+same servers. There is no bandwidth test: the plane's link sets bandwidth either way.
+
+| | Measured |
+|---|---|
+| Page Loads | Wikipedia, BBC News, GitHub, Apple: the page, then the first 12 scripts, stylesheets and images it names, 6 at a time (`curl -Z`), from the first request to the last byte. The side that goes first alternates per page. The headline is total Direct time over total Satmux time |
+| Websites | `curl %{time_appconnect}` to three HTTPS sites, median |
+| SSH | until the server's `SSH-2.0` greeting (github.com:22) |
+| Email | until the IMAP greeting after TLS (imap.gmail.com:993) |
+| Packet Loss, Jitter, Latency | Direct: 20 ICMP pings to 1.1.1.1. Satmux: 20 small HTTPS requests (a failed request counts as lost) |
+
+The last 10 results are kept in `/etc/satmux/speedtests.json`.
 
 ## Install (first version, by hand)
 
-1. Build the package with the GL.iNet/OpenWrt SDK for the router's target (Mango 2: `ramips/mt7621`):
+1. `make rust-router`, then `scripts/build-router-ipk.sh dist` builds `satmux_<v>_all.ipk` and,
+   when the Rust client was built, `satmux-client_<v>_mipsel_24kc.ipk`, without the SDK. Or build it with the GL.iNet/OpenWrt SDK for the router's target (Mango 2: `ramips/mt7621`):
    copy `router/openwrt/satmux` into the SDK's `package/` and run `make package/satmux/compile`.
-2. Copy the `.ipk` to the router and `opkg install` it (it pulls in python3, curl and nftables).
-3. On the satmux page, add a device for the router. Put its `satmux://` profile in
-   `/etc/satmux/profile` (mode 600).
-4. In `/etc/config/satmux`, list the uplink interfaces (`wwan`, the USB adapter's interface, `wan`)
-   and the LAN networks to redirect, then `/etc/init.d/satmux enable && /etc/init.d/satmux start`.
-5. Optional: GL.iNet's System > Toggle Button Settings, choose "satmux" for the side switch.
+2. Copy the `.ipk` files to the router and `opkg install` them, `satmux` first (it pulls in
+   python3, curl, nftables and iwinfo). `/etc/uci-defaults/90-satmux` sets the uplink metrics,
+   the `satmux.router` name and the cron job.
+3. `/etc/init.d/satmux enable && /etc/init.d/satmux start`, then open `http://192.168.8.1/satmux/`
+   and follow setup.
+4. Optional: GL.iNet's System > Toggle Button Settings, choose "satmux" for the side switch.
+
+## A plane on the desk
+
+`scripts/lab/plane-wifi.sh` turns a Linux laptop into the plane's Wi-Fi: a hotspot the router
+joins as its uplink, with a geostationary satellite (600 ms, loss, 8/2 Mbit), Starlink, a full
+cabin, an outage, blocked ports, a proxy that resets 443 connections, or a login page. The phone
+joins the router; everything between is real. The laptop reaches the internet by Ethernet, and its
+own traffic to the router is never delayed.
+
+    sudo scripts/lab/plane-wifi.sh up                 # Plane-WiFi / satmux-lab, 2.4 GHz
+    sudo scripts/lab/plane-wifi.sh up --open --channel 11   # or open, like most cabins
+    sudo scripts/lab/plane-wifi.sh portal on          # login page: only DHCP, DNS and port 80 before Connect
+    sudo scripts/lab/plane-wifi.sh portal airline --minutes 3 --dns hijack   # seat, name and plan first
+    sudo scripts/lab/plane-wifi.sh scenario walled    # sessions that run out: sign in again, three rounds
+    sudo scripts/lab/plane-wifi.sh set geo            # or: scenario flight, or scenario matrix
+    sudo scripts/lab/plane-wifi.sh down
+
+On a real flight, `scripts/lab/plane-wifi.sh record 10 > flight.csv` saves the round trips and
+loss; `replay flight.csv` plays them back on the hotspot.
 
 ## Status
 
-Tested in the lab (`scripts/lab/router-lab.sh`, `scripts/lab/bond-lab.sh`): transparent TCP through
-the relay, QUIC refused, two uplinks bonded, an uplink lost mid-download. Not yet tested on a real
-Mango 2. The page renders in OpenWrt 23.05 userland, and login mode routes LAN web traffic out of
-one uplink in the lab. Still to come: the Wi-Fi networks set up by the package, and AmneziaWG for
-the router's kernel.
+Lab (`scripts/lab/router-lab.sh`): transparent TCP through the relay, QUIC refused, an uplink lost
+mid-download. The API runs against a fake router in `tests/test_routerapi.py`, both of them
+(`SATMUX_ROUTERAPI=<binary>` for the Rust one, in `make test`); the accounting rules
+load in nftables 1.0.6. Not yet tested on a real Mango 2: GL.iNet's wireless section names, the
+serial path, `iwinfo` scan output and Python speed on the MT7621 are to be checked there. Still to
+come: AmneziaWG for the router's kernel, signed automatic updates.

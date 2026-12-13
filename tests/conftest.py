@@ -54,7 +54,9 @@ class Relay:
         self.port, self.health = free_port(), free_port()
         self.pin = certdir["pin"]
         self.cert_der_hash = certdir["pin"]
-        cmd = [sys.executable, os.path.join(ROOT, "satmux.py"), "server", "--host", "127.0.0.1",
+        # SATMUX_RELAY=path/to/satmux-relay runs these tests against the Rust relay
+        relay_cmd = [os.environ["SATMUX_RELAY"]] if os.environ.get("SATMUX_RELAY") else [sys.executable, os.path.join(ROOT, "satmux.py")]
+        cmd = [*relay_cmd, "server", "--host", "127.0.0.1",
                "--port", str(self.port), "--keyring", self.keyring, "--cert", certdir["cert"],
                "--key", certdir["key"], "--health-port", str(self.health), "-v",
                *([] if "--geoip-url" in extra else ["--geoip-url", ""]), *extra]

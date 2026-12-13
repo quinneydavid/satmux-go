@@ -1,6 +1,7 @@
 import Foundation
 import NetworkExtension
 import SatmuxProtocol
+import SatmuxSpeedTest
 import SatmuxTunnelCore
 import SwiftUI
 
@@ -20,17 +21,15 @@ final class TunnelController: ObservableObject {
     @Published private(set) var homePlace: String?
     /// This device's regions from the home relay (nil until fetched through the tunnel).
     @Published var regions: RegionsInfo?
-    /// Measured TCP connect times to running regions, by key.
-    @Published var regionLatency: [String: Double] = [:]
+    /// The speed test running in the tunnel extension (nil: none since the app opened).
+    @Published var speedTestStatus: SpeedTestStatus?
+    /// Finished speed tests, newest first (the last 10).
+    @Published var speedTests: [SpeedTestResult] = []
+    var speedTestTimer: Timer?
     /// This network shows a login page (hotel, airline): the app says so and offers to open it.
     @Published var loginPageNeeded = false
     private var noCarriersSince: Date?
     private var loginChecked: Date?
-    /// The region being started from the app (shown as a banner until it is on).
-    @Published var startingRegion: String?
-    /// Where the home relay is, and where this device's traffic enters the internet (for estimates).
-    @Published var homeLoc: [Double]?
-    @Published var exitLoc: [Double]?
     /// Polls every second instead of every two while the statistics screen is open.
     var fastPolling = false {
         didSet {
@@ -63,9 +62,8 @@ final class TunnelController: ObservableObject {
             stats = DemoMode.stats
             live = DemoMode.live
             homePlace = "Singapore"
-            homeLoc = [1.35, 103.82]
             regions = DemoMode.regions
-            regionLatency = ["jp": 68]
+            speedTests = DemoMode.speedTests
             loginPageNeeded = DemoMode.screen == "login"
             // every demo screen starts from the same state: Connect Automatically on, two networks
             UserDefaults.standard.set(true, forKey: "satmux.auto.on")
@@ -76,6 +74,7 @@ final class TunnelController: ObservableObject {
         }
         #endif
         loadCachedRegions()
+        loadSpeedTests()
         let center = NotificationCenter.default
         statusObserver = center.addObserver(forName: .NEVPNStatusDidChange, object: nil, queue: .main) { [weak self] _ in
             Task { @MainActor in self?.refreshStatus() }
@@ -113,13 +112,8 @@ final class TunnelController: ObservableObject {
         }
     }
 
-    /// "Automatic", "Home" or the region's city: the Location setting.
-    var locationName: String {
-        if let region = options.region {
-            return regions?.region(region.key)?.city ?? RegionNames.city(region.key)
-        }
-        return options.homeOnly ? "Home" : "Automatic"
-    }
+    /// "Automatic" or "Home": the Location setting.
+    var locationName: String { options.homeOnly ? "Home" : "Automatic" }
 
     /// Under the status: where the traffic leaves ("Singapore · Home", "Tokyo"), or the setting.
     var statusDetail: String? {
@@ -273,8 +267,9 @@ final class TunnelController: ObservableObject {
         }
     }
 
-    /// Saves a changed setting; a running tunnel restarts so it takes effect.
-    func setOptions(_ new: StoredProfile.Options) {
+    /// Saves a changed setting; a running tunnel restarts so it takes effect (unless `restart` is
+    /// false: kept for the next start).
+    func setOptions(_ new: StoredProfile.Options, restart: Bool = true) {
         guard new != options else { return }
         options = new
         guard let manager = manager, let proto = manager.protocolConfiguration as? NETunnelProviderProtocol else { return }
@@ -282,7 +277,7 @@ final class TunnelController: ObservableObject {
         StoredProfile.store(new, into: &cfg)
         proto.providerConfiguration = cfg
         manager.protocolConfiguration = proto
-        let wasRunning = isConnected || isBusy
+        let wasRunning = restart && (isConnected || isBusy)
         Task {
             do {
                 try await manager.saveToPreferences()
@@ -337,12 +332,22 @@ final class TunnelController: ObservableObject {
             statsTimer?.invalidate()
             statsTimer = nil
             if status == .disconnected {
+                WidgetState(connected: false, place: locationName, ms: nil).save()
                 stats = nil
                 live = []
                 placeAsked = false
                 regionsAsked = false
             }
         }
+    }
+
+    /// The widgets show the round trip; they are redrawn only when it moved by a quarter or more.
+    private func updateWidgetRoundTrip(_ rtt: Double?) {
+        guard let rtt = rtt, var state = WidgetState.load(), state.connected else { return }
+        let ms = Int(rtt.rounded())
+        if let old = state.ms, abs(Double(ms - old)) < Double(max(old, 1)) * 0.25 { return }
+        state.ms = ms
+        state.save()
     }
 
     private func startStatsTimer() {
@@ -370,6 +375,7 @@ final class TunnelController: ObservableObject {
             up = Double(max(0, new.bytesUp - old.bytesUp)) * 8 / seconds
         }
         stats = new
+        updateWidgetRoundTrip(new.rttMs)
         if new.carriersReady > 0 || options.amneziaOnly {
             noCarriersSince = nil
             loginPageNeeded = false
@@ -402,8 +408,6 @@ final class TunnelController: ObservableObject {
             guard let (data, _) = try? await URLSession.shared.data(from: url),
                   let relayStats = try? RelayStats.decode(data) else { return }
             homePlace = relayStats.places.relay?.city ?? relayStats.places.relay?.placeName()
-            homeLoc = relayStats.places.relay?.loc
-            exitLoc = relayStats.currentExit?.geo?.loc
         }
     }
 
