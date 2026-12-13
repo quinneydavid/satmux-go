@@ -19,18 +19,6 @@ data class ProfileInfo(val name: String, val host: String, val relays: List<Stri
     }
 }
 
-/** Automatic: the relay that answers fastest. Home: the profile's own relay. */
-enum class Location(val key: String, val title: String) {
-    AUTOMATIC("auto", "Automatic"),
-    HOME("home", "Home");
-
-    fun relays(profile: ProfileInfo): List<String> = if (this == HOME) profile.relays.take(1) else profile.relays
-
-    companion object {
-        fun of(key: String?): Location = entries.firstOrNull { it.key == key } ?: AUTOMATIC
-    }
-}
-
 /** The tunnel settings from the relay (the core's config event). */
 data class TunnelConfig(val ipv4: String, val prefix: Int, val dns: List<String>, val mtu: Int) {
     companion object {
@@ -55,6 +43,13 @@ data class Stats(
     val bytesDown: Long = 0,
     val rttMs: Double? = null,
     val connectedSince: Double? = null,
+    /** The relay the tunnel runs through. */
+    val relay: String? = null,
+    val address: String? = null,
+    /** The relay's tunnel gateway ("http://192.0.2.1:8445/"). */
+    val statsURL: String? = null,
+    val reconnects: Long = 0,
+    val lastError: String? = null,
 ) {
     companion object {
         fun parse(json: String): Stats {
@@ -67,12 +62,27 @@ data class Stats(
                 bytesDown = o.optLong("bytesDown"),
                 rttMs = num("rttMs"),
                 connectedSince = num("connectedSince"),
+                relay = o.optString("relay").takeIf { it.isNotEmpty() && !o.isNull("relay") },
+                address = o.optString("address").takeIf { it.isNotEmpty() && !o.isNull("address") },
+                statsURL = o.optString("statsURL").takeIf { it.isNotEmpty() && !o.isNull("statsURL") },
+                reconnects = o.optLong("reconnects"),
+                lastError = o.optString("lastError").takeIf { it.isNotEmpty() && !o.isNull("lastError") },
             )
         }
     }
 }
 
 object Format {
+    /** "35 ms". */
+    fun ms(v: Double): String = "${Math.round(v)} ms"
+
+    /** "4.2 Mbps", "850 kbps", "12 Mbps". */
+    fun mbps(bitsPerSecond: Double): String = when {
+        bitsPerSecond < 1_000_000 -> String.format(Locale.US, "%.0f kbps", bitsPerSecond / 1000)
+        bitsPerSecond < 10_000_000 -> String.format(Locale.US, "%.1f Mbps", bitsPerSecond / 1_000_000)
+        else -> String.format(Locale.US, "%.0f Mbps", bitsPerSecond / 1_000_000)
+    }
+
     fun bytes(n: Long): String {
         if (n < 1000) return "$n bytes"
         val units = listOf("KB", "MB", "GB", "TB")

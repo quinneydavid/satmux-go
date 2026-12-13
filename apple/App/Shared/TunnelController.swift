@@ -5,22 +5,32 @@ import SatmuxSpeedTest
 import SatmuxTunnelCore
 import SwiftUI
 
-/// Owns the app's single VPN configuration: import a profile, connect, disconnect, show status.
+/// Owns the app's single VPN configuration: the Satmux link, the VPNs on this device, the exit;
+/// connect, disconnect, show status.
 @MainActor
 final class TunnelController: ObservableObject {
-    @Published private(set) var profile: Profile?
+    @Published var profile: Profile?
     @Published private(set) var status: NEVPNStatus = .invalid
-    @Published private(set) var stats: TunnelStats?
+    @Published var stats: TunnelStats?
     @Published var message: String?
-    @Published private(set) var options = StoredProfile.Options()
-    /// The server of the imported Amnezia profile (nil: none imported).
-    @Published private(set) var amneziaServer: String?
+    @Published var options = StoredProfile.Options()
+    /// The VPNs on this device, in the order they are listed.
+    @Published var vpns: [VPNProfile] = []
     /// The last minute of per-second samples for the Live statistics (newest last).
-    @Published private(set) var live: [LiveSample] = []
+    @Published var live: [LiveSample] = []
     /// Where the home relay is ("Singapore"), from its statistics; nil until known.
-    @Published private(set) var homePlace: String?
+    @Published var homePlace: String?
     /// This device's regions from the home relay (nil until fetched through the tunnel).
     @Published var regions: RegionsInfo?
+    /// Connect time to each relay (lower-cased host), measured for the Exit screen.
+    @Published var latencies: [String: Double] = [:]
+    /// Whether each of the user's servers (lower-cased host) runs VPNs (`vpn=`); nil: not known yet.
+    @Published var relayVPNSupport: [String: Bool] = [:]
+    /// The state of each VPN the connected server runs (`RelayVPN.key` -> "up", "connecting", "error").
+    @Published var relayVPNStates: [String: String] = [:]
+    /// The tunnel session the server last got this device's VPN choice for (relay, address, reconnects).
+    var relayVPNSession: String?
+    var relayVPNChecked: Date?
     /// The speed test running in the tunnel extension (nil: none since the app opened).
     @Published var speedTestStatus: SpeedTestStatus?
     /// Finished speed tests, newest first (the last 10).
@@ -28,8 +38,16 @@ final class TunnelController: ObservableObject {
     var speedTestTimer: Timer?
     /// This network shows a login page (hotel, airline): the app says so and offers to open it.
     @Published var loginPageNeeded = false
-    private var noCarriersSince: Date?
-    private var loginChecked: Date?
+    /// The tunnel holds traffic: the internet works here but no relay answers (Can't Connect).
+    @Published var cantConnect = false
+    /// When Try Again was pressed: Can't Connect stays hidden while the tunnel tries.
+    var cantConnectRetry: Date?
+    var noCarriersSince: Date?
+    var loginChecked: Date?
+    /// Asked once per connection, so a relay with location lookups off is not asked every poll.
+    var placeAsked = false
+    var regionsAsked = false
+    var latenciesMeasured: Date?
     /// Polls every second instead of every two while the statistics screen is open.
     var fastPolling = false {
         didSet {
@@ -49,27 +67,15 @@ final class TunnelController: ObservableObject {
         var id: Date { time }
     }
 
-    private var manager: NETunnelProviderManager?
+    var manager: NETunnelProviderManager?
     private var statusObserver: NSObjectProtocol?
-    private var statsTimer: Timer?
+    var statsTimer: Timer?
     private let secretAccount = "default"
 
     init() {
         #if DEBUG
         if DemoMode.isOn {   // made-up data for screenshots; never in a release build
-            profile = DemoMode.profile
-            status = .connected
-            stats = DemoMode.stats
-            live = DemoMode.live
-            homePlace = "Singapore"
-            regions = DemoMode.regions
-            speedTests = DemoMode.speedTests
-            loginPageNeeded = DemoMode.screen == "login"
-            // every demo screen starts from the same state: Connect Automatically on, two networks
-            UserDefaults.standard.set(true, forKey: "satmux.auto.on")
-            UserDefaults.standard.set(["Home", "Office-5G"], forKey: "satmux.auto.trusted")
-            amneziaServer = "home.example.com"
-            options.homeNetwork = true
+            DemoMode.fill(self)
             return
         }
         #endif
@@ -82,8 +88,14 @@ final class TunnelController: ObservableObject {
         Task { await load() }
     }
 
+    #if DEBUG
+    /// Demo mode: shown as connected.
+    func demoConnected() { status = .connected }
+    #endif
+
     var isConnected: Bool { status == .connected }
     var connectionSession: NETunnelProviderSession? { manager?.connection as? NETunnelProviderSession }
+    var providerProtocol: NETunnelProviderProtocol? { manager?.protocolConfiguration as? NETunnelProviderProtocol }
 
     /// One controller for the app, its intents (Shortcuts, Siri) and the Mac menu bar.
     static let shared = TunnelController()
@@ -96,63 +108,47 @@ final class TunnelController: ObservableObject {
             try await manager.saveToPreferences()
             try await manager.loadFromPreferences()
         } catch {
-            message = "Couldn’t save the setting: \(error.localizedDescription)"
+            message = "Couldn’t save. \(error.localizedDescription)"
         }
     }
+
     var isBusy: Bool { [.connecting, .disconnecting, .reasserting].contains(status) }
+
+    /// One VPN carries everything without Satmux (Can't Connect › Use <VPN>).
+    var isDirect: Bool { options.directVPN != nil && isConnected }
 
     var statusText: String {
         switch status {
-        case .connected: return stats?.carriersReady == 0 && !options.amneziaOnly ? "Reconnecting…" : "Connected"
+        case .connected:
+            if cantConnect { return "Can’t Connect" }
+            return stats?.carriersReady == 0 && !isDirect ? "Reconnecting…" : "Connected"
         case .connecting: return "Connecting…"
         case .disconnecting: return "Disconnecting…"
         case .reasserting: return "Reconnecting…"
-        case .disconnected, .invalid: return "Not Connected"
-        @unknown default: return "Not Connected"
+        case .disconnected, .invalid: return "Disconnected"
+        @unknown default: return "Disconnected"
         }
     }
 
-    /// "Automatic" or "Home": the Location setting.
-    var locationName: String { options.homeOnly ? "Home" : "Automatic" }
-
-    /// Under the status: where the traffic leaves ("Singapore · Home", "Tokyo"), or the setting.
-    var statusDetail: String? {
-        guard profile != nil else { return nil }
-        guard isConnected else { return isBusy ? nil : "Location: \(locationName)" }
-        if options.amneziaOnly { return "Stealth Mode · Home" }
-        let place = currentPlace
-        if place == "Home" { return [homePlace, "Home"].compactMap { $0 }.joined(separator: " · ") }
-        return place
-    }
-
-    /// "Home", or the city of the region this tunnel runs through.
-    var currentPlace: String? {
-        guard let profile = profile, let relay = stats?.relay, !relay.isEmpty else { return nil }
-        if let region = regions?.regions.first(where: { $0.host.lowercased() == relay.lowercased() || $0.ip == relay }) {
-            return region.city
-        }
-        return Places.name(for: relay, home: profile.host)
-    }
-
-    var statusSymbol: String { isConnected ? "checkmark.shield.fill" : "shield" }
+    var statusSymbol: String { isConnected && !cantConnect ? "checkmark.shield.fill" : "shield" }
 
     func load() async {
         do {
             let managers = try await NETunnelProviderManager.loadAllFromPreferences()
             manager = managers.first
-            if let proto = manager?.protocolConfiguration as? NETunnelProviderProtocol {
+            if let proto = providerProtocol {
                 profile = StoredProfile.publicProfile(from: proto)
                 options = StoredProfile.options(from: proto)
-                amneziaServer = proto.providerConfiguration?[StoredProfile.keyAmneziaRef] == nil ? nil
-                    : proto.providerConfiguration?[StoredProfile.keyAmneziaServer] as? String ?? "home"
+                vpns = StoredProfile.vpns(from: proto)
+                await migrateIfNeeded()
             }
             refreshStatus()
         } catch {
-            message = "Couldn't read the VPN settings: \(error.localizedDescription)"
+            message = "Couldn’t read VPN settings. \(error.localizedDescription)"
         }
     }
 
-    /// Accepts a `satmux://` profile (pasted, scanned with the Camera app, or opened as a link).
+    /// Accepts a `satmux://` link (pasted, scanned, or opened as a link). The VPNs and settings stay.
     func importProfile(_ text: String) async {
         do {
             let parsed = try Profile(uri: text)
@@ -162,14 +158,14 @@ final class TunnelController: ObservableObject {
             proto.providerBundleIdentifier = (Bundle.main.bundleIdentifier ?? "") + ".tunnel"
             proto.serverAddress = "\(parsed.host):\(parsed.port)"
             var cfg = StoredProfile.providerConfiguration(for: parsed, options: options)
-            if let old = (self.manager?.protocolConfiguration as? NETunnelProviderProtocol)?.providerConfiguration {
-                for key in [StoredProfile.keyAmneziaRef, StoredProfile.keyAmneziaServer] { cfg[key] = old[key] }
-            }
+            StoredProfile.store(vpns, into: &cfg)
+            if let old = providerProtocol?.providerConfiguration { cfg[StoredProfile.keyVPNRefs] = old[StoredProfile.keyVPNRefs] }
             proto.providerConfiguration = cfg
             proto.passwordReference = ref
             proto.disconnectOnSleep = false
+            proto.excludeLocalNetworks = options.allowLocalNetwork
             manager.protocolConfiguration = proto
-            manager.localizedDescription = "Satmux – \(parsed.displayName)"
+            manager.localizedDescription = "Satmux"
             manager.isEnabled = true
             try await manager.saveToPreferences()
             try await manager.loadFromPreferences()
@@ -177,21 +173,22 @@ final class TunnelController: ObservableObject {
             var shown = parsed
             shown.psk = Data()
             profile = shown
-            message = "Profile added for \(parsed.displayName)."
+            message = nil
             refreshStatus()
-        } catch let error as Profile.ParseError {
-            message = "That isn't a valid Satmux profile."
+        } catch is Profile.ParseError {
+            message = "Not a Satmux link."
         } catch {
-            message = "Couldn't save the profile: \(error.localizedDescription)"
+            message = "Couldn’t add link. \(error.localizedDescription)"
         }
     }
 
     func connect() {
         resumeOnDemand()
         guard let manager = manager else {
-            message = "Add a profile first."
+            message = "Add a Satmux link first."
             return
         }
+        requestNotificationsIfNeeded()
         Task {
             do {
                 if !manager.isEnabled {
@@ -201,7 +198,7 @@ final class TunnelController: ObservableObject {
                 }
                 try manager.connection.startVPNTunnel()
             } catch {
-                message = "Couldn't connect: \(error.localizedDescription)"
+                message = "Couldn’t connect. \(error.localizedDescription)"
             }
         }
     }
@@ -211,54 +208,7 @@ final class TunnelController: ObservableObject {
         manager?.connection.stopVPNTunnel()
     }
 
-    /// Keeps an AmneziaWG client config (exported by the Amnezia app or a router) for the home network
-    /// and the "Amnezia only" mode. The config holds a private key: it goes to the keychain.
-    func importAmnezia(_ text: String) async {
-        guard StoredProfile.isAmneziaConfig(text) else {
-            message = "That isn't a home network profile."
-            return
-        }
-        guard let manager = manager, let proto = manager.protocolConfiguration as? NETunnelProviderProtocol else {
-            message = "Add this device's Satmux profile first, then the home network profile."
-            return
-        }
-        do {
-            let ref = try StoredProfile.saveSecret(Data(text.utf8), account: StoredProfile.amneziaAccount)
-            var cfg = proto.providerConfiguration ?? [:]
-            cfg[StoredProfile.keyAmneziaRef] = ref
-            let server = StoredProfile.amneziaServer(in: text) ?? "home"
-            cfg[StoredProfile.keyAmneziaServer] = server
-            cfg[StoredProfile.keyHomeNetwork] = true
-            proto.providerConfiguration = cfg
-            manager.protocolConfiguration = proto
-            try await manager.saveToPreferences()
-            try await manager.loadFromPreferences()
-            amneziaServer = server
-            options.homeNetwork = true
-            message = "Home network profile added. Home network is on."
-            if isConnected || isBusy { restartTunnel() }
-        } catch {
-            message = "Couldn't save the home network profile: \(error.localizedDescription)"
-        }
-    }
-
-    func removeAmnezia() async {
-        guard let manager = manager, let proto = manager.protocolConfiguration as? NETunnelProviderProtocol else { return }
-        StoredProfile.deleteSecret(account: StoredProfile.amneziaAccount)
-        var cfg = proto.providerConfiguration ?? [:]
-        for key in [StoredProfile.keyAmneziaRef, StoredProfile.keyAmneziaServer] { cfg.removeValue(forKey: key) }
-        cfg[StoredProfile.keyHomeNetwork] = false
-        cfg[StoredProfile.keyAmneziaOnly] = false
-        proto.providerConfiguration = cfg
-        manager.protocolConfiguration = proto
-        try? await manager.saveToPreferences()
-        amneziaServer = nil
-        options.homeNetwork = false
-        options.amneziaOnly = false
-        if isConnected || isBusy { restartTunnel() }
-    }
-
-    private func restartTunnel() {
+    func restartTunnel() {
         guard let manager = manager else { return }
         manager.connection.stopVPNTunnel()
         Task {
@@ -267,14 +217,12 @@ final class TunnelController: ObservableObject {
         }
     }
 
-    /// Saves a changed setting; a running tunnel restarts so it takes effect (unless `restart` is
-    /// false: kept for the next start).
-    func setOptions(_ new: StoredProfile.Options, restart: Bool = true) {
-        guard new != options else { return }
-        options = new
-        guard let manager = manager, let proto = manager.protocolConfiguration as? NETunnelProviderProtocol else { return }
+    /// Changes the stored configuration and saves it; a running tunnel restarts so it takes effect
+    /// (unless `restart` is false: kept for the next start).
+    func saveConfiguration(restart: Bool = true, _ change: (inout [String: Any], NETunnelProviderProtocol) -> Void) {
+        guard let manager = manager, let proto = providerProtocol else { return }
         var cfg = proto.providerConfiguration ?? [:]
-        StoredProfile.store(new, into: &cfg)
+        change(&cfg, proto)
         proto.providerConfiguration = cfg
         manager.protocolConfiguration = proto
         let wasRunning = restart && (isConnected || isBusy)
@@ -288,14 +236,23 @@ final class TunnelController: ObservableObject {
                     try manager.connection.startVPNTunnel()
                 }
             } catch {
-                message = "Couldn't save the setting: \(error.localizedDescription)"
+                message = "Couldn’t save. \(error.localizedDescription)"
             }
         }
     }
 
+    /// Saves changed settings (a running tunnel restarts unless `restart` is false).
+    func setOptions(_ new: StoredProfile.Options, restart: Bool = true) {
+        guard new != options else { return }
+        options = new
+        saveConfiguration(restart: restart) { cfg, proto in
+            StoredProfile.store(new, into: &cfg)
+            proto.excludeLocalNetworks = new.allowLocalNetwork
+        }
+    }
+
     func reconnectCarriers() {
-        guard let session = manager?.connection as? NETunnelProviderSession else { return }
-        try? session.sendProviderMessage(Data("reconnect".utf8)) { _ in }
+        try? connectionSession?.sendProviderMessage(Data("reconnect".utf8)) { _ in }
     }
 
     func removeProfile() async {
@@ -303,18 +260,18 @@ final class TunnelController: ObservableObject {
         do {
             try await manager?.removeFromPreferences()
         } catch {
-            message = "Couldn't remove the VPN configuration: \(error.localizedDescription)"
+            message = "Couldn’t remove. \(error.localizedDescription)"
         }
         StoredProfile.deleteSecret(account: secretAccount)
-        StoredProfile.deleteSecret(account: StoredProfile.amneziaAccount)
+        for vpn in vpns { StoredProfile.deleteSecret(account: StoredProfile.vpnAccount(vpn.id)) }
         manager = nil
         profile = nil
-        amneziaServer = nil
+        vpns = []
         stats = nil
         refreshStatus()
     }
 
-    private func refreshStatus() {
+    func refreshStatus() {
         let previous = status
         status = manager?.connection.status ?? .invalid
         if status == .connected, (stats?.carriersReady ?? 1) > 0 { loginPageNeeded = false }
@@ -332,90 +289,14 @@ final class TunnelController: ObservableObject {
             statsTimer?.invalidate()
             statsTimer = nil
             if status == .disconnected {
-                WidgetState(connected: false, place: locationName, ms: nil).save()
+                WidgetState(connected: false, place: exitName, ms: nil).save()
                 stats = nil
                 live = []
+                cantConnect = false
                 placeAsked = false
                 regionsAsked = false
             }
         }
-    }
-
-    /// The widgets show the round trip; they are redrawn only when it moved by a quarter or more.
-    private func updateWidgetRoundTrip(_ rtt: Double?) {
-        guard let rtt = rtt, var state = WidgetState.load(), state.connected else { return }
-        let ms = Int(rtt.rounded())
-        if let old = state.ms, abs(Double(ms - old)) < Double(max(old, 1)) * 0.25 { return }
-        state.ms = ms
-        state.save()
-    }
-
-    private func startStatsTimer() {
-        guard statsTimer == nil else { return }
-        pollStats()
-        statsTimer = Timer.scheduledTimer(withTimeInterval: fastPolling ? 1 : 2, repeats: true) { [weak self] _ in
-            Task { @MainActor in self?.pollStats() }
-        }
-    }
-
-    private func pollStats() {
-        guard let session = manager?.connection as? NETunnelProviderSession else { return }
-        try? session.sendProviderMessage(Data("stats".utf8)) { [weak self] data in
-            guard let data = data, let stats = try? JSONDecoder().decode(TunnelStats.self, from: data) else { return }
-            Task { @MainActor in self?.received(stats) }
-        }
-    }
-
-    private func received(_ new: TunnelStats) {
-        let now = Date()
-        var down = 0.0, up = 0.0
-        if let old = stats, let last = live.last {
-            let seconds = max(0.5, now.timeIntervalSince(last.time))
-            down = Double(max(0, new.bytesDown - old.bytesDown)) * 8 / seconds
-            up = Double(max(0, new.bytesUp - old.bytesUp)) * 8 / seconds
-        }
-        stats = new
-        updateWidgetRoundTrip(new.rttMs)
-        if new.carriersReady > 0 || options.amneziaOnly {
-            noCarriersSince = nil
-            loginPageNeeded = false
-        } else {
-            let since = noCarriersSince ?? now
-            noCarriersSince = since
-            if now.timeIntervalSince(since) > 10, now.timeIntervalSince(loginChecked ?? .distantPast) > 20 {
-                loginChecked = now
-                checkForLoginPage()
-            }
-        }
-        live.append(LiveSample(time: now, rttMs: new.rttMs, downBps: down, upBps: up))
-        live.removeAll { now.timeIntervalSince($0.time) > 60 }
-        if homePlace == nil, let url = new.statsURL { fetchHomePlace(statsURL: url) }
-        if regions == nil, let url = new.statsURL, !regionsAsked {
-            regionsAsked = true
-            Task { await fetchRegions(statsURL: url) }
-        }
-    }
-
-    /// Asked once per connection, so a relay with location lookups off is not asked every poll.
-    private var placeAsked = false
-    var regionsAsked = false
-
-    /// The relay knows where it is (its statistics name its city); asked once per launch.
-    private func fetchHomePlace(statsURL: String) {
-        guard !placeAsked, let url = RelayStats.endpoint(statsURL: statsURL, minutes: 5) else { return }
-        placeAsked = true
-        Task {
-            guard let (data, _) = try? await URLSession.shared.data(from: url),
-                  let relayStats = try? RelayStats.decode(data) else { return }
-            homePlace = relayStats.places.relay?.city ?? relayStats.places.relay?.placeName()
-        }
-    }
-
-    /// Jitter over the live samples: the mean change between consecutive latency readings.
-    var jitterMs: Double? {
-        let rtts = live.compactMap(\.rttMs)
-        guard rtts.count > 2 else { return nil }
-        let steps = zip(rtts, rtts.dropFirst()).map { abs($1 - $0) }
-        return steps.reduce(0, +) / Double(steps.count)
+        Task { await checkNetworkChanged() }
     }
 }

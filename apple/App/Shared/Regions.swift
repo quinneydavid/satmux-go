@@ -21,11 +21,6 @@ struct RegionsInfo: Decodable, Equatable {
         var isOn: Bool { state == "on" }
         var isStarting: Bool { state == "starting" }
         var countryName: String? { country.flatMap { Locale.current.localizedString(forRegionCode: $0) } }
-
-        var chosen: StoredProfile.ChosenRegion? {
-            guard let pinData = Data(hexString: pin), pinData.count == 32 else { return nil }
-            return StoredProfile.ChosenRegion(key: key, host: host, port: UInt16(clamping: port), pin: pinData, address: ip)
-        }
     }
 
     struct Place: Decodable, Equatable, Identifiable {

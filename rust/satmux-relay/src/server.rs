@@ -56,6 +56,9 @@ pub struct Relay {
     pub admin: Option<Admin>,
     pub regions_doc: Mutex<Option<Value>>,
     pub region_wants: Mutex<Vec<Value>>,
+    pub pairing: Mutex<crate::pair::Pairing>,
+    /// Key name -> when a carrier with that key was last open (epoch s), for the push report.
+    pub key_seen: Mutex<HashMap<String, f64>>,
     pub tun: Option<RwLock<TunState>>,
     pub tun_gw: Ipv4Addr,
     pub backend: Option<Backend>,
@@ -259,6 +262,8 @@ impl Relay {
             admin,
             regions_doc: Mutex::new(None),
             region_wants: Mutex::new(vec![]),
+            pairing: Mutex::new(crate::pair::Pairing::default()),
+            key_seen: Mutex::new(HashMap::new()),
             tun: tun_state,
             tun_gw,
             backend,
@@ -451,6 +456,10 @@ impl Relay {
         if let Some(n) = self.per_key.lock().unwrap().get_mut(&c.key_name) {
             *n = n.saturating_sub(1);
         }
+        self.key_seen
+            .lock()
+            .unwrap()
+            .insert(c.key_name.clone(), now_s());
         tun::carrier_gone(self, c);
     }
 
@@ -602,6 +611,35 @@ impl Relay {
         self.reply(s, &name, v5_server_mac(&psk, &cnonce, &sess_id, &ch))
             .await?;
         Ok((name, sess_id))
+    }
+
+    /// Per device (keyring name): connected now, when last seen (epoch s), carriers open.
+    pub fn device_report(&self) -> Value {
+        let now = now_s() as i64;
+        let names: Vec<String> = self
+            .keyring
+            .lock()
+            .unwrap()
+            .active()
+            .into_iter()
+            .map(|k| k.name)
+            .collect();
+        let per_key = self.per_key.lock().unwrap();
+        let seen = self.key_seen.lock().unwrap();
+        let mut out = serde_json::Map::new();
+        for name in names {
+            let n = per_key.get(&name).copied().unwrap_or(0);
+            let last = if n > 0 {
+                Some(now)
+            } else {
+                seen.get(&name).map(|t| *t as i64)
+            };
+            out.insert(
+                name,
+                json!({"connected": n > 0, "last_seen": last, "carriers": n}),
+            );
+        }
+        Value::Object(out)
     }
 
     pub fn reload_keys(&self) {

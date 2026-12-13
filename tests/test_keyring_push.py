@@ -139,7 +139,7 @@ def test_satmuxctl_asking_for_json_gets_where_clients_exit(admin):
     head, _, body = out.partition(b"\r\n\r\n")
     assert head.startswith(b"HTTP/1.1 200 OK") and b"application/json" in head
     report = json.loads(body)
-    assert set(report) == {"relay", "exits", "health", "wants"} and report["wants"] == []
+    assert set(report) - {"vpns"} == {"relay", "exits", "health", "wants", "devices", "pairing"} and report["wants"] == []
     h = report["health"]
     assert h["version"] == satmux.__version__ and h["counters"]["handshakes_ok"] >= 1 and "tun" not in h
     assert report["exits"] and set(report["exits"][0]) == {"last_seen", "carriers", "ground_ms", "net", "city",

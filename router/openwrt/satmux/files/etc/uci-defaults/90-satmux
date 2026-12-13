@@ -77,6 +77,12 @@ if uci -q get satmux.shared >/dev/null && [ -z "$(uci -q get satmux.main.shared_
 	uci -q set satmux.main.shared_wifi=$on
 	uci commit satmux
 fi
+# Stealth Mode is gone: the side switch is Airplane Mode (airplane.sh, through GL.iNet's switch handler)
+[ "$(uci -q get satmux.main.mode)" = stealth ] && { uci -q set satmux.main.mode=satmux; uci commit satmux; }
+if uci -q get switch-button.@main[0] >/dev/null && [ "$(uci -q get switch-button.@main[0].func)" != satmux ]; then
+	uci -q set switch-button.@main[0].func=satmux
+	uci commit switch-button
+fi
 uci commit network
 uci commit firewall
 [ -n "${fwreload:-}" ] && [ -z "${IPKG_INSTROOT:-}" ] && /etc/init.d/firewall reload >/dev/null 2>&1

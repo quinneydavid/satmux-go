@@ -135,6 +135,21 @@ satmux://<key hex>@<host>:<port>?pin=<cert sha256 hex>&name=<label>&proto=5&alt=
   relay's keyring holds only the keys derived for its own name, so a relay that is broken into
   (e.g. a cloud VM) yields nothing that works on any other relay. Without `kd`, the key is used as
   it is (profiles before 0.4).
+- **`srv`** (repeatable, from satmuxctl): one of your servers, `name:port~pin~label` (the label
+  percent-encoded). Keys for it are derived from its name, as for `relay`.
+- **`vpn`** (repeatable, from satmuxctl): a VPN this device may use on one of your servers (3.5):
+
+  ```
+  vpn=<server name>~<vpn id>~<label, percent-encoded>~<exit: 0 or 1>~<CIDRs, comma-separated>
+  vpn=home.example.com~3f9a1c2e~Office~0~198.51.100.0/24,203.0.113.128/25
+  vpn=cabin.home.example.com~77b0d4aa~Cabin%20Exit~1~0.0.0.0/0,::/0
+  ```
+
+  The server name is the profile `host` (home relay) or a `srv` name. The id is 1 to 16 characters
+  `[a-z0-9]`. Take two fields from the left and two from the right; the label is what is left (it may
+  hold `~` once decoded). `exit=1` exactly when the CIDRs include `0.0.0.0/0` or `::/0`. The parameter
+  is a snapshot taken when the link was made; `/vpn.json` (3.5) is current. Apps that do not know
+  `vpn` ignore it.
 
 `satmux.py keygen --host <name> [--port 443] [--alt-port 8444] [--relay h:p~pin]` makes a device key.
 It keeps the device key in `devices.txt` next to the keyring and prints the profile.
@@ -248,6 +263,83 @@ and answer IPv6 TCP SYNs locally with a RST so applications fall back to IPv4 at
 
 DNS: the apps use the relay-provided servers; queries travel inside the tunnel and are resolved
 from the ground, never by the cabin's intercepting resolver.
+
+### 3.5 VPNs on your servers
+
+A VPN is a WireGuard or AmneziaWG client profile imported on the satmuxctl page, set to run on one of
+your servers (never on a region). That server connects to the VPN and forwards the packets of the
+devices that chose it. Devices keep their usual tunnel to the server; nothing changes on the carriers.
+
+**From satmuxctl to the server.** Each push carries `vpns`, the list of VPNs that run on that server
+(only those), and `vpns_sig`, Ed25519 by the admin key over
+
+```
+"satmux/vpns/1\n" | canonical JSON {"relay": ..., "serial": ..., "vpns": [...]}
+```
+
+(sorted keys, no spaces; same serial as the keyring). A relay that does not know VPNs ignores both;
+one with a bad `vpns_sig` keeps the keyring and ignores the list. Each entry:
+
+```json
+{"id": "3f9a1c2e", "label": "Office", "type": "wireguard",
+ "devices": ["phone", "work-laptop"],
+ "interface": {"private_key": "<base64>", "addresses": ["198.51.100.2/32"], "dns": ["198.51.100.1"],
+               "domains": ["corp.example.com"], "mtu": 1420,
+               "awg": {"jc": 4, "jmin": 40, "jmax": 70, "s1": 15, "s2": 68, "h1": 1, "h2": 2, "h3": 3, "h4": 4}},
+ "peer": {"public_key": "<base64>", "preshared_key": "<base64>", "endpoint": "198.51.100.7:51820",
+          "allowed_ips": ["198.51.100.0/24"], "keepalive": 25}}
+```
+
+`type` is `wireguard` or `amneziawg` (then `awg` holds the AmneziaWG 1.x parameters). `mtu`,
+`preshared_key` and `awg` may be missing. `devices` are keyring names: only they may use the VPN. The
+server keeps the list in memory only and forgets a VPN (and its key) when a push no longer lists it.
+The push report gains `vpns`, per id:
+
+```json
+{"3f9a1c2e": {"state": "up", "handshake_age": 42, "rx": 18234, "tx": 9120},
+ "77b0d4aa": {"state": "error", "error": "amneziawg-go is not installed"}}
+```
+
+`state` is `up` (handshake in the last 180 s), `connecting` or `error`. A report without `vpns` comes
+from a relay that does not run VPNs (an older one, or the Rust relay).
+
+**Device side: the tunnel gateway.** Through the tunnel, on the gateway's stats port (`stats_url`,
+port 8445), the device is known by its tunnel address:
+
+- `GET /vpn.json`: the VPNs this device may use on this server, and its choice.
+
+  ```json
+  {"vpns": [{"id": "3f9a1c2e", "label": "Office", "exit": false, "cidrs": ["198.51.100.0/24"],
+             "dns": ["198.51.100.1"], "domains": ["corp.example.com"], "state": "up"},
+            {"id": "77b0d4aa", "label": "Cabin Exit", "exit": true, "cidrs": ["0.0.0.0/0", "::/0"],
+             "dns": ["203.0.113.1"], "domains": [], "state": "connecting"}],
+   "exit": null, "on": ["3f9a1c2e"],
+   "overlaps": []}
+  ```
+
+- `POST /vpn/select` `{"exit": "<id>" | null, "on": ["<id>", ...]}`: sets the choice. A field left
+  out stays as it is. `exit` must be a VPN with `exit: true`; `on` only VPNs with `exit: false`.
+  Answers `200` with the same document as `/vpn.json`, `400 {"error": ...}` for an unknown id or the
+  wrong kind, `403` when not through the tunnel. A server without VPNs answers `404` (older relays,
+  the Rust relay): show nothing.
+
+The rules the server applies:
+
+- **Exit.** With an exit chosen, all the device's packets go into that VPN; without one, they leave
+  the usual way. There is no separate switch: choosing the exit is turning it on.
+- **Ranges.** A VPN in `on` gets the device's packets for its `cidrs`, also private ones the egress
+  policy would refuse (4.1). It is never an exit.
+- **Several at once.** Longest prefix wins, across all chosen VPNs and the exit. On an equal prefix,
+  the VPN listed first wins. `overlaps` lists pairs of chosen VPNs whose ranges overlap
+  (`{"a", "b", "cidr_a", "cidr_b"}`); exits are left out.
+- **A VPN that is down drops its packets.** They never leave the usual way instead.
+- **DNS.** The device sends names under a VPN's `domains` to that VPN's `dns` (e.g. match domains),
+  and uses the exit VPN's `dns` for everything while that exit is chosen. Those servers are reached
+  through the VPN like any other address in its ranges.
+- The choice belongs to the device (keyring name) on this server, in memory: it holds for every
+  session of the device and across reconnects until the server restarts. Apps send their choice
+  again after each new `TUN_CONFIG`.
+- IPv4 only, like the rest of packet mode.
 
 ## 4. Relay behaviour clients can rely on
 

@@ -1,0 +1,39 @@
+# Relay install files on the GitHub release of each v* tag, in the repository this runs in:
+# satmux-relay-X.Y.Z.tar.gz (satmux.py, deploy/, the Rust relay for x86_64), relay.sh and SHA256SUMS.
+# A new server installs with
+#   curl -fsSL https://github.com/<repo>/releases/download/vX.Y.Z/relay.sh | sudo sh -s -- --pair ...
+name: release
+on:
+  push:
+    tags: ["v*"]
+permissions:
+  contents: read
+concurrency:
+  group: release-${{ github.ref }}
+jobs:
+  relay:
+    runs-on: ${{ vars.SHIPOPS_RUNNER || 'ubuntu-latest' }}
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check the version
+        run: |
+          v="$(cat VERSION)"
+          [ "v$v" = "$GITHUB_REF_NAME" ] || { echo "::error::VERSION is $v, tag is $GITHUB_REF_NAME"; exit 1; }
+      - name: Rust relay (static x86_64, as in the satmuxctl image)
+        run: |
+          docker build -q --target relay -f deploy/satmuxctl.Dockerfile -t satmux-relay-build .
+          id="$(docker create satmux-relay-build)"
+          docker cp "$id:/src/rust/target/x86_64-unknown-linux-musl/release/satmux-relay" satmux-relay.bin
+          docker rm "$id" >/dev/null
+      - name: Bundle, relay.sh, SHA256SUMS
+        run: python3 scripts/relay-release.py --repo "$GITHUB_REPOSITORY" --ref HEAD --relay-bin satmux-relay.bin --out dist
+      - name: Attach to the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag="$GITHUB_REF_NAME"
+          gh release view "$tag" >/dev/null 2>&1 \
+            || gh release create "$tag" --verify-tag --title "$tag" --notes "Relay install: relay.sh. Changes: CHANGELOG.md."
+          gh release upload "$tag" dist/satmux-relay-*.tar.gz dist/relay.sh dist/SHA256SUMS --clobber

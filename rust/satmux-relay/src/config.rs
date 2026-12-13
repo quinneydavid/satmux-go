@@ -271,6 +271,14 @@ pub fn parse<I: IntoIterator<Item = String>>(argv: I) -> Result<Args, String> {
             "--ground-probe" => a.ground_probe = true,
             "--no-ground-probe" => a.ground_probe = false,
             "-v" | "--verbose" => a.verbose = true,
+            // Pairing is a one-time step at install, done by `satmux.py pair` next to either relay
+            // (deploy/ground-relay.sh install --pair); the Rust relay only answers pairing requests.
+            "--pair" | "--pair-pin" | "--pair-addr" => {
+                return Err(format!(
+                    "{flag}: the Rust relay does not send pairing requests; run `satmux.py pair` \
+                     (deploy/ground-relay.sh install --pair does)"
+                ))
+            }
             "-h" | "--help" => return Err(USAGE.into()),
             other => return Err(format!("unknown flag {other}\n{USAGE}")),
         }
@@ -307,6 +315,8 @@ mod tests {
         let a = p(&["--relay-args=x", "--geoip-url", ""].map(|s| s).as_slice()[1..]);
         assert_eq!(a.geoip_url, "");
         assert!(parse(["--nope".to_string()]).is_err());
+        let e = parse(["--pair".to_string(), "K7XQ@vpn.example.com".to_string()]).unwrap_err();
+        assert!(e.contains("satmux.py pair"));
     }
 
     #[test]

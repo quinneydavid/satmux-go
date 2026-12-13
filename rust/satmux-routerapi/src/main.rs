@@ -1,7 +1,9 @@
 //! satmux-routerapi: the travel router page's API, a drop-in for routerapi.py.
 //!   satmux-routerapi            the CGI (/cgi-bin/satmux-api/<path>)
 //!   satmux-routerapi serve      the socket GL.iNet's nginx proxies to (/var/run/satmux-api.sock)
-//!   satmux-routerapi sample     every minute from cron: latency history, today's saved round trips
+//!   satmux-routerapi sample     every minute from cron: latency history, today's saved round trips,
+//!                               Satmux Can't Connect
+//!   satmux-routerapi airplane on|off  the side switch (airplane.sh)
 //!   satmux-routerapi speedtest  the speed test (still routerapi.py)
 //! `fake`, `fake-read-request` and `fake-serve-one` run the same code against a router given as
 //! JSON (tests/test_routerapi.py with SATMUX_ROUTERAPI set); they never touch the real one.
@@ -24,6 +26,12 @@ fn main() {
         "sample" => {
             let s = RealSys::default();
             let _ = Router { s: &s }.sample();
+            let s = RealSys::default();
+            let _ = Router { s: &s }.watch();
+        }
+        "airplane" => {
+            let s = RealSys::default();
+            Router { s: &s }.airplane(args.get(2).map(String::as_str) == Some("on"));
         }
         "serve" => {
             if let Err(e) = http::serve(args.get(2).map_or(http::API_SOCK, String::as_str)) {
@@ -123,6 +131,11 @@ fn call(r: &Router, name: &str, args: &[Value], kwargs: &Obj) -> R<Value> {
         "sample" => {
             let (lat, d) = r.sample()?;
             Value::List(vec![Value::Obj(lat), Value::Obj(d)])
+        }
+        "watch" => r.watch()?.into(),
+        "airplane" => {
+            r.airplane(arg(0, "on").is_some_and(|v| v.truthy()));
+            Value::Null
         }
         "latency" => r.latency()?,
         "daily" => Value::Obj(r.daily()),

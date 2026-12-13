@@ -44,6 +44,13 @@ public struct TunnelStats: Codable, Equatable {
     public var connectedSince: Double?
     /// The engine the extension runs: "Swift", or "Rust" (the Rust core). Filled in by the extension.
     public var engine: String?
+    /// Each VPN on this device that runs, by id: "connected", "connected through satmux",
+    /// "connecting…" or "not reachable". Filled in by the extension.
+    public var vpns: [String: String]?
+    /// The exit in use (`ExitChoice.rawValue`), filled in by the extension.
+    public var exit: String?
+    /// No relay answered although the internet works here: traffic is held until the user chooses.
+    public var cantConnect: Bool?
 
     public init() {}
 }

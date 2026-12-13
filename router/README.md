@@ -9,7 +9,7 @@ its Wi-Fi** through it, without the app.
 | Needs the app | yes | no |
 | Web speed-up (stream mode) | apps that use the system proxy | all TCP, transparently |
 | UDP (company VPNs, calls) | through the relay | through the relay (Rust client) |
-| Stealth Mode (AmneziaWG only) | the Stealth Mode switch | the router's side switch, or the router page |
+| Airplane Mode (our Wi-Fi off) | | the router's side switch |
 
 Target hardware: GL.iNet routers (OpenWrt inside), first the **Mango 2 (GL-MG1300)**: MT7621A
 880 MHz, 128 MB RAM, dual-band Wi-Fi 5, one USB 3.0 port. Any OpenWrt router with Python 3 works
@@ -24,9 +24,9 @@ the same way.
 | WAN Ethernet | a wired uplink, preferred when it is up |
 | LAN Ethernet | the main network |
 | Wi-Fi `satmux-XXXX` | the main network: internet through satmux at the fastest relay, and the home LAN (AmneziaWG) |
-| Wi-Fi `satmux-XXXX-home` | the -home network: internet through the home connection (the profile's own relay), its own password, off until switched on; only with a home connection |
+| Wi-Fi `satmux-XXXX-home` | the second network: internet through its exit (Home, the profile's own relay, or one of your servers), its own password, off until switched on; only with a home connection |
 | `satmux0` | the client's TUN device: UDP from the main network to the relay |
-| `satmux1` | the -home network's client's TUN device |
+| `satmux1` | the second network's client's TUN device |
 
 The two radios are split: the uplink gets one to itself, and our networks go on the
 other at low power (12 dBm, a few rows). Planes offer 2.4 GHz, so the uplink joins there and our
@@ -37,13 +37,17 @@ hears less of ours.
 `XXXX` is the last four characters of the router's serial number (GL.iNet factory data,
 `/proc/gl-hw-info/device_sn`; the MAC address if there is none), so the name matches the label and
 no two routers broadcast the same one. The main network starts with the Wi-Fi password printed on
-the label. The -home network is named after the main one (renaming one renames both) and gets a new
-password the first time it is switched on, shown once on the page. It has its own fixed /24 (`SHARED_NET` in
+the label. The second network (Settings › Second Network) has an exit: Home or one of the servers
+you run (the profile's `srv=` list, from satmuxctl's Your Servers). Its name follows the main one and
+its exit (`satmux-XXXX-home`, `satmux-XXXX-parents-house`, cut to 32 bytes) until you give it a name
+of its own (`option custom_name '1'`); typing the followed name again makes it follow. Changing the
+exit keeps its password. It gets a new password the first time it is switched on, shown once on the
+page. The two networks are never bridged. It has its own fixed /24 (`SHARED_NET` in
 the router API) and firewall zone: DHCP and DNS from the router, forwarding to `wan` only, no way to the main network.
 Its uci names are still `shared` (`network.shared`, `br-shared`, zone `shared`,
 `wireless.satmux_shared_*`, `satmux.shared` with `option exit 'home'`). A router has a home
 connection when it has a profile, unless `option home_exit '0'`. Routers set up before 0.8.6 turn
-their shared network into the -home network on upgrade (renamed, password kept), or switch it off
+their shared network into the second network on upgrade (renamed, password kept), or switch it off
 when there is no home connection.
 
 Uplink preference is route metrics: WAN 10, Wi-Fi 20, USB Wi-Fi 25, phone 30. The phone carries traffic only
@@ -77,15 +81,17 @@ keep our networks. Adapters with an in-kernel driver: MediaTek MT7610U (`kmod-mt
   default route in table 202 while a carrier is ready and takes `satmux0` down after 3 s without
   one; then the table is empty and UDP leaves directly, as it does when the client is not running.
   A flow keeps the path it started on (conntrack mark). DNS to the router and private addresses
-  stay direct. `satmux0` is in the wan firewall zone. Accelerate VPN off on the router page
-  (`option vpn '0'`) turns this and the UDP 4501 rule off; the Python client has no UDP.
-- With the -home network on, a second client (procd instance `home`) runs on the profile without its
-  other relays, so it always uses the profile's own relay (the home relay): TCP from `br-shared` is
-  redirected to it on port 18083, and its UDP uses `satmux1` (mark `0x5a04`, table 203, `ip rule`
-  priority 102). It needs the Rust client; with the Python client the -home network exits at the
-  fastest relay like the main one.
+  stay direct. `satmux0` is in the wan firewall zone. `option vpn '0'` (uci only; the page no
+  longer has a switch) turns this and the UDP 4501 rule off; the Python client has no UDP.
+- With the second network on, a second client (procd instance `home`) runs on one relay only, its
+  exit (`satmux.shared.exit`): `home` is the profile without its other relays; a server is
+  `satmux://<key>@<server>:<port>?pin=<its pin>&name=..&proto=5&kd=1` built from its `srv=` entry
+  (with `kd=1` the client derives that server's key from its name). A server no longer in the
+  profile falls back to home. TCP from `br-shared` is redirected to it on port 18083, and its UDP
+  uses `satmux1` (mark `0x5a04`, table 203, `ip rule` priority 102). It needs the Rust client; with
+  the Python client the second network exits at the fastest relay like the main one.
 - Wi-Fi off on the router page (`option wifi '0'`) turns our networks off: devices connect by
-  Ethernet only. Turning it on again brings the -home network back as it was.
+  Ethernet only. Turning it on again brings the second network back as it was.
 - The client is the Rust one (`/usr/bin/satmux-client`, package `satmux-client`) when it is
   installed, else `satmux.py client`. `option client 'python'` in `/etc/config/satmux` picks
   Python. On the GL-MG1300 the Python client tops out at about 20 Mbit/s with one CPU thread busy.
@@ -100,8 +106,30 @@ keep our networks. Adapters with an in-kernel driver: MediaTek MT7610U (`kmod-mt
 - Login mode (`/usr/libexec/satmux/login.sh`): for 5 minutes, web traffic from the LAN skips
   satmux and leaves through the Wi-Fi uplink only, so a captive portal sees the devices behind the
   router. It ends by itself, or with Done.
-- The side switch runs `/etc/gl-switch.d/satmux.sh`: on is **Stealth Mode** (satmux stops and an
-  AmneziaWG interface to the home VPN server carries everything), off is satmux.
+- The side switch is **Airplane Mode**. Toward the dot: Wi-Fi on. The other side: our networks stop
+  broadcasting (`option airplane '1'`, their `satmux_*` wifi-ifaces disabled); the Wi-Fi uplink
+  (joining the plane's network) and Ethernet stay up. GL.iNet's `/etc/rc.button/switch` runs
+  `/etc/gl-switch.d/satmux.sh` (setup sets `switch-button.@main[0].func` to `satmux`), which runs
+  `/usr/libexec/satmux/airplane.sh`. It reads the position from the switch itself (the Mango's is
+  `gpio-496 "switch"`, active low: toward the dot reads `hi` in `/sys/kernel/debug/gpio`), so it is
+  right whichever way the firmware names it, and runs `routerapi airplane on|off` when it changed.
+  Every satmux start (and so every boot) checks it too. The Wi-Fi watchdog (`wifi-reload.sh
+  --check`) leaves the networks off. The page shows a banner, and Settings shows Side Switch · Wi-Fi.
+  Stealth Mode is gone; routers upgrading in mode `stealth` go back to `satmux`.
+- **Satmux Can't Connect.** `routerapi sample` (every minute) also watches the client: no carrier
+  for a minute while the uplink reaches the internet (captive.apple.com answers, so not a login
+  page) and no relay port answers (`curl --connect-timeout 4` to the profile's port, its `alt`
+  ports, 8444, 993 and 443 over the uplink) is Can't Connect (`/tmp/satmux-reach.json`).
+  `/usr/libexec/satmux/guard.sh block` then sends the main network's web pages (TCP 80) to the
+  router (port 8089, where nginx answers with a redirect to the router page) and drops everything
+  else it would forward to the internet; TCP already goes to the client, which has no carrier, so
+  nothing leaves unprotected. The page (for any device on the main network, signed in or not: only
+  `try_again` and `use_direct` work without a session, with the setup token) says "Satmux Can't
+  Connect" with **Try Again** (the client starts again; a minute to find a carrier) and **Use
+  Without Satmux** (`guard.sh direct`: login mode's rules with no end) until the uplink network
+  changes (another uplink, or Wi-Fi joined to another network). A carrier coming back ends it too.
+  Login pages stay Login Required; no internet stays No Internet Connection. The second network is
+  not guarded.
 
 ## The router page
 
@@ -120,12 +148,14 @@ Requests:
 | `GET state` | everything the page shows: setup step, mode, uplinks, networks, devices, latency, speed tests |
 | `GET scan` | Wi-Fi networks in range (`ubus call iwinfo scan`), strongest first |
 | `GET diagnostics.txt` | the state plus the satmux log, MAC addresses shortened |
-| `POST <action>` | `setup_wifi`, `profile`, `setup_done`, `mode`, `join`, `login`, `login_stop`, `device`, `forget`, `network`, `shared`, `lan`, `settings`, `password`, `speedtest`, `restart`, `erase` |
+| `POST <action>` | `setup_wifi`, `profile`, `setup_done`, `mode` (`satmux`, `off`), `join`, `login`, `login_stop`, `device`, `forget`, `network`, `shared`, `shared_exit`, `try_again`, `use_direct`, `lan`, `settings`, `password`, `speedtest`, `restart`, `erase` |
 
 Access: until first setup sets the router password, the page is open to the home network. After
 that it needs a session (`POST signin`, an `HttpOnly`, `SameSite=Strict` cookie, 7 days), and every
-change needs the page token (`X-Satmux-Token`, an HMAC of the session). The -home network gets
-403 on everything. The router password is also the `root` password (the GL.iNet admin page, SSH).
+change needs the page token (`X-Satmux-Token`, an HMAC of the session). The second network gets
+403 on everything. While Satmux Can't Connect, an unsigned device on the main network gets
+`{"signin": true, "blocked": true, "token": ..}` and may post `try_again` or `use_direct`. The router
+password is also the `root` password (the GL.iNet admin page, SSH).
 
 First setup takes three steps: the Wi-Fi name and password plus the router password; the router's key
 (the satmux page's **Set Up Router** opens `http://satmux.router/satmux/#key=<satmux link>`; the
@@ -138,8 +168,10 @@ the DHCP host name), reservations are `dhcp` host sections. Rates are the change
 `satmux_acct` counters between two reads; today's totals live in `/tmp/satmux-acct.json`.
 
 `routerapi sample` runs every minute from cron: one latency sample per minute (60 kept, for the
-graph) and today's `rtt_saved`, carried across client restarts. "Time Saved Today" is that count
-times the typical round trip.
+graph), today's `rtt_saved` and `opens` (Diagnostics: Fast Opens Today), carried across client
+restarts, and Satmux Can't Connect. "Time Saved Today" is the saved count times the typical round
+trip. The main page shows Quality: Good with at least 3/4 of the links (carriers) ready, Fair with
+at least 1/4, else Poor; Diagnostics shows Links (`carriers of wanted`).
 
 ### Speed test
 
@@ -169,7 +201,6 @@ The last 10 results are kept in `/etc/satmux/speedtests.json`.
    the `satmux.router` name and the cron job.
 3. `/etc/init.d/satmux enable && /etc/init.d/satmux start`, then open `http://192.168.8.1/satmux/`
    and follow setup.
-4. Optional: GL.iNet's System > Toggle Button Settings, choose "satmux" for the side switch.
 
 ## A plane on the desk
 
@@ -196,5 +227,7 @@ Lab (`scripts/lab/router-lab.sh`): transparent TCP through the relay, QUIC refus
 mid-download. The API runs against a fake router in `tests/test_routerapi.py`, both of them
 (`SATMUX_ROUTERAPI=<binary>` for the Rust one, in `make test`); the accounting rules
 load in nftables 1.0.6. Not yet tested on a real Mango 2: GL.iNet's wireless section names, the
-serial path, `iwinfo` scan output and Python speed on the MT7621 are to be checked there. Still to
+serial path, `iwinfo` scan output and Python speed on the MT7621 are to be checked there, and so are
+GL.iNet's switch handler calling `gl-switch.d/satmux.sh`, the `listen 8089` in `gl-conf.d` and the
+Can't Connect redirect. Still to
 come: AmneziaWG for the router's kernel, signed automatic updates.

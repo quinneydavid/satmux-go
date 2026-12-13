@@ -8,4 +8,4 @@ pub mod handshake;
 pub mod profile;
 
 pub use frame::{Frame, FrameError, FrameKind, HDR_LEN, MAX_CHUNK, MAX_PAYLOAD};
-pub use profile::{Endpoint, Profile, ProfileError};
+pub use profile::{Endpoint, OwnServer, Profile, ProfileError, RelayVpn};

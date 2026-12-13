@@ -2,8 +2,8 @@ import Foundation
 import SatmuxAWG
 import SatmuxProtocol
 
-/// AmneziaWG inside the satmux extension (Go, apple/AmneziaWG), for the home network and for the
-/// "Amnezia only" mode. Packets go in with `inject`; packets out of the tunnel arrive at `onPackets`.
+/// AmneziaWG inside the satmux extension (Go, apple/AmneziaWG; it runs plain WireGuard too), for the
+/// VPNs on this device. Packets go in with `inject`; packets out of the tunnel arrive at `onPackets`.
 /// Its UDP goes straight to the server, or, with `carried`, to `onCarriedSend` (the provider sends
 /// it inside satmux). All callbacks run on `queue`.
 final class AmneziaTunnel {

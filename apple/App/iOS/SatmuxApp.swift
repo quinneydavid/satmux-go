@@ -12,61 +12,45 @@ struct SatmuxApp: App {
     }
 }
 
-/// iPhone (and a narrow iPad window): one navigation stack. iPad: the main screen as a sidebar and
-/// the chosen page beside it, Statistics first.
+/// One navigation stack on iPhone and iPad: Home, Settings behind the gear.
 private struct RootView: View {
     @EnvironmentObject var controller: TunnelController
-    @Environment(\.horizontalSizeClass) private var sizeClass
     @Environment(\.scenePhase) private var scenePhase
     @State private var path: [Screen] = Self.startPath
-    @State private var selection: Screen? = Self.startSelection
 
     var body: some View {
-        layout.onChange(of: scenePhase) { phase in
-            if phase == .active { controller.appBecameActive() }   // back from a Wi-Fi login page
+        NavigationStack(path: $path) {
+            ContentView { path.append($0) }
+                .navigationDestination(for: Screen.self) { $0.destination }
         }
-    }
-
-    @ViewBuilder private var layout: some View {
-        if sizeClass == .regular, controller.profile != nil {
-            NavigationSplitView {
-                MainView(sidebarSelection: $selection)
-            } detail: {
-                NavigationStack {
-                    (selection ?? .statistics).destination
-                        .navigationDestination(for: Screen.self) { $0.destination }
-                }
-                .id(selection)
-            }
-            .profileImporting()
-        } else {
-            NavigationStack(path: $path) {
-                ContentView()
+        .profileImporting()   // the import sheets and Can't Connect, for every screen on the stack
+        .cantConnectSheet()
+        .onChange(of: scenePhase) { phase in
+            if phase == .active {
+                controller.appBecameActive()   // back from a Wi-Fi login page
+                Task { await controller.checkNetworkChanged() }
             }
         }
     }
 
-    private static var demoScreen: String? {
-        #if DEBUG
-        return DemoMode.screen   // `-satmuxDemo <screen>` in a DEBUG build opens that screen
-        #else
-        return nil
-        #endif
-    }
-
+    /// `-satmuxDemo <screen>` in a DEBUG build opens that screen.
     private static var startPath: [Screen] {
-        switch demoScreen {
-        case "location": return [.location]
-        case "profiles": return [.profiles]
-        case "diagnostics": return [.diagnostics]
-        case "statistics": return [.diagnostics, .statistics]
-        case "autoconnect": return [.autoConnect]
-        case "speedtest": return [.speedTest]
+        #if DEBUG
+        switch DemoMode.screen {
+        case "exit": return [.exit]
+        case "regions": return [.exit, .allRegions]
+        case "settings": return [.settings]
+        case "vpn": return [.settings, .vpn(DemoMode.homeVPNID)]
+        case "relayvpn": return [.settings, .relayVPN(DemoMode.relayVPNKey)]
+        case "controlpage": return [.settings, .controlPage]
+        case "diagnostics": return [.settings, .diagnostics]
+        case "statistics": return [.statistics]
+        case "ondemand": return [.settings, .onDemand]
+        case "speedtest": return [.settings, .diagnostics, .speedTest]
         default: return []
         }
-    }
-
-    private static var startSelection: Screen? {
-        demoScreen.flatMap(Screen.init(rawValue:)) ?? .statistics
+        #else
+        return []
+        #endif
     }
 }

@@ -17,10 +17,24 @@ pub const ACCT: &str = "/tmp/satmux-acct.json";
 pub const UPLINK_CACHE: &str = "/tmp/satmux-uplinks.json";
 pub const SPEED_RUN: &str = "/tmp/satmux-speedtest.json";
 pub const LEASES: &str = "/tmp/dhcp.leases";
+/// Satmux Can't Connect: {"state": ok | blocked | direct, ...}
+pub const REACH: &str = "/tmp/satmux-reach.json";
+/// Can't Connect: block, direct <iface>, off
+pub const GUARD: &str = "/usr/libexec/satmux/guard.sh";
+/// tried on the relay before Can't Connect
+const RELAY_PORTS: [i64; 3] = [8444, 993, 443];
+/// uplinks in route-metric order (the one carrying traffic first)
+const BY_METRIC: [(&str, &str); 4] = [
+    ("ethernet", "wan"),
+    ("wifi", "wwan"),
+    ("wifi2", "wwan2"),
+    ("phone", "tethering"),
+];
+const SSID_MAX: usize = 32;
 /// The speed test stays in Python for now.
 pub const SPEEDTEST_PY: &str = "/usr/share/satmux/routerapi.py";
 const NFT_ACCT: &str = "satmux_acct";
-/// The -home network (<name>-home: exits through the home connection) keeps the uci name "shared"
+/// The second network (<name>-home, or <name>-<server>: exits through its exit) keeps the uci name "shared"
 /// (network.shared, br-shared, firewall zone shared, wireless satmux_shared_*, satmux.shared).
 // Product and vendor defaults (not internal addresses): the -home network's fixed subnet, and the LAN
 // address GL.iNet routers ship with.
@@ -299,6 +313,83 @@ fn has_usb(sec: &Obj) -> bool {
     }
 }
 
+/// The query of a satmux:// link as [(name, value)], percent-decoded, empty values left out.
+pub fn query_pairs(link: &str) -> Vec<(String, String)> {
+    let q = link.trim().split_once('?').map_or("", |(_, q)| q);
+    q.split('&')
+        .filter_map(|nv| nv.split_once('='))
+        .filter(|(_, v)| !v.is_empty())
+        .map(|(n, v)| (crate::http::unquote_plus(n), crate::http::unquote_plus(v)))
+        .collect()
+}
+
+/// A TCP port from text ("8444"), or None.
+fn port_num(v: &str) -> Option<i64> {
+    let v = v.trim();
+    if v.is_empty() || v.len() > 5 || !v.bytes().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    v.parse().ok().filter(|p| (1..65536).contains(p))
+}
+
+/// (host, port) of a satmux:// link's own relay, or None.
+pub fn profile_relay(link: &str) -> Option<(String, i64)> {
+    let rest = link.trim().strip_prefix("satmux://")?;
+    let auth = rest.split_once('?').map_or(rest, |(a, _)| a);
+    let hostport = auth.rsplit_once('@').map_or(auth, |(_, h)| h);
+    let (host, port) = if hostport.starts_with('[') {
+        let (h, r) = hostport.split_once(']').unwrap_or((hostport, ""));
+        (format!("{h}]"), r.get(1..).unwrap_or("").to_string())
+    } else {
+        let (h, r) = hostport.split_once(':').unwrap_or((hostport, ""));
+        (h.to_string(), r.to_string())
+    };
+    if host.is_empty() || host == "]" {
+        return None;
+    }
+    Some((host, port_num(&port).unwrap_or(8444)))
+}
+
+/// A Wi-Fi name part from an exit's name: "Parents’ House" -> "parents-house".
+pub fn name_slug(label: &str) -> String {
+    let (mut out, mut sep) = (String::new(), false);
+    for c in label.chars() {
+        if c.is_ascii_alphanumeric() {
+            if sep && !out.is_empty() {
+                out.push('-');
+            }
+            out.push(c.to_ascii_lowercase());
+            sep = false;
+        } else if !"’'`".contains(c) {
+            sep = true;
+        }
+    }
+    if out.is_empty() {
+        "server".into()
+    } else {
+        out
+    }
+}
+
+/// <main network>-<exit>, the exit cut to fit 32 bytes.
+pub fn follow_name(base: &str, slug: &str) -> String {
+    let room = SSID_MAX.saturating_sub(base.len() + 1);
+    let slug = slug[..room.min(slug.len())].trim_end_matches('-');
+    if slug.is_empty() {
+        base.to_string()
+    } else {
+        format!("{base}-{slug}")
+    }
+}
+
+/// The uplink carrying traffic.
+pub struct Uplink {
+    pub iface: String,
+    pub dev: String,
+    /// changes when the uplink network does (another uplink, or Wi-Fi joined to another network)
+    pub key: String,
+}
+
 fn sec_name(key: &str) -> &str {
     key.split('.').nth(1).unwrap_or("")
 }
@@ -445,6 +536,107 @@ impl Router<'_> {
     pub fn has_home(&self) -> bool {
         self.s.read(PROFILE).is_some_and(|p| !p.is_empty())
             && self.flag("satmux.main.home_exit", true)
+    }
+
+    // ---- the second network (uci "shared"): its exit and its name
+    /// Where the second network can exit: Home (the profile's own relay) and the servers you run
+    /// (the profile's srv=name:port~pin~label), as [(id, name)].
+    pub fn exits(&self) -> Vec<(String, String)> {
+        let mut out = vec![("home".to_string(), "Home".to_string())];
+        for (k, v) in query_pairs(&self.s.read(PROFILE).unwrap_or_default()) {
+            let parts: Vec<&str> = v.splitn(3, '~').collect();
+            if k != "srv" || parts.len() != 3 {
+                continue;
+            }
+            let Some((host, port)) = parts[0].rsplit_once(':') else {
+                continue;
+            };
+            if host.is_empty() || port_num(port).is_none() || out.iter().any(|e| e.0 == host) {
+                continue;
+            }
+            let label = parts[2].split_whitespace().collect::<Vec<_>>().join(" ");
+            out.push((
+                host.to_string(),
+                if label.is_empty() {
+                    host.to_string()
+                } else {
+                    label
+                },
+            ));
+        }
+        out
+    }
+
+    fn exits_value(&self) -> Value {
+        Value::List(
+            self.exits()
+                .into_iter()
+                .map(|(id, name)| Value::Obj(obj! {"id" => id, "name" => name}))
+                .collect(),
+        )
+    }
+
+    /// The second network's exit: "home" or a server's name (Home when that server is gone).
+    pub fn shared_exit(&self) -> String {
+        let ex = self.opt("satmux.shared.exit", "home");
+        if self.exits().iter().any(|e| e.0 == ex) {
+            ex
+        } else {
+            "home".into()
+        }
+    }
+
+    fn main_ssid(&self) -> String {
+        let h = self.ssids().home;
+        if h.truthy() {
+            h.py_str()
+        } else {
+            format!("satmux-{}", self.suffix())
+        }
+    }
+
+    /// The second network's name while it follows its exit: <main network>-<exit>.
+    fn follow_ssid(&self, base: Option<&str>, exit_id: Option<&str>) -> String {
+        let exit_id = exit_id
+            .filter(|e| !e.is_empty())
+            .map_or_else(|| self.shared_exit(), str::to_string);
+        let label = self
+            .exits()
+            .into_iter()
+            .find(|e| e.0 == exit_id)
+            .map_or("Home".to_string(), |e| e.1);
+        let base = base
+            .filter(|b| !b.is_empty())
+            .map_or_else(|| self.main_ssid(), str::to_string);
+        let slug = if exit_id == "home" {
+            "home".to_string()
+        } else {
+            name_slug(&label)
+        };
+        follow_name(&base, &slug)
+    }
+
+    fn custom_name(&self) -> bool {
+        self.opt_opt("satmux.shared.custom_name").as_deref() == Some("1")
+    }
+
+    fn shared_ssid(&self) -> String {
+        if self.custom_name() {
+            let s = self.ssids().shared;
+            if s.truthy() {
+                return s.py_str();
+            }
+        }
+        self.follow_ssid(None, None)
+    }
+
+    fn set_shared_ssid(&self, ssid: &str) {
+        let w = self.s.uci_show("wireless");
+        for r in self.radios() {
+            if w.get(&format!("wireless.satmux_shared_{r}")).is_some() {
+                self.set(&format!("wireless.satmux_shared_{r}.ssid={ssid}"));
+            }
+        }
     }
 
     // ---- auth: a session cookie plus a per-session token on every change
@@ -675,7 +867,8 @@ impl Router<'_> {
                 .unwrap_or(&radios[0])
                 .clone(),
         };
-        let on = self.flag("satmux.main.wifi", true);
+        // Airplane Mode (the side switch) turns them off too; the uplink and Ethernet stay up
+        let on = self.flag("satmux.main.wifi", true) && !self.flag("satmux.main.airplane", false);
         let shared =
             self.flag("satmux.main.shared_wifi", self.ssids().shared_enabled) && self.has_home();
         for r in &radios {
@@ -871,6 +1064,172 @@ impl Router<'_> {
             }));
         }
         Ok(None)
+    }
+
+    // ---- Satmux Can't Connect: the uplink reaches the internet, no relay does
+    pub fn reach(&self) -> Obj {
+        jload_obj(self.s, REACH)
+    }
+
+    fn reach_state(&self) -> Value {
+        self.reach().get("state").cloned().unwrap_or("ok".into())
+    }
+
+    pub fn blocked(&self) -> bool {
+        self.reach().get("state").and_then(Value::as_str) == Some("blocked")
+    }
+
+    /// The uplink carrying traffic, or None.
+    pub fn active_uplink(&self) -> Option<Uplink> {
+        for (uid, iface) in BY_METRIC {
+            let (dev, up) = self.iface_device(iface);
+            let Some(dev) = dev.filter(|d| !d.is_empty() && up) else {
+                continue;
+            };
+            let mut key = uid.to_string();
+            let sta = match uid {
+                "wifi" => Some("satmux_sta"),
+                "wifi2" => Some("satmux_sta2"),
+                _ => None,
+            };
+            if let Some(sta) = sta {
+                key.push(':');
+                key.push_str(
+                    &self
+                        .s
+                        .uci(&["get", &format!("wireless.{sta}.ssid")])
+                        .unwrap_or_default(),
+                );
+            }
+            return Some(Uplink {
+                iface: iface.to_string(),
+                dev,
+                key,
+            });
+        }
+        None
+    }
+
+    /// Any of the relay's ports answers a TCP connection over this device.
+    fn relay_reachable(&self, dev: &str) -> bool {
+        let profile = self.s.read(PROFILE).unwrap_or_default();
+        let Some((host, port)) = profile_relay(&profile) else {
+            return true;
+        };
+        let mut ports = vec![port];
+        for (k, v) in query_pairs(&profile) {
+            if k == "alt" {
+                ports.extend(v.split(',').filter_map(port_num));
+            }
+        }
+        ports.extend(RELAY_PORTS);
+        let mut seen = Vec::new();
+        for p in ports {
+            if seen.contains(&p) {
+                continue;
+            }
+            seen.push(p);
+            let url = format!("https://{host}:{p}/");
+            let (_, out) = self.s.run(
+                &[
+                    "curl",
+                    "-s",
+                    "-k",
+                    "-o",
+                    "/dev/null",
+                    "--interface",
+                    dev,
+                    "--connect-timeout",
+                    "4",
+                    "-m",
+                    "6",
+                    "-w",
+                    "%{time_connect}",
+                    &url,
+                ],
+                None,
+                8.0,
+            );
+            let t = out.trim();
+            if t.parse::<f64>().unwrap_or(0.0) > 0.0 {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn set_reach(&self, doc: Obj) -> R<()> {
+        self.s.write(REACH, &json::dumps(&Value::Obj(doc)), 0o644)?;
+        Ok(())
+    }
+
+    /// Every minute (cron). No carrier for a minute while the uplink reaches the internet (not a
+    /// login page) and no relay port answers: Can't Connect. Web pages go to the router page and
+    /// nothing else leaves, until Try Again, carriers come back, or Use Without Satmux (which lasts
+    /// until the uplink network changes).
+    pub fn watch(&self) -> R<&'static str> {
+        let now = self.s.now();
+        let reach = self.reach();
+        let state = reach.get("state").and_then(Value::as_str).unwrap_or("ok");
+        if state == "direct" {
+            if self
+                .active_uplink()
+                .is_some_and(|u| reach.get("uplink").and_then(Value::as_str) == Some(&u.key))
+            {
+                return Ok("direct");
+            }
+            self.s.spawn(&[GUARD, "off"]);
+            self.set_reach(obj! {"state" => "ok", "zero_since" => now})?;
+            return Ok("ok");
+        }
+        let status = jload_obj(self.s, STATUS);
+        let fresh = num(&status, "time", 0.0) > now - 10.0;
+        let working = self.opt("satmux.main.mode", "satmux") == "satmux"
+            && self.s.read(PROFILE).is_some_and(|p| !p.is_empty())
+            && self.setup_step() >= 4;
+        if !working || (fresh && status.get("carriers").is_some_and(Value::truthy)) {
+            if state == "blocked" {
+                self.s.spawn(&[GUARD, "off"]);
+            }
+            if state != "ok" || reach.contains("zero_since") {
+                self.set_reach(obj! {"state" => "ok"})?;
+            }
+            return Ok("ok");
+        }
+        if state == "blocked" {
+            return Ok("blocked");
+        }
+        if !fresh {
+            return Ok("ok");
+        }
+        let Some(zero) = reach.get("zero_since").and_then(Value::num) else {
+            self.set_reach(obj! {"state" => "ok", "zero_since" => now})?;
+            return Ok("ok");
+        };
+        if now - zero < 50.0 {
+            return Ok("ok");
+        }
+        let Some(up) = self.active_uplink() else {
+            return Ok("ok");
+        };
+        if self.captive(&up.dev) != "online" || self.relay_reachable(&up.dev) {
+            return Ok("ok");
+        }
+        self.set_reach(obj! {"state" => "blocked", "since" => now, "uplink" => up.key})?;
+        self.s.spawn(&[GUARD, "block"]);
+        Ok("blocked")
+    }
+
+    /// The side switch (airplane.sh): Airplane Mode turns our networks off; the Wi-Fi uplink and
+    /// Ethernet stay up.
+    pub fn airplane(&self, on: bool) {
+        self.set(&format!(
+            "satmux.main.airplane={}",
+            if on { "1" } else { "0" }
+        ));
+        self.place_aps(self.sta_radio().as_deref());
+        self.commit(&["satmux", "wireless"]);
+        self.s.spawn(&[WIFI_RELOAD]);
     }
 
     // ---- devices: DHCP leases, neighbours, names, reservations, per-device counters
@@ -1279,8 +1638,10 @@ impl Router<'_> {
         });
         let networks = obj! {
             "home" => obj! {"ssid" => if w.home.truthy() { w.home.clone() } else { format!("satmux-{suf}").into() }, "enabled" => true},
-            // the -home network: named after the main one, only with a home connection
-            "shared" => obj! {"ssid" => format!("{}-home", if w.home.truthy() { w.home.py_str() } else { format!("satmux-{suf}") }), "available" => self.has_home(), "enabled" => w.shared_enabled && self.has_home()},
+            // the second network: only with a home connection; named after the main one and its exit
+            // until given a name of its own
+            "shared" => obj! {"ssid" => self.shared_ssid(), "available" => self.has_home(), "enabled" => w.shared_enabled && self.has_home(),
+                              "exit" => self.shared_exit(), "custom_name" => self.custom_name()},
         };
         let devices = self.devices()?;
         let lan = self.lan_info()?.to_value();
@@ -1325,14 +1686,18 @@ impl Router<'_> {
         };
         Ok(obj! {
             "setup" => setup, "mode" => mode, "exit" => exit, "has_profile" => has_profile,
-            "wifi" => self.flag("satmux.main.wifi", true), "login" => login, "uplinks" => uplinks,
-            "networks" => networks, "devices" => Value::List(devices), "lan" => lan, "settings" => settings,
+            "wifi" => self.flag("satmux.main.wifi", true), "airplane" => self.flag("satmux.main.airplane", false),
+            "reach" => self.reach_state(), "login" => login, "uplinks" => uplinks,
+            "networks" => networks, "exits" => self.exits_value(), "devices" => Value::List(devices), "lan" => lan, "settings" => settings,
             "known_networks" => Value::List(known), "latency" => latency, "stats" => stats, "speedtest" => speedtest, "diag" => diag,
         })
     }
 
     fn stats(&self, daily: &Obj) -> Obj {
-        let mut o = obj! {"rtt_saved" => daily.get("rtt_saved").cloned().unwrap_or(Value::Int(0))};
+        let mut o = obj! {
+            "rtt_saved" => daily.get("rtt_saved").cloned().unwrap_or(Value::Int(0)),
+            "opens" => daily.get("opens").cloned().unwrap_or(Value::Int(0)),
+        };
         for (k, v) in self.traffic_today().0 {
             o.set(k, v);
         }
@@ -1799,6 +2164,9 @@ impl Router<'_> {
                 Ok(())
             }
             "speedtest" => self.a_speedtest(),
+            "shared_exit" => self.a_shared_exit(b),
+            "try_again" => self.a_try_again(),
+            "use_direct" => self.a_use_direct(),
             _ => err_at("Unknown action.", 404),
         }?;
         Ok(Value::Obj(obj! {"ok" => true}))
@@ -1814,7 +2182,7 @@ impl Router<'_> {
         let Some(mode) = b
             .get("mode")
             .and_then(Value::as_str)
-            .filter(|m| ["satmux", "stealth", "off"].contains(m))
+            .filter(|m| ["satmux", "off"].contains(m))
         else {
             return err("Unknown mode.");
         };
@@ -1862,7 +2230,7 @@ impl Router<'_> {
         }
         self.commit(&["satmux"]);
         if b.get("vpn").is_some() {
-            // Accelerate VPN: the router's UDP and VPN rules
+            // the router's UDP and VPN rules (uci only now)
             self.s.spawn(&["/etc/init.d/satmux", "restart"]);
         }
         if let Some(v) = b.get("use_phone") {
@@ -1895,7 +2263,9 @@ impl Router<'_> {
             self.set("satmux.shared.keyed=1");
             out.set("password", pw);
         }
-        self.set("satmux.shared.exit=home");
+        if self.opt_opt("satmux.shared.exit").is_none() {
+            self.set("satmux.shared.exit=home");
+        }
         self.set(&format!(
             "satmux.main.shared_wifi={}",
             if on { "1" } else { "0" }
@@ -1933,22 +2303,34 @@ impl Router<'_> {
         else {
             return err("Unknown network.");
         };
-        // the main network's name and password, or the -home network's password (its name follows)
-        if net == "home" {
+        // the main network's name and password, or the second network's name and password. The second
+        // network's name follows the main one and its exit until it is given a name of its own; typing
+        // the followed name again makes it follow.
+        let named = net == "home" || b.get("ssid").is_some_and(|v| *v != Value::Null);
+        if named {
             check_ssid(b.get("ssid"))?;
-            if b.str("ssid").trim().len() > 27 {
-                return err("Name too long."); // room for "-home"
-            }
         }
-        check_pass(b.get("pass"), net == "shared")?;
-        let ssid = b.str("ssid").trim();
-        let pass = b.get("pass").filter(|v| v.truthy()).map(Value::py_str);
+        if net == "home" && b.str("ssid").trim().len() > 27 {
+            return err("Name too long."); // room for "-home"
+        }
+        check_pass(b.get("pass"), !named)?;
         let w = self.s.uci_show("wireless");
+        let ssid = named.then(|| b.str("ssid").trim().to_string());
+        let shared_ssid = if net == "home" && !self.custom_name() {
+            Some(self.follow_ssid(ssid.as_deref(), None))
+        } else if net == "shared" {
+            ssid.clone()
+        } else {
+            None
+        };
+        let pass = b.get("pass").filter(|v| v.truthy()).map(Value::py_str);
         for r in self.radios() {
-            if net == "home" {
+            if let (true, Some(ssid)) = (net == "home", &ssid) {
                 self.set(&format!("wireless.satmux_home_{r}.ssid={ssid}"));
+            }
+            if let Some(sh) = shared_ssid.as_deref().filter(|s| !s.is_empty()) {
                 if w.get(&format!("wireless.satmux_shared_{r}")).is_some() {
-                    self.set(&format!("wireless.satmux_shared_{r}.ssid={ssid}-home"));
+                    self.set(&format!("wireless.satmux_shared_{r}.ssid={sh}"));
                 }
             }
             if let Some(p) = &pass {
@@ -1956,11 +2338,68 @@ impl Router<'_> {
             }
         }
         if net == "shared" {
-            self.set("satmux.shared.keyed=1");
+            if let Some(ssid) = &ssid {
+                let same = *ssid == self.follow_ssid(None, None);
+                self.set(&format!(
+                    "satmux.shared.custom_name={}",
+                    if same { "0" } else { "1" }
+                ));
+            }
+            if pass.is_some() {
+                self.set("satmux.shared.keyed=1");
+            }
             self.commit(&["satmux"]);
         }
         self.commit(&["wireless"]);
         self.s.spawn(&[WIFI_RELOAD]);
+        Ok(())
+    }
+
+    /// Where the second network exits. Its name follows unless it has one of its own; the password
+    /// stays. Its client restarts on the new exit.
+    fn a_shared_exit(&self, b: &Obj) -> R<()> {
+        let exits = self.exits();
+        let Some(ex) = b
+            .get("exit")
+            .and_then(Value::as_str)
+            .filter(|ex| exits.iter().any(|e| e.0 == *ex))
+        else {
+            return err("Unknown exit.");
+        };
+        let renamed =
+            !self.custom_name() && self.follow_ssid(None, Some(ex)) != self.follow_ssid(None, None);
+        self.set(&format!("satmux.shared.exit={ex}"));
+        if renamed {
+            self.set_shared_ssid(&self.follow_ssid(None, Some(ex)));
+        }
+        self.commit(&["satmux", "wireless"]);
+        if renamed {
+            self.s.spawn(&[WIFI_RELOAD]);
+        }
+        self.s.spawn(&["/etc/init.d/satmux", "restart"]);
+        Ok(())
+    }
+
+    /// Can't Connect: try the relay again (Use Without Satmux ends too).
+    fn a_try_again(&self) -> R<()> {
+        if self.reach_state() != Value::from("ok") {
+            self.s.spawn(&[GUARD, "off"]);
+        }
+        self.set_reach(obj! {"state" => "ok", "zero_since" => self.s.now()})?;
+        self.s.spawn(&["/etc/init.d/satmux", "restart"]);
+        Ok(())
+    }
+
+    /// Can't Connect: Use Without Satmux, until the uplink network changes.
+    fn a_use_direct(&self) -> R<()> {
+        if !self.blocked() {
+            return err("Satmux is connected.");
+        }
+        let Some(up) = self.active_uplink() else {
+            return err("No internet connection.");
+        };
+        self.s.spawn(&[GUARD, "direct", &up.iface]);
+        self.set_reach(obj! {"state" => "direct", "since" => self.s.now(), "uplink" => up.key})?;
         Ok(())
     }
 

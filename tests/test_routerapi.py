@@ -123,7 +123,9 @@ def test_fresh_router_offers_setup_with_serial_names_and_label_password():
     assert st["setup"]["default_home_pass"] == "h4Kp9xRt2w"
     assert "default_shared" not in st["setup"]
     # no home connection yet: no -home network
-    assert st["networks"]["shared"] == {"ssid": "satmux-7Q3D-home", "available": False, "enabled": False}
+    assert st["networks"]["shared"] == {"ssid": "satmux-7Q3D-home", "available": False, "enabled": False, "exit": "home",
+                                        "custom_name": False}
+    assert st["exits"] == [{"id": "home", "name": "Home"}] and st["airplane"] is False and st["reach"] == "ok"
 
 
 def test_name_falls_back_to_the_mac_without_a_serial():
@@ -205,10 +207,13 @@ def test_setup_is_open_until_a_password_exists_then_needs_a_session():
 def test_changes_need_the_page_token():
     r, fs = router()
     session = done(r, fs)
-    status, _, doc = call(r, "POST", "mode", {"mode": "stealth"}, session=session)
+    status, _, doc = call(r, "POST", "mode", {"mode": "off"}, session=session)
     assert status == 403
+    status, _, doc = call(r, "POST", "mode", {"mode": "off"}, session=session, token=r.csrf(session))
+    assert status == 200 and fs.u["satmux.main.mode"] == "off"
+    # Stealth Mode is gone: the side switch is Airplane Mode
     status, _, doc = call(r, "POST", "mode", {"mode": "stealth"}, session=session, token=r.csrf(session))
-    assert status == 200 and fs.u["satmux.main.mode"] == "stealth"
+    assert status == 400 and doc["error"] == "Unknown mode."
 
 
 def test_home_network_cannot_open_the_router_page():
@@ -752,7 +757,8 @@ def test_home_network_needs_a_home_connection():
         fs.u[f"wireless.satmux_{n}_radio1"] = "wifi-iface"
     del fs.files[api.PROFILE]
     fs.u["satmux.main.shared_wifi"] = "1"
-    assert r.state()["networks"]["shared"] == {"ssid": "Home-home", "available": False, "enabled": False}
+    assert r.state()["networks"]["shared"] == {"ssid": "Home-home", "available": False, "enabled": False, "exit": "home",
+                                               "custom_name": False}
     with pytest.raises(api.ApiError, match="No home connection."):
         r.act("shared", {"enabled": True})
     r.place_aps(None)
@@ -774,7 +780,8 @@ def test_turning_the_home_network_on_gives_it_a_new_password_once():
     assert fs.u["wireless.satmux_shared_radio0.key"] == fs.u["wireless.satmux_shared_radio1.key"] == pw
     assert fs.u["satmux.shared.keyed"] == "1" and fs.u["satmux.shared.exit"] == "home"
     assert ["sh", "-c", "wifi reload; /etc/init.d/satmux restart"] in fs.spawned
-    assert r.state()["networks"]["shared"] == {"ssid": "Home-home", "available": True, "enabled": True}
+    assert r.state()["networks"]["shared"] == {"ssid": "Home-home", "available": True, "enabled": True, "exit": "home",
+                                               "custom_name": False}
     r.act("shared", {"enabled": False})
     assert "password" not in r.act("shared", {"enabled": True})
     assert fs.u["wireless.satmux_shared_radio1.key"] == pw
@@ -789,10 +796,12 @@ def test_home_network_name_follows_the_main_one_and_has_its_own_password():
         assert fs.u[f"wireless.satmux_home_radio{i}.ssid"] == "Cabin" and fs.u[f"wireless.satmux_shared_radio{i}.ssid"] == "Cabin-home"
         assert fs.u[f"wireless.satmux_home_radio{i}.key"] == "main-pass-1"
         assert fs.u.get(f"wireless.satmux_shared_radio{i}.key") != "main-pass-1"
-    r.act("network", {"net": "shared", "ssid": "ignored", "pass": "home-pass-1"})
+    r.act("network", {"net": "shared", "pass": "home-pass-1"})
     assert fs.u["wireless.satmux_shared_radio1.key"] == "home-pass-1" and fs.u["wireless.satmux_shared_radio1.ssid"] == "Cabin-home"
     with pytest.raises(api.ApiError, match="At least 8 characters."):
         r.act("network", {"net": "shared", "pass": ""})
+    with pytest.raises(api.ApiError, match="At least 8 characters."):
+        r.act("network", {"net": "shared", "ssid": "Den", "pass": "short"})
     with pytest.raises(api.ApiError, match="Name too long."):
         r.act("network", {"net": "home", "ssid": "x" * 28})
 
@@ -885,6 +894,14 @@ def test_upgrade_without_a_home_connection_turns_the_shared_network_off(tmp_path
     assert migrate(tmp_path / "again", u, profile=False) == dict(u, **{"satmux.main.profile_file": str(tmp_path / "again/profile")})
 
 
+def test_upgrade_ends_stealth_mode_and_gives_the_side_switch_to_satmux(tmp_path):
+    u = migrate(tmp_path, dict(SHARED_ROUTER, **{"satmux.main.mode": "stealth", "switch-button.@main[0]": "main",
+                                                 "switch-button.@main[0].func": "wifi"}))
+    assert u["satmux.main.mode"] == "satmux" and u["switch-button.@main[0].func"] == "satmux"
+    # no switch settings (another router): nothing added
+    assert "switch-button.@main[0].func" not in migrate(tmp_path / "b", SHARED_ROUTER)
+
+
 def test_uplink_on_5_ghz_moves_our_networks_to_2_4_ghz():
     r, fs = busy_router(api)
     for n in ("home", "shared"):
@@ -904,6 +921,242 @@ def test_accelerate_vpn_restarts_satmux_with_the_new_rules():
     assert ["/etc/init.d/satmux", "restart"] in fs.spawned
 
 
+# ---------------------------------------------------------------- the second network's exit
+PIN = "ab" * 32
+SRV_PROFILE = (f"satmux://{'11' * 32}@home.example.com:8444?pin={PIN}&name=Router&proto=5&alt=443&kd=1"
+               f"&relay=relay.example.com:8444~{PIN}"
+               f"&srv=parents-house.vpn.example.com:8444~{'cd' * 32}~Parents%E2%80%99%20House"
+               f"&srv=office.vpn.example.com:993~{'ef' * 32}~Office\n")
+PARENTS = "parents-house.vpn.example.com"
+
+
+def second_network():
+    r, fs = busy_router(api)
+    for n in ("home", "shared"):
+        fs.u[f"wireless.satmux_{n}_radio1"] = "wifi-iface"
+    fs.files[api.PROFILE] = SRV_PROFILE
+    return r, fs
+
+
+def test_second_network_exits_at_home_or_one_of_your_servers():
+    r, fs = second_network()
+    assert r.state()["exits"] == [{"id": "home", "name": "Home"}, {"id": PARENTS, "name": "Parents’ House"},
+                                  {"id": "office.vpn.example.com", "name": "Office"}]
+    pw = r.act("shared", {"enabled": True})["password"]
+    fs.spawned.clear()
+    r.act("shared_exit", {"exit": PARENTS})
+    # the name follows the exit, the password stays, the client restarts on the new exit
+    for i in (0, 1):
+        assert fs.u[f"wireless.satmux_shared_radio{i}.ssid"] == "Home-parents-house"
+        assert fs.u[f"wireless.satmux_shared_radio{i}.key"] == pw
+    assert fs.u["satmux.shared.exit"] == PARENTS
+    assert fs.spawned == [[api.WIFI_RELOAD], ["/etc/init.d/satmux", "restart"]]
+    sh = r.state()["networks"]["shared"]
+    assert sh["ssid"] == "Home-parents-house" and sh["exit"] == PARENTS and sh["custom_name"] is False
+    r.act("shared", {"enabled": False})
+    r.act("shared", {"enabled": True})
+    assert fs.u["satmux.shared.exit"] == PARENTS   # turning it off and on keeps the exit
+    with pytest.raises(api.ApiError, match="Unknown exit."):
+        r.act("shared_exit", {"exit": "gone.example.com"})
+    with pytest.raises(api.ApiError, match="Unknown exit."):
+        r.act("shared_exit", {})
+    # the same exit again: no new name, no Wi-Fi reload
+    fs.spawned.clear()
+    r.act("shared_exit", {"exit": PARENTS})
+    assert fs.spawned == [["/etc/init.d/satmux", "restart"]]
+
+
+def test_second_network_name_follows_until_you_name_it():
+    r, fs = second_network()
+    r.act("shared_exit", {"exit": PARENTS})
+    r.act("network", {"net": "home", "ssid": "Cabin"})
+    assert fs.u["wireless.satmux_shared_radio1.ssid"] == "Cabin-parents-house"
+    # a name of its own stays, through exit and main network changes
+    r.act("network", {"net": "shared", "ssid": " Den "})
+    assert fs.u["wireless.satmux_shared_radio1.ssid"] == "Den" and fs.u["satmux.shared.custom_name"] == "1"
+    r.act("shared_exit", {"exit": "home"})
+    r.act("network", {"net": "home", "ssid": "Galley"})
+    assert fs.u["wireless.satmux_shared_radio1.ssid"] == "Den"
+    assert r.state()["networks"]["shared"] == {"ssid": "Den", "available": True, "enabled": True, "exit": "home",
+                                               "custom_name": True}
+    # typing the followed name again: it follows again
+    r.act("network", {"net": "shared", "ssid": "Galley-home"})
+    assert fs.u["satmux.shared.custom_name"] == "0"
+    r.act("shared_exit", {"exit": "office.vpn.example.com"})
+    assert fs.u["wireless.satmux_shared_radio1.ssid"] == "Galley-office"
+    # the name stays within 32 bytes
+    r.act("network", {"net": "home", "ssid": "x" * 27})
+    r.act("shared_exit", {"exit": PARENTS})
+    assert fs.u["wireless.satmux_shared_radio1.ssid"] == "x" * 27 + "-pare"
+    # a server no longer in the profile: Home
+    fs.files[api.PROFILE] = "satmux://v1/x\n"
+    assert r.state()["networks"]["shared"]["exit"] == "home" and r.state()["networks"]["shared"]["ssid"] == "x" * 27 + "-home"
+
+
+INIT = ROOT / "router/openwrt/satmux/files/etc/init.d/satmux"
+
+
+def test_second_network_client_connects_to_its_exit():
+    text = INIT.read_text()
+    fns = "\n".join(re.search(rf"^{n}\(\) {{\n.*?^}}\n", text, re.M | re.S).group(0) for n in ("home_profile", "exit_profile"))
+
+    def profile(ex):
+        return subprocess.run(["sh", "-c", fns + 'exit_profile "$1" "$2"', "sh", SRV_PROFILE.strip(), ex],
+                              capture_output=True, text=True, check=True).stdout.strip()
+
+    assert profile("home") == SRV_PROFILE.strip().replace(f"&relay=relay.example.com:8444~{PIN}", "")
+    # kd=1: the client derives the server's key from its name
+    assert profile(PARENTS) == f"satmux://{'11' * 32}@{PARENTS}:8444?pin={'cd' * 32}&name=Router&proto=5&kd=1"
+    assert profile("office.vpn.example.com") == f"satmux://{'11' * 32}@office.vpn.example.com:993?pin={'ef' * 32}&name=Router&proto=5&kd=1"
+    assert profile("gone.example.com") == ""
+
+
+# ---------------------------------------------------------------- Airplane Mode (the side switch)
+def test_airplane_mode_turns_our_networks_off_and_keeps_the_uplink():
+    r, fs = second_network()
+    r.act("shared", {"enabled": True})
+    fs.u["wireless.satmux_sta.device"] = "radio0"
+    fs.u["wireless.satmux_sta.disabled"] = "0"
+    fs.spawned.clear()
+    r.airplane(True)
+    assert all(fs.u[f"wireless.satmux_{n}_radio{i}.disabled"] == "1" for n in ("home", "shared") for i in (0, 1))
+    assert fs.u["wireless.satmux_sta.disabled"] == "0" and fs.u["satmux.main.airplane"] == "1"
+    assert fs.spawned == [[api.WIFI_RELOAD]] and r.state()["airplane"] is True
+    r.act("wifi", {"enabled": True})   # Wi-Fi on the page doesn't override the switch
+    assert fs.u["wireless.satmux_home_radio1.disabled"] == "1"
+    r.airplane(False)
+    assert fs.u["wireless.satmux_home_radio1.disabled"] == fs.u["wireless.satmux_shared_radio1.disabled"] == "0"
+    assert r.state()["airplane"] is False
+
+
+AIRPLANE = ROOT / "router/openwrt/satmux/files/usr/libexec/satmux/airplane.sh"
+
+
+@pytest.mark.parametrize("gpio, arg, before, want", [
+    ("hi", "", "0", None), ("lo", "", "0", "on"), ("lo", "off", "0", "on"), ("hi", "on", "1", "off"),
+    ("lo", "", "1", None), (None, "on", "0", "on"), (None, "", "0", None),
+])
+def test_side_switch_reads_its_own_position(tmp_path, gpio, arg, before, want):
+    # found on a Mango: gpio-496 "switch", active low; toward the dot reads hi (Wi-Fi on)
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    for name, body in (("uci", FAKE_UCI), ("logger", "#!/bin/sh\n"), ("routerapi", f"#!/bin/sh\necho \"$@\" >> {tmp_path}/ran\n")):
+        (bindir / name).write_text(body)
+        (bindir / name).chmod(0o755)
+    (tmp_path / "uci.json").write_text(json.dumps({"satmux.main.airplane": before}))
+    (tmp_path / "gpio").write_text(f" gpio-495 (                    |reset               ) in  hi IRQ ACTIVE LOW\n"
+                                   f" gpio-496 (                    |switch              ) in  {gpio} IRQ ACTIVE LOW\n" if gpio else "")
+    env = dict(os.environ, PATH=f"{bindir}:{os.environ['PATH']}", UCI_DB=str(tmp_path / "uci.json"),
+               SATMUX_GPIO=str(tmp_path / "gpio"), SATMUX_ROUTERAPI_BIN=str(bindir / "routerapi"))
+    subprocess.run(["sh", str(AIRPLANE)] + ([arg] if arg else []), env=env, check=True, capture_output=True)
+    ran = (tmp_path / "ran").read_text().split("\n")[0] if (tmp_path / "ran").exists() else None
+    assert ran == (f"airplane {want}" if want else None)
+
+
+# ---------------------------------------------------------------- Satmux Can't Connect
+def tick(fs, s, carriers=0):
+    fs.t += s
+    st = json.loads(fs.files[api.STATUS])
+    st.update(time=fs.t, carriers=carriers)
+    fs.files[api.STATUS] = json.dumps(st)
+
+
+def cant_connect():
+    r, fs = second_network()
+    tick(fs, 0)
+    assert r.watch() == "ok"   # no carrier: noted, then a minute to find one
+    tick(fs, 30)
+    assert r.watch() == "ok" and not any(a[:3] == ["curl", "-s", "-k"] for a in fs.ran)
+    tick(fs, 30)
+    return r, fs
+
+
+def probe(port):
+    return f"curl -s -k -o /dev/null --interface phy1-sta0 --connect-timeout 4 -m 6 -w %{{time_connect}} https://home.example.com:{port}/"
+
+
+def test_cant_connect_when_the_internet_works_and_no_relay_port_answers():
+    r, fs = cant_connect()
+    assert r.watch() == "blocked"
+    assert [" ".join(a) for a in fs.ran if a[:3] == ["curl", "-s", "-k"]] == [probe(8444), probe(443), probe(993)]
+    assert fs.spawned[-1] == [api.GUARD, "block"] and r.state()["reach"] == "blocked"
+    tick(fs, 60)
+    assert r.watch() == "blocked" and fs.spawned.count([api.GUARD, "block"]) == 1
+    # Try Again: the guard comes off and the client starts again; a minute to find a carrier
+    r.act("try_again", {})
+    assert fs.spawned[-2:] == [[api.GUARD, "off"], ["/etc/init.d/satmux", "restart"]] and r.state()["reach"] == "ok"
+    tick(fs, 20)
+    assert r.watch() == "ok"
+    tick(fs, 40)
+    assert r.watch() == "blocked"
+    # a carrier comes back: the guard comes off
+    tick(fs, 60, carriers=3)
+    assert r.watch() == "ok" and fs.spawned[-1] == [api.GUARD, "off"]
+
+
+@pytest.mark.parametrize("why", ["portal", "offline", "port", "off", "stale"])
+def test_no_cant_connect_on_a_login_page_offline_or_when_a_port_answers(why):
+    r, fs = cant_connect()
+    if why == "portal":
+        fs.cmds["curl -s --interface"] = (0, "\n302")
+    elif why == "offline":
+        fs.cmds["curl -s --interface"] = (0, "\n000")
+    elif why == "port":
+        fs.cmds[probe(443)] = (0, "0.612")
+    elif why == "off":
+        fs.u["satmux.main.mode"] = "off"
+    elif why == "stale":   # the client isn't running: not decided
+        st = json.loads(fs.files[api.STATUS])
+        fs.files[api.STATUS] = json.dumps(dict(st, time=fs.t - 30))
+    assert r.watch() == "ok" and [api.GUARD, "block"] not in fs.spawned
+
+
+def test_use_without_satmux_from_any_device_until_the_network_changes(monkeypatch):
+    r, fs = cant_connect()
+    done(r, fs)
+    assert r.watch() == "blocked"
+    # not signed in: the page shows Can't Connect, and only its two choices work
+    status, _, doc = call(r, "GET", "state")
+    assert doc == {"signin": True, "blocked": True, "token": r.csrf(None)}
+    status, _, doc = call(r, "GET", "state", remote=f"{SHARED}.12")
+    assert status == 403
+    status, _, doc = call(r, "POST", "use_direct", {})
+    assert status == 401
+    status, _, doc = call(r, "POST", "lan", {}, token=r.csrf(None))
+    assert status == 401
+    status, _, doc = call(r, "POST", "use_direct", {}, token=r.csrf(None))
+    assert status == 200 and fs.spawned[-1] == [api.GUARD, "direct", "wwan"]
+    assert r.state()["reach"] == "direct"
+    status, _, doc = call(r, "GET", "state")
+    assert doc == {"signin": True}
+    with pytest.raises(api.ApiError, match="Satmux is connected."):
+        r.act("use_direct", {})
+    tick(fs, 600)
+    assert r.watch() == "direct"
+    # another network: satmux again
+    fs.u["wireless.satmux_sta.ssid"] = "Lounge"
+    assert r.watch() == "ok" and fs.spawned[-1] == [api.GUARD, "off"] and r.state()["reach"] == "ok"
+
+
+@pytest.mark.skipif(not RUST, reason="compares the Rust API with routerapi.py")
+def test_rust_watches_like_python():
+    out = []
+    for mod in (pyapi, api):
+        r, fs = busy_router(mod)
+        fs.files[mod.PROFILE] = SRV_PROFILE
+        res = []
+        for step, carriers in ((0, 0), (30, 0), (30, 0), (60, 0), (0, None), (60, 0), (60, 2)):
+            if carriers is None:
+                res.append(r.act("use_direct", {}))
+                fs.u["wireless.satmux_sta.ssid"] = "Lounge"
+                continue
+            tick(fs, step, carriers)
+            res.append(r.watch())
+        res.append(r.airplane(True))
+        out.append((res, fs.files, fs.ran, fs.spawned, fs.u))
+    assert out[0] == out[1]
+
+
 ODD_ACTIONS = [
     ("mode", {"mode": True}), ("mode", {"mode": "stealth"}), ("login", {"uplink": "wifi2"}), ("login_stop", {}),
     ("settings", {"use_phone": 0, "auto_update": "yes"}), ("shared", {"enabled": 1}), ("wifi", {"enabled": 0}),
@@ -911,6 +1164,11 @@ ODD_ACTIONS = [
     ("forget_network", {"ssid": "Nope"}), ("forget_network", {"ssid": 7}),
     ("network", {"net": "home", "ssid": "Guests"}), ("network", {"net": "shared", "ssid": " Lounge ", "pass": ""}),
     ("network", {"net": "home", "ssid": "Home", "pass": "x" * 64}), ("network", {"net": "home", "ssid": 5}),
+    ("shared_exit", {"exit": "parents-house.vpn.example.com"}), ("network", {"net": "home", "ssid": "x" * 27}),
+    ("shared_exit", {"exit": "office.vpn.example.com"}), ("shared_exit", {"exit": 5}), ("shared_exit", {"exit": "nope.example.com"}),
+    ("network", {"net": "shared", "ssid": "Den"}), ("shared_exit", {"exit": "home"}), ("network", {"net": "shared", "ssid": "x" * 33}),
+    ("network", {"net": "shared", "ssid": "x" * 27 + "-home"}), ("network", {"net": "home", "ssid": "Cabin"}),
+    ("mode", {"mode": "off"}), ("try_again", {}), ("use_direct", {}),
     ("device", {"mac": "A4:83:E7:12:4F:01", "name": "  Anna’s iPhone  ", "paused": 0}), ("device", {"mac": None}),
     ("device", {"mac": "f0:18:98:3a:c2:11", "reserved": True, "reserved_ip": "192.0.2.255"}),
     ("device", {"mac": "f0:18:98:3a:c2:11", "reserved": True, "reserved_ip": " 192.0.2.77 ", "name": "Work Mac (2)"}),
@@ -932,6 +1190,9 @@ ODD_ACTIONS = [
 @pytest.mark.skipif(not RUST, reason="compares the Rust API with routerapi.py")
 def test_rust_acts_like_python():
     (py, pfs), (rs, rfs) = busy_router(pyapi), busy_router(api)
+    for fs in (pfs, rfs):
+        fs.files[api.PROFILE] = SRV_PROFILE
+        fs.u["wireless.satmux_shared_radio1"] = "wifi-iface"
     for action, body in ODD_ACTIONS:
         out = []
         for r in (py, rs):

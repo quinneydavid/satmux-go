@@ -6,7 +6,7 @@
 use std::ffi::{c_char, c_void, CStr, CString};
 use std::os::fd::RawFd;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{mpsc, Arc, Mutex, RwLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -14,6 +14,7 @@ use satmux_core::Profile;
 use satmux_tunnel::ffi::*;
 use serde_json::{json, Value};
 
+pub mod gateway;
 pub mod jni;
 
 /// A profile link as the app uses it: {"name": display name, "host", "relays": [relay JSON, ..]},
@@ -91,6 +92,8 @@ struct Ctx {
     /// The TUN descriptor (ours, a dup), or -1 before attach. Writers hold the read lock.
     fd: RwLock<RawFd>,
     events: Box<dyn Events>,
+    /// A gateway request in progress: its answers go here instead of to the TUN.
+    tap: Mutex<Option<(gateway::Flow, mpsc::Sender<Vec<u8>>)>>,
 }
 
 extern "C" fn on_packets(
@@ -106,7 +109,15 @@ extern "C" fn on_packets(
     }
     let ptrs = unsafe { std::slice::from_raw_parts(packets, count) };
     let lens = unsafe { std::slice::from_raw_parts(lens, count) };
+    let tap = ctx.tap.lock().unwrap().clone();
     for (p, l) in ptrs.iter().zip(lens) {
+        if let Some((flow, tx)) = &tap {
+            let pkt = unsafe { std::slice::from_raw_parts(*p, *l) };
+            if flow.matches(pkt) {
+                let _ = tx.send(pkt.to_vec());
+                continue;
+            }
+        }
         // a full TUN queue drops the packet, as a full link would
         unsafe { libc::write(*fd, p.cast(), *l) };
     }
@@ -129,6 +140,8 @@ pub struct Tunnel {
     handle: *mut SatmuxTunnel,
     ctx: *mut Ctx,
     reader: Option<Reader>,
+    /// One gateway request at a time.
+    gateway: Mutex<()>,
 }
 
 // The engine is thread-safe behind its C interface; ctx is shared read-only (fd behind a lock).
@@ -151,6 +164,7 @@ impl Tunnel {
         let ctx = Box::into_raw(Box::new(Ctx {
             fd: RwLock::new(-1),
             events,
+            tap: Mutex::new(None),
         }));
         let mut err: *mut c_char = std::ptr::null_mut();
         let handle = unsafe {
@@ -180,6 +194,7 @@ impl Tunnel {
             handle,
             ctx,
             reader: None,
+            gateway: Mutex::new(()),
         })
     }
 
@@ -221,6 +236,48 @@ impl Tunnel {
             .into_owned();
         unsafe { satmux_string_free(raw) };
         s
+    }
+
+    /// One HTTP request to the relay's tunnel gateway (its statistics address) through the
+    /// tunnel: (status, body). Needs the tunnel up (config received, attached).
+    pub fn gateway_request(
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<&str>,
+        timeout: Duration,
+    ) -> Result<(u16, String), String> {
+        let stats: Value = serde_json::from_str(&self.stats()).map_err(|e| e.to_string())?;
+        let local: std::net::Ipv4Addr = stats["address"]
+            .as_str()
+            .and_then(|a| a.parse().ok())
+            .ok_or("no tunnel address")?;
+        let stats_url = stats["statsURL"].as_str().ok_or("no gateway")?;
+        let (remote, remote_port, full) =
+            gateway::target(stats_url, path).ok_or("gateway address not usable")?;
+        let _one = self.gateway.lock().unwrap();
+        let flow = gateway::Flow {
+            local,
+            local_port: 40000 + (gateway::noise() % 20000) as u16,
+            remote,
+            remote_port,
+        };
+        let (tx, rx) = mpsc::channel();
+        *self.ctx().tap.lock().unwrap() = Some((flow, tx));
+        let handle = Handle(self.handle);
+        let send = move |p: Vec<u8>| {
+            let h = handle;
+            let ptr = p.as_ptr();
+            let len = p.len();
+            unsafe { satmux_tunnel_send_packets(h.0, &ptr, &len, 1) };
+        };
+        let host = format!("{remote}:{remote_port}");
+        let req = gateway::request(method, &host, &full, body);
+        let result = gateway::exchange(&flow, &req, &send, &rx, timeout);
+        *self.ctx().tap.lock().unwrap() = None;
+        let answer = result?;
+        let (status, body) = gateway::parse_response(&answer).ok_or("not an HTTP answer")?;
+        Ok((status, String::from_utf8_lossy(&body).into_owned()))
     }
 
     pub fn reconnect(&self) {

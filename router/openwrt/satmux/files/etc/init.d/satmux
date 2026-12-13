@@ -1,8 +1,9 @@
 #!/bin/sh /etc/rc.common
 # satmux router service: the client with transparent TCP for the listed LAN networks (and UDP on a TUN
-# device with the Rust client), carriers bonded over the uplinks that are up. Mode "stealth" stops satmux (AmneziaWG carries everything instead).
-# A network with `option exit 'home'` (the -home Wi-Fi, uci name "shared") gets a second client pinned
-# to the profile's own relay (the home relay), on its own port and TUN device.
+# device with the Rust client), carriers bonded over the uplinks that are up. Mode "off" stops satmux.
+# A network with an `option exit` (the second network, uci name "shared") gets a second client on its
+# own port and TUN device, pinned to its exit: 'home' (the profile's own relay) or one of your servers
+# (its name in the profile's srv= list).
 USE_PROCD=1
 EXTRA_COMMANDS="lan_devices"
 EXTRA_HELP="	lan_devices	print the LAN devices whose TCP goes through satmux"
@@ -34,13 +35,14 @@ uplink_devices() {
 }
 
 lan_devices() {
-	# [home | main]: only the networks that exit at home, or only the others (default: all)
+	# [home | main]: only the networks with an exit of their own (the second network), or only the
+	# others (default: all)
 	. /lib/functions/network.sh
 	local sec net dev out="" ex
 	for sec in $(uci -q show satmux | sed -n "s/^satmux\.\([^.=]*\)=lan$/\1/p"); do
 		ex=$(uci -q get "satmux.$sec.exit")
-		[ "${1:-}" = home ] && [ "$ex" != home ] && continue
-		[ "${1:-}" = main ] && [ "$ex" = home ] && continue
+		[ "${1:-}" = home ] && [ -z "$ex" ] && continue
+		[ "${1:-}" = main ] && [ -n "$ex" ] && continue
 		net=$(uci -q get "satmux.$sec.network") || continue
 		network_get_device dev "$net" && out="$out $dev"
 	done
@@ -54,7 +56,7 @@ home_exit_on() {
 }
 
 nft_apply() {
-	# <transparent port> <LAN devices> [TUN device: UDP through satmux too] [vpn: 1 = Accelerate VPN]
+	# <transparent port> <LAN devices> [TUN device: UDP through satmux too] [vpn: 1 = UDP and VPN rules on]
 	# [home port] [home LAN devices] [home TUN device]: the -home network's client
 	local port="$1" devs="$2" tun="${3:-}" vpn="${4:-1}" hport="${5:-}" hdevs="${6:-}" htun="${7:-}"
 	local set="" hset="" all="" udp="" gp="" htcp="" mark_rules="" path_rules="" masq=""
@@ -87,7 +89,7 @@ nft_apply() {
 		type nat hook postrouting priority srcnat; policy accept;
 		oifname { $masq } masquerade
 	}"
-	# Accelerate VPN: refuse GlobalProtect's IPsec channel so it uses its TLS connection (a stream)
+	# VPN rules: refuse GlobalProtect's IPsec channel so it uses its TLS connection (a stream)
 	[ "$vpn" = 1 ] && gp="
 		iifname { $all } ip daddr != @private4 meta mark & 0xffff != 0x5a01 udp dport 4501 reject"
 	[ -n "$hset" ] && htcp="
@@ -161,6 +163,8 @@ NFT
 start_service() {
 	# a USB Wi-Fi adapter never runs an access point (GL's default for a new radio is an open one)
 	/usr/libexec/satmux/usb-wifi.sh on
+	# Airplane Mode follows the side switch (also at boot, before anyone moves it)
+	/usr/libexec/satmux/airplane.sh
 	config_load satmux
 	local mode profile_file port carriers profile uplinks client vpn tun=""
 	config_get mode main mode satmux
@@ -176,19 +180,19 @@ start_service() {
 	# the Rust client when its package is installed (satmux-client), unless option client is "python";
 	# UDP through satmux needs it (the Python client has no TUN device)
 	config_get client main client auto
-	# Accelerate VPN (the router page): UDP through satmux and the VPN rules
+	# UDP through satmux and the VPN rules: always on (uci option vpn '0' turns them off)
 	config_get vpn main vpn 1
 	[ "$client" != python ] && [ -x /usr/bin/satmux-client ] || client=python
 	[ "$client" != python ] && [ "$vpn" = 1 ] && [ -c /dev/net/tun ] && tun=$TUN
-	# the -home network: its own client on the profile's own relay (needs the Rust client)
-	local hport="" hdevs="" htun="" mdevs
+	# the second network: its own client on its exit (needs the Rust client)
+	local hport="" hdevs="" htun="" mdevs hprofile=""
 	mdevs=$(lan_devices)
 	if home_exit_on; then
 		if [ "$client" != python ]; then
 			hport=$HOME_PORT; hdevs=$(lan_devices home); mdevs=$(lan_devices main)
 			[ -n "$tun" ] && htun=$HOME_TUN
 		else
-			logger -t satmux "-home network: exits at the nearest relay (the Python client has no second instance)"
+			logger -t satmux "second network: exits at the nearest relay (the Python client has no second instance)"
 		fi
 	fi
 	nft_apply "$port" "$mdevs" "$tun" "$vpn" "$hport" "$hdevs" "$htun"
@@ -210,8 +214,10 @@ start_service() {
 	procd_close_instance
 	[ -n "$hport" ] || return 0
 	procd_open_instance home
-	# the profile without its other relays: always the profile's own relay (the home relay)
-	procd_set_param env SATMUX_PROFILE="$(home_profile "$profile")" OPENSSL_CONF=/usr/share/satmux/openssl.cnf
+	# one relay only: the second network's exit (the home relay, or one of your servers)
+	hprofile=$(exit_profile "$profile" "$(uci -q get satmux.shared.exit)")
+	[ -n "$hprofile" ] || hprofile=$(home_profile "$profile")
+	procd_set_param env SATMUX_PROFILE="$hprofile" OPENSSL_CONF=/usr/share/satmux/openssl.cnf
 	procd_set_param command /usr/bin/satmux-client client
 	[ -n "$htun" ] && procd_append_param command --tun "$htun" --tun-table "$HOME_TABLE"
 	procd_append_param command --carriers "$(( (carriers + 1) / 2 ))" --transparent-port "$hport" --listen 127.0.0.1 \
@@ -226,6 +232,26 @@ start_service() {
 home_profile() {
 	# satmux://key@home:8444?pin=..&relay=a~pin&relay=b~pin -> satmux://key@home:8444?pin=..
 	echo "$1" | sed -e 's/&relay=[^&]*//g' -e 's/?relay=[^&]*&/?/' -e 's/?relay=[^&]*$//'
+}
+
+exit_profile() {
+	# <profile> <exit>: the second network's client. "home": the profile's own relay; else one of your
+	# servers, srv=<exit>:port~pin~label -> satmux://key@<exit>:port?pin=..&name=..&proto=5&kd=1 (with kd=1
+	# the client derives that server's key from its name). A server no longer in the profile: home.
+	local p="$1" ex="$2"
+	[ "$ex" = home ] || [ -z "$ex" ] && { home_profile "$p"; return; }
+	echo "$p" | awk -v ex="$ex" '{
+		split($0, a, "?"); base = a[1]; n = split(a[2], q, "&"); keep = ""; srv = ""
+		for (i = 1; i <= n; i++) {
+			if (q[i] ~ /^srv=/) {
+				split(substr(q[i], 5), s, "~"); hp = s[1]; c = match(hp, /:[0-9]+$/)
+				if (c && substr(hp, 1, c - 1) == ex) srv = s[1] SUBSEP s[2]
+			} else if (q[i] !~ /^(pin|relay|alt)=/) keep = keep "&" q[i]
+		}
+		if (srv == "") { print ""; exit }
+		split(srv, s, SUBSEP); sub(/@.*/, "", base)
+		print base "@" s[1] "?pin=" s[2] keep
+	}'
 }
 
 stop_service() { nft_clear; }

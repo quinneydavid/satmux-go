@@ -293,6 +293,23 @@ make relay-userdata REF=v0.3.1 ARGS="--host relay.example.com --alt-port 8444 --
   them on the VM's console with `sudo /opt/satmux/show-profiles`.
 - **Extra server flags** go in `--relay-args=--no-v4`.
 
+#### VPNs on your servers
+
+A VPN (page › VPNs) is a WireGuard or AmneziaWG profile that runs on one of your servers. satmuxctl
+parses the `.conf` (Interface: PrivateKey, Address, DNS, MTU, Jc/Jmin/Jmax/S1/S2/H1–H4; Peer:
+PublicKey, PresharedKey, Endpoint, AllowedIPs, PersistentKeepalive; PostUp and the like are ignored)
+and sends it with every push to that server only. The relay starts `wireguard-go -f smxv<id>` (or
+`amneziawg-go`), configures it over `/run/wireguard/smxv<id>.sock`, puts the profile's address on the
+interface and keeps the key in memory. Flags: `--vpn-wireguard-go PATH`, `--vpn-amneziawg-go PATH`;
+`--vpn-backend test` pretends (tests).
+
+A VPN with `0.0.0.0/0` is an exit: a device that chooses it sends everything through it. Any other
+VPN reaches its ranges whenever the device turns it on. For each device address with a choice, the
+relay fills table `1000000 + host number` with the VPN routes (`dev smxv<id>`, `blackhole` while that
+VPN is down, `throw` for the tunnel network) and adds `ip rule from <address> lookup <table>
+priority 5200`. The relay's NAT rule (`-s <tun net> ! -o satmux0 -j MASQUERADE`) puts the VPN's
+address on the packets. Wire format and the device API: [PROTOCOL.md](PROTOCOL.md) 3.5.
+
 ## Build the apps
 
 The Xcode project is generated from `apple/App/project.yml` (XcodeGen); the shared Swift core is

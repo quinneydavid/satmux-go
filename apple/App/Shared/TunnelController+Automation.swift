@@ -8,14 +8,14 @@ import AppKit
 import CoreWLAN
 #endif
 
-/// Connect Automatically (on-demand rules), Wi-Fi login pages, and notifications.
+/// Connect On Demand (on-demand rules), Wi-Fi login pages, and notifications.
 extension TunnelController {
     private static let autoKey = "satmux.auto.on"
     private static let trustedKey = "satmux.auto.trusted"
     private static let pausedKey = "satmux.auto.paused"
     private static let resumeKey = "satmux.login.resume"
 
-    // MARK: Connect Automatically
+    // MARK: Connect On Demand
 
     var autoConnect: Bool { UserDefaults.standard.bool(forKey: Self.autoKey) }
 
@@ -43,6 +43,20 @@ extension TunnelController {
     func applyOnDemand() async {
         let on = autoConnect && !UserDefaults.standard.bool(forKey: Self.pausedKey)
         var rules: [NEOnDemandRule] = []
+        if let bypass = UserDefaults.standard.string(forKey: Self.bypassNetworkKey) {   // Use Without Satmux
+            let skip = NEOnDemandRuleDisconnect()
+            if bypass.hasPrefix("wifi:") {
+                skip.interfaceTypeMatch = .wiFi
+                skip.ssidMatch = [String(bypass.dropFirst(5))]
+            } else {
+                #if os(iOS)
+                skip.interfaceTypeMatch = .cellular
+                #else
+                skip.interfaceTypeMatch = .ethernet
+                #endif
+            }
+            rules.append(skip)
+        }
         if !trustedNetworks.isEmpty {
             let stay = NEOnDemandRuleDisconnect()
             stay.interfaceTypeMatch = .wiFi
@@ -58,7 +72,7 @@ extension TunnelController {
         }
     }
 
-    /// Disconnect by hand: Connect Automatically pauses until the next Connect (otherwise the
+    /// Disconnect by hand: Connect On Demand pauses until the next Connect (otherwise the
     /// system would reconnect at once).
     func pauseOnDemand() {
         guard autoConnect else { return }

@@ -7,8 +7,9 @@
 #   login.sh --dev <dev> --gw <ip> [minutes]   the same with the device and gateway given (lab, tests)
 #   login.sh --stop                            end it now
 #   login.sh --status                          "<dev> <seconds left>" or nothing
+# Minutes 0: no end, until --stop (Use Without Satmux, guard.sh, with its own SATMUX_LOGIN_STATE).
 set -eu
-STATE=/tmp/satmux-login
+STATE=${SATMUX_LOGIN_STATE:-/tmp/satmux-login}
 MARK=0x5a01
 TABLE=201
 NFT_TABLE=satmux_login
@@ -26,6 +27,7 @@ case "${1:-}" in
 	--status)
 		[ -f "$STATE" ] || exit 0
 		read -r dev until < "$STATE"
+		[ "$until" = 0 ] && { echo "$dev 0"; exit 0; }
 		left=$((until - $(date +%s)))
 		if [ "$left" -gt 0 ]; then echo "$dev $left"; else stop; fi
 		exit 0 ;;
@@ -63,6 +65,12 @@ NFT
 # ... and route it out of that uplink only
 ip route replace default via "$gw" dev "$dev" table "$TABLE"
 ip rule add fwmark "$MARK/0xffff" table "$TABLE" priority 100
+if [ "$minutes" = 0 ]; then
+	echo "$dev 0" > "$STATE"
+	logger -t satmux "without satmux: traffic leaves via $dev" 2>/dev/null || true
+	echo "direct on $dev"
+	exit 0
+fi
 echo "$dev $(( $(date +%s) + minutes * 60 ))" > "$STATE"
 ( sleep $((minutes * 60)); "$0" --status >/dev/null ) >/dev/null 2>&1 &
 logger -t satmux "login mode: web traffic leaves via $dev for $minutes min" 2>/dev/null || true

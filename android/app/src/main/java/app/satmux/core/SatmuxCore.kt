@@ -33,6 +33,13 @@ object SatmuxCore {
 
     external fun reconnect(handle: Long)
 
+    /**
+     * One HTTP request to the relay's tunnel gateway through the tunnel (this app is outside its
+     * own VPN): {"status": n, "body": ".."} or {"error": ".."}. `path` is relative to the
+     * gateway's address ("vpn.json"); `body` empty sends none. Blocks up to `timeoutMs`.
+     */
+    external fun gateway(handle: Long, method: String, path: String, body: String, timeoutMs: Int): String
+
     /** Stops the tunnel; no event comes after it returns. */
     external fun free(handle: Long)
 }

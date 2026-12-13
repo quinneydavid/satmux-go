@@ -26,7 +26,7 @@ struct StatisticsView: View {
                 .padding(.bottom, 8)
 
                 if controller.isConnected {
-                    if !controller.options.amneziaOnly {
+                    if !controller.isDirect {
                         latencyCard
                     }
                     tiles
@@ -34,11 +34,11 @@ struct StatisticsView: View {
                     if let window = model.stats?.window, window.payload > 0 {
                         compressionCard(window)
                     }
-                    if let carriers = controller.stats?.carriers, !carriers.isEmpty, !controller.options.amneziaOnly {
+                    if let carriers = controller.stats?.carriers, !carriers.isEmpty, !controller.isDirect {
                         CarrierList(carriers: carriers)
                     }
                     if let stats = controller.stats {
-                        SessionList(stats: stats, homeNetwork: controller.options.homeNetwork)
+                        SessionList(stats: stats, homeNetwork: !(stats.vpns ?? [:]).isEmpty)
                     }
                     if let relay = model.stats {
                         ServerList(stats: relay)
@@ -273,7 +273,7 @@ private struct SessionList: View {
                 ListRow("0-RTT Streams", "\(stats.streamsActive) active · \(stats.streamsOpened.formatted()) total")
             }
             if homeNetwork {
-                ListRow("Home Network", "\(stats.packetsDiverted.formatted()) packets")
+                ListRow("VPNs", "\(stats.packetsDiverted.formatted()) packets")
             }
             ListRow("Reconnects", "\(stats.reconnects)")
             if let memory = stats.memoryMB {

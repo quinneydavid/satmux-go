@@ -143,6 +143,20 @@ pub async fn decoy<S: AsyncRead + AsyncWrite + Unpin>(
             }
         }
     }
+    if relay.admin.is_some()
+        && data.starts_with(format!("POST {} ", crate::pair::PAIR_PATH).as_bytes())
+        && pair_post(relay, s, peer, &data).await
+    {
+        let _ = tokio::time::timeout(Duration::from_secs(5), async {
+            let _ = s
+                .write_all(b"HTTP/1.1 204 No Content\r\nServer: nginx\r\nConnection: close\r\n\r\n")
+                .await;
+            let _ = s.flush().await;
+            let _ = s.shutdown().await;
+        })
+        .await;
+        return true;
+    }
     let admin = relay
         .admin
         .as_ref()
@@ -189,6 +203,79 @@ pub async fn decoy<S: AsyncRead + AsyncWrite + Unpin>(
     false
 }
 
+/// A pairing request from a new relay (anyone may send one): kept when satmuxctl issued its code,
+/// anything else dropped without a word (the decoy answers).
+async fn pair_post<S: AsyncRead + Unpin>(
+    relay: &Relay,
+    s: &mut S,
+    peer: IpAddr,
+    head: &[u8],
+) -> bool {
+    let ok = async {
+        if !relay.pairing.lock().unwrap().take_token() {
+            return Err("rate".to_string());
+        }
+        let body = read_body(s, head, crate::pair::PAIR_MAX_BODY, 5).await?;
+        let req = crate::pair::parse(&body)?;
+        let seen = crate::policy::unmap(peer).to_string();
+        let name = if req.name.is_empty() {
+            "a new server".to_string()
+        } else {
+            req.name.clone()
+        };
+        if !relay.pairing.lock().unwrap().add(req, seen.clone()) {
+            return Err("unknown code".into());
+        }
+        relay.log(&format!("pairing request from {seen} for {name}"));
+        Ok(())
+    }
+    .await;
+    relay.inc(if ok.is_ok() {
+        "pairing_requests"
+    } else {
+        "pairing_requests_dropped"
+    });
+    ok.is_ok()
+}
+
+/// The body of a request whose head (and maybe the start of the body) is in `head`, at most `max` bytes.
+async fn read_body<S: AsyncRead + Unpin>(
+    s: &mut S,
+    head: &[u8],
+    max: usize,
+    secs: u64,
+) -> Result<Vec<u8>, String> {
+    let split = find(head, b"\r\n\r\n").ok_or("bad request")?;
+    let mut length = 0usize;
+    for line in String::from_utf8_lossy(&head[..split])
+        .split("\r\n")
+        .skip(1)
+    {
+        if let Some((k, v)) = line.split_once(':') {
+            if k.trim().eq_ignore_ascii_case("content-length") {
+                length = v.trim().parse().map_err(|_| "bad length")?;
+            }
+        }
+    }
+    if length == 0 || length > max {
+        return Err("bad length".into());
+    }
+    let mut body = head[split + 4..].to_vec();
+    let mut chunk = vec![0u8; 16384];
+    while body.len() < length {
+        let n = tokio::time::timeout(Duration::from_secs(secs), s.read(&mut chunk))
+            .await
+            .map_err(|_| "short body")?
+            .map_err(|_| "short body")?;
+        if n == 0 {
+            return Err("short body".into());
+        }
+        body.extend_from_slice(&chunk[..n]);
+    }
+    body.truncate(length);
+    Ok(body)
+}
+
 fn find(h: &[u8], n: &[u8]) -> Option<usize> {
     h.windows(n.len()).position(|w| w == n)
 }
@@ -210,34 +297,7 @@ async fn apply_push<S: AsyncRead + Unpin>(
     head: &[u8],
 ) -> Result<(), String> {
     let admin = relay.admin.as_ref().ok_or("no admin key")?;
-    let split = find(head, b"\r\n\r\n").ok_or("bad request")?;
-    let mut length = 0usize;
-    for line in String::from_utf8_lossy(&head[..split])
-        .split("\r\n")
-        .skip(1)
-    {
-        if let Some((k, v)) = line.split_once(':') {
-            if k.trim().eq_ignore_ascii_case("content-length") {
-                length = v.trim().parse().map_err(|_| "bad length")?;
-            }
-        }
-    }
-    if length == 0 || length > ADMIN_MAX_BODY {
-        return Err("bad length".into());
-    }
-    let mut body = head[split + 4..].to_vec();
-    let mut chunk = vec![0u8; 16384];
-    while body.len() < length {
-        let n = tokio::time::timeout(Duration::from_secs(10), s.read(&mut chunk))
-            .await
-            .map_err(|_| "short body")?
-            .map_err(|_| "short body")?;
-        if n == 0 {
-            return Err("short body".into());
-        }
-        body.extend_from_slice(&chunk[..n]);
-    }
-    body.truncate(length);
+    let body = read_body(s, head, ADMIN_MAX_BODY, 10).await?;
     let doc: Value = serde_json::from_slice(&body).map_err(|e| e.to_string())?;
     let doc = doc.as_object().ok_or("bad fields")?;
     let (Some(serial), Some(issued), Some(keyring), Some(sig)) = (
@@ -272,6 +332,10 @@ async fn apply_push<S: AsyncRead + Unpin>(
         .is_empty()
     {
         return Err("empty keyring".into());
+    }
+    if let Some(codes) = doc.get("pair_codes") {
+        // satmuxctl from 0.9: its open pairing codes (it alone issues them)
+        relay.pairing.lock().unwrap().set_codes(codes);
     }
     if let (Some(regions), Some(rsig)) = (
         doc.get("regions").filter(|r| r.is_object()),
@@ -356,7 +420,8 @@ fn admin_report(relay: &Relay, tun: Option<Value>) -> Value {
     let r = &places["relay"];
     let wants: Vec<Value> = std::mem::take(&mut *relay.region_wants.lock().unwrap());
     json!({"relay": {"city": r.get("city"), "country": r.get("country"), "loc": r.get("loc")},
-           "exits": exits, "health": health_report(relay, tun), "wants": wants})
+           "exits": exits, "health": health_report(relay, tun), "wants": wants,
+           "devices": relay.device_report(), "pairing": relay.pairing.lock().unwrap().report()})
 }
 
 fn health_report(relay: &Relay, tun: Option<Value>) -> Value {
