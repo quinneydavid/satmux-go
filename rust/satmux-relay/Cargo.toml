@@ -1,0 +1,28 @@
+[package]
+name = "satmux-relay"
+description = "satmux relay: carriers from devices, streams and packets to the internet"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "satmux-relay"
+path = "src/main.rs"
+
+[dependencies]
+satmux-core = { path = "../satmux-core" }
+tokio = { workspace = true, features = ["signal", "fs", "process"] }
+tokio-rustls.workspace = true
+rustls.workspace = true
+rustls-pki-types = { version = "=1.16.0", features = ["std"] }
+webpki-roots = "=0.26.7"
+ring = "=0.17.14"
+hmac.workspace = true
+sha2.workspace = true
+miniz_oxide.workspace = true
+getrandom.workspace = true
+hex.workspace = true
+serde_json.workspace = true
+url.workspace = true
+socket2 = { version = "=0.5.8", features = ["all"] }
+libc = "=0.2.169"

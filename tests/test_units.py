@@ -39,9 +39,9 @@ def test_egress_policy():
     for ip in ("8.8.8.8", "1.1.1.1", "2606:4700:4700::1111"):
         assert pol.ip_allowed(ip), ip
     assert not pol.port_allowed(25) and pol.port_allowed(443)
-    pol2 = satmux.EgressPolicy(allow_cidrs=["10.0.0.0/8"], deny_cidrs=["8.8.8.0/24"])
-    assert pol2.ip_allowed("10.9.9.9") and not pol2.ip_allowed("8.8.8.8")
-    assert satmux.EgressPolicy(allow_private=True).ip_allowed("192.168.1.1")
+    pol2 = satmux.EgressPolicy(allow_cidrs=["198.51.100.0/24"], deny_cidrs=["8.8.8.0/24"])
+    assert pol2.ip_allowed("198.51.100.9") and not pol2.ip_allowed("8.8.8.8")
+    assert satmux.EgressPolicy(allow_private=True).ip_allowed("192.0.2.1")
 
 
 def test_token_bucket():
@@ -102,17 +102,17 @@ def test_choose_relay_takes_the_fastest_that_answers(monkeypatch):
 
 
 def test_loopback_reply_checksums():
-    ping = icmp_echo(bytes([10, 77, 0, 2]), bytes([8, 8, 8, 8]))
+    ping = icmp_echo(bytes([192, 0, 2, 2]), bytes([8, 8, 8, 8]))
     rep = satmux.loopback_reply(ping)
     assert satmux.ip_checksum(rep[:20]) == 0 and satmux.ip_checksum(rep[20:]) == 0
-    u = satmux.loopback_reply(udp_packet(bytes([10, 77, 0, 2]), bytes([1, 1, 1, 1]), 5000, 53, b"x"))
+    u = satmux.loopback_reply(udp_packet(bytes([192, 0, 2, 2]), bytes([1, 1, 1, 1]), 5000, 53, b"x"))
     assert struct.unpack("!HH", u[20:24]) == (53, 5000)
     assert satmux.loopback_reply(b"\x60" + b"\x00" * 39) is None
 
 
 def test_flow_hash_is_symmetric():
-    a = udp_packet(bytes([10, 77, 0, 2]), bytes([1, 1, 1, 1]), 5000, 53, b"x")
-    b = udp_packet(bytes([1, 1, 1, 1]), bytes([10, 77, 0, 2]), 53, 5000, b"y")
+    a = udp_packet(bytes([192, 0, 2, 2]), bytes([1, 1, 1, 1]), 5000, 53, b"x")
+    b = udp_packet(bytes([1, 1, 1, 1]), bytes([192, 0, 2, 2]), 53, 5000, b"y")
     assert satmux.flow_hash(a) == satmux.flow_hash(b)
 
 
@@ -123,8 +123,8 @@ def make_vectors():
     nonce = bytes(range(100, 132))
     sess = bytes(range(200, 216))
     cert = bytes.fromhex("5a" * 32)
-    ping = icmp_echo(bytes([10, 77, 0, 2]), bytes([8, 8, 8, 8]), ident=7, seq=9, data=b"vector")
-    udp = udp_packet(bytes([10, 77, 0, 2]), bytes([1, 1, 1, 1]), 40000, 53, b"dns?")
+    ping = icmp_echo(bytes([192, 0, 2, 2]), bytes([8, 8, 8, 8]), ident=7, seq=9, data=b"vector")
+    udp = udp_packet(bytes([192, 0, 2, 2]), bytes([1, 1, 1, 1]), 40000, 53, b"dns?")
     return {
         "psk": psk.hex(), "server_nonce": nonce.hex(), "session_id": sess.hex(), "cert_sha256": cert.hex(),
         "client_hello_flags0": (b"SMX4" + bytes([4, 0]) + sess + satmux.v4_client_mac(psk, nonce, 0, sess, cert)).hex(),
@@ -143,9 +143,9 @@ def make_vectors():
             {"type": 6, "sid": 4294967295, "payload": "", "wire": satmux.frame(6, 0xFFFFFFFF).hex()},
         ],
         "packets": [
-            {"hex": ping.hex(), "proto": 1, "src": "10.77.0.2", "dst": "8.8.8.8", "flow_hash": satmux.flow_hash(ping),
+            {"hex": ping.hex(), "proto": 1, "src": "192.0.2.2", "dst": "8.8.8.8", "flow_hash": satmux.flow_hash(ping),
              "loopback_reply": satmux.loopback_reply(ping).hex()},
-            {"hex": udp.hex(), "proto": 17, "src": "10.77.0.2", "dst": "1.1.1.1", "flow_hash": satmux.flow_hash(udp),
+            {"hex": udp.hex(), "proto": 17, "src": "192.0.2.2", "dst": "1.1.1.1", "flow_hash": satmux.flow_hash(udp),
              "loopback_reply": satmux.loopback_reply(udp).hex()},
         ],
         "profiles": [
@@ -166,8 +166,8 @@ def make_vectors():
                             "nl.relay.example.net": satmux.relay_key(psk, "nl.relay.example.net").hex(),
                             "2001:db8::9": satmux.relay_key(psk, "2001:db8::9").hex()}},
         ],
-        "tun_config": {"ipv4": "10.77.0.2", "prefix": 24, "gateway": "10.77.0.1", "dns": ["1.1.1.1", "9.9.9.9"],
-                       "mtu": 1380, "ipv6": None, "stats_url": "http://10.77.0.1:8445/"},
+        "tun_config": {"ipv4": "192.0.2.2", "prefix": 24, "gateway": "192.0.2.1", "dns": ["1.1.1.1", "9.9.9.9"],
+                       "mtu": 1380, "ipv6": None, "stats_url": "http://192.0.2.1:8445/"},
     }
 
 
@@ -193,7 +193,7 @@ def test_profile_command_reprints_an_existing_key(tmp_path):
     import sys
     state = str(tmp_path / "state")
     py = [sys.executable, os.path.join(os.path.dirname(__file__), "..", "satmux.py")]
-    out = subprocess.run(py + ["keygen", "--state-dir", state, "--name", "phone", "--host", "10.0.0.5"],
+    out = subprocess.run(py + ["keygen", "--state-dir", state, "--name", "phone", "--host", "192.0.2.5"],
                          capture_output=True, text=True, check=True).stdout
     first = satmux.parse_profile_uri(out.split("profile: ")[1].strip())
     assert first["proto"] == 5 and first["port"] == 8444
@@ -252,3 +252,25 @@ if __name__ == "__main__":
             json.dump(make_vectors(), f, indent=2)
             f.write("\n")
         print("wrote", VECTORS)
+
+
+def test_stream_compression_skips_tls_and_incompressible_data():
+    import satmux as sm
+    assert sm.StreamCompression(443).level == 0
+    zc = sm.StreamCompression(80)
+    assert zc.level == sm.STREAM_ZLIB_LEVEL
+    zc.first(b"\x16\x03\x01\x02\x00" + b"x" * 300)       # a TLS ClientHello
+    assert zc.level == 0
+    cc = sm.CarrierConn(1, None, None, is_server=True)
+    zc = sm.StreamCompression(22)
+    noise = os.urandom(4096)
+    for _ in range(2):
+        buf = cc.pack_data(1, noise, level=zc.level)
+        assert buf[0] == sm.FT_DATA_RAW
+        zc.sent(buf)
+    assert zc.level == 0                                  # gave up after two misses
+    zc = sm.StreamCompression(80)
+    text = b"<p>hello world</p>" * 400
+    buf = cc.pack_data(1, text, level=zc.level)
+    zc.sent(buf)
+    assert buf[0] == sm.FT_DATA_ZLIB and zc.level == sm.STREAM_ZLIB_LEVEL

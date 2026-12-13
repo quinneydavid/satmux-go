@@ -35,7 +35,6 @@ private struct MenuLabel: View {
 /// The menu bar panel: status, Connect, Location, Home Network, Stealth Mode, Settings, Quit.
 private struct MenuPanel: View {
     @EnvironmentObject var controller: TunnelController
-    @State private var confirmStart: RegionsInfo.Region?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -61,6 +60,7 @@ private struct MenuPanel: View {
             }
             Divider()
             VStack(spacing: 0) {
+                MenuItem(title: "Speed Test…", shortcut: "") { SettingsWindow.show(controller: controller, page: .speedTest) }
                 MenuItem(title: "Settings…", shortcut: "⌘,") { SettingsWindow.show(controller: controller, page: .general) }
                     .keyboardShortcut(",")
                 MenuItem(title: "Quit Satmux", shortcut: "⌘Q") { NSApplication.shared.terminate(nil) }
@@ -69,16 +69,6 @@ private struct MenuPanel: View {
             .padding(6)
         }
         .frame(width: 300)
-        .alert("Start \(confirmStart?.city ?? "")?", isPresented: Binding(
-            get: { confirmStart != nil }, set: { if !$0 { confirmStart = nil } })) {
-            Button("Start") {
-                if let region = confirmStart { controller.choose(location: region.key) }
-                confirmStart = nil
-            }
-            Button("Cancel", role: .cancel) { confirmStart = nil }
-        } message: {
-            Text("It takes about 2 minutes. It turns off \(controller.regions?.idleMinutes ?? 15) minutes after you disconnect.")
-        }
     }
 
     private var header: some View {
@@ -107,22 +97,10 @@ private struct MenuPanel: View {
     }
 
     private var location: some View {
-        Picker("Location", selection: Binding(get: { controller.startingRegion ?? controller.locationKey },
-                                              set: { key in
-            if let region = controller.regions?.region(key), !region.isOn, !region.isStarting {
-                confirmStart = region   // a region that is off costs money once started: ask first
-            } else {
-                controller.choose(location: key)
-            }
-        })) {
+        Picker("Location", selection: Binding(get: { controller.locationKey },
+                                              set: { controller.choose(location: $0) })) {
             Text("Automatic").tag("auto")
             Text("Home").tag("home")
-            if let regions = controller.regions?.regions, !regions.isEmpty {
-                Divider()
-                ForEach(regions) { region in
-                    Text(region.isOn ? region.city : "\(region.city) (off)").tag(region.key)
-                }
-            }
         }
         .pickerStyle(.menu)
         .padding(.horizontal, 14)
@@ -183,7 +161,8 @@ private struct MenuItem: View {
 // MARK: - Settings window
 
 enum SettingsPage: String, CaseIterable, Identifiable {
-    case general = "General", profiles = "Profiles", statistics = "Statistics", diagnostics = "Diagnostics", advanced = "Advanced"
+    case general = "General", profiles = "Profiles", statistics = "Statistics", speedTest = "Speed Test"
+    case diagnostics = "Diagnostics", advanced = "Advanced"
     var id: String { rawValue }
 
     var symbol: String {
@@ -191,6 +170,7 @@ enum SettingsPage: String, CaseIterable, Identifiable {
         case .general: return "gearshape"
         case .profiles: return "shield"
         case .statistics: return "chart.xyaxis.line"
+        case .speedTest: return "speedometer"
         case .diagnostics: return "waveform.path.ecg"
         case .advanced: return "slider.horizontal.3"
         }
@@ -223,6 +203,7 @@ private struct SettingsView: View {
                 case .general: GeneralPage()
                 case .profiles: ProfilesView()
                 case .statistics: StatisticsView()
+                case .speedTest: SpeedTestView()
                 case .diagnostics: DiagnosticsView(compact: true)
                 case .advanced:
                     Form { AdvancedSection() }
@@ -239,6 +220,7 @@ private struct SettingsView: View {
 private struct GeneralPage: View {
     @EnvironmentObject var controller: TunnelController
     @State private var newNetwork = ""
+    @State private var wifiNameMissing = false
     @State private var openAtLogin = SMAppService.mainApp.status == .enabled
     @State private var error: String?
 
@@ -276,11 +258,19 @@ private struct GeneralPage: View {
                         newNetwork = ""
                     }
                     .disabled(newNetwork.trimmingCharacters(in: .whitespaces).isEmpty)
+                    Button("Add Current Network") {
+                        Task {
+                            wifiNameMissing = !(await controller.addCurrentNetwork())
+                        }
+                    }
                 }
             } header: {
                 Text("Connect Automatically")
             } footer: {
-                Text("Satmux connects by itself on any network except the Wi-Fi networks listed here.")
+                Text(wifiNameMissing
+                     ? "Satmux can’t read the Wi-Fi name. Turn on Location Services for Satmux in System Settings, or type the name."
+                     : "Satmux connects by itself on any network except the Wi-Fi networks listed here. "
+                       + "Reading the Wi-Fi name needs Location Services for Satmux.")
             }
             Section {
                 LabeledContent("Version", value: Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "–")
@@ -323,7 +313,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var demoWindow: NSWindow?
 
     /// `-satmuxDemo panel` shows the menu bar panel in a normal window; `-satmuxDemo profiles`
-    /// (general, statistics, diagnostics, advanced) opens that Settings page. Screenshots only.
+    /// (general, statistics, speedtest, diagnostics, advanced) opens that Settings page. Screenshots only.
     func applicationDidFinishLaunching(_ notification: Notification) {
         guard let screen = DemoMode.screen else { return }
         if UserDefaults.standard.bool(forKey: "satmuxDemoDark") { NSApp.appearance = NSAppearance(named: .darkAqua) }
@@ -335,7 +325,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             window.makeKeyAndOrderFront(nil)
             NSApp.activate(ignoringOtherApps: true)
             demoWindow = window
-        } else if let page = SettingsPage.allCases.first(where: { $0.rawValue.lowercased() == screen }) {
+        } else if let page = SettingsPage.allCases.first(where: {
+            $0.rawValue.lowercased().replacingOccurrences(of: " ", with: "") == screen
+        }) {
             SettingsWindow.show(controller: controller, page: page)
         }
         // `-satmuxDemoOut <file.png>`: the app draws its own window into a PNG and quits. Needs no

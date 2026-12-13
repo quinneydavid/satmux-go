@@ -13,7 +13,7 @@ final class HomeNetwork {
     let queue: DispatchQueue
     private let config: String
     private let log: (String) -> Void
-    private weak var engine: PacketTunnelEngine?
+    private weak var engine: (any TunnelEngine)?
     private var carriedPath: CarriedUDP?
     private var directSince = Date()
     private var startedAt = Date()
@@ -62,7 +62,7 @@ final class HomeNetwork {
 
     /// Hooks into an engine (again after a relay switch): home packets diverted, AmneziaWG's output
     /// written to the system, its datagrams carried inside satmux when needed.
-    func attach(to engine: PacketTunnelEngine, tunnelAddress: String?, tunnelPrefix: Int?) {
+    func attach(to engine: any TunnelEngine, tunnelAddress: String?, tunnelPrefix: Int?) {
         self.engine = engine
         if let address = tunnelAddress, let net = IPv4Prefix("\(address)/\(tunnelPrefix ?? 24)") {
             excluded = RouteSet([net])

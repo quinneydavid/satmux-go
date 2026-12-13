@@ -5,6 +5,7 @@ import UserNotifications
 import UIKit
 #else
 import AppKit
+import CoreWLAN
 #endif
 
 /// Connect Automatically (on-demand rules), Wi-Fi login pages, and notifications.
@@ -71,16 +72,30 @@ extension TunnelController {
         Task { await applyOnDemand() }
     }
 
-    /// The Wi-Fi network this device is on, when the system tells (needs the Wi-Fi information
-    /// entitlement; without it this is nil and the name is typed instead).
-    func currentWiFiName() async -> String? {
+    /// The Wi-Fi network this device is on. The system tells only with location access in some
+    /// cases (always on the Mac); with `ask`, that is asked for once and the name read again.
+    func currentWiFiName(ask: Bool = false) async -> String? {
+        if let name = await readWiFiName() { return name }
+        guard ask else { return nil }
+        await LocationPermission.shared.requestIfNeeded()
+        return await readWiFiName()
+    }
+
+    private func readWiFiName() async -> String? {
         #if os(iOS)
         return await withCheckedContinuation { done in
             NEHotspotNetwork.fetchCurrent { network in done.resume(returning: network?.ssid) }
         }
         #else
-        return nil
+        return CWWiFiClient.shared().interface()?.ssid()
         #endif
+    }
+
+    /// Adds the current Wi-Fi network to the trusted list; false when its name can't be read.
+    func addCurrentNetwork() async -> Bool {
+        guard let name = await currentWiFiName(ask: true) else { return false }
+        setTrustedNetworks(trustedNetworks + [name])
+        return true
     }
 
     // MARK: Wi-Fi login pages

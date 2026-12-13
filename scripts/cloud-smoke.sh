@@ -3,8 +3,10 @@
 #
 #   git clone https://github.com/quinneydavid/satmux-go && cd satmux-go
 #   export CF_API_TOKEN=... VULTR_API_KEY=...        # in your shell only; never printed
-#   scripts/cloud-smoke.sh --zone example.net [--name satmux.example.net] [--region sg] [--keep-on-failure]
+#   scripts/cloud-smoke.sh --zone example.net [--name satmux.example.net] [--region sg] [--keep-on-failure] [--rust]
 #
+# --rust: the VM gets the Rust relay too (built with `make rust-relay`: Docker), as region VMs do
+# from satmuxctl's image; the check at the end says which relay answered.
 # --keep-on-failure: when the relay does not come up, leave the VM running (it still expires within
 # 1 hour) and print how to read its boot log on the Vultr web console; run with --cleanup-only later.
 #
@@ -25,13 +27,14 @@
 set -uo pipefail
 cd "$(dirname "$0")/.." || exit 2
 
-zone= name= region=sg keep_on_failure=0 cleanup_only=0
+zone= name= region=sg keep_on_failure=0 cleanup_only=0 rust=0
 while [ $# -gt 0 ]; do
   case "$1" in
     --zone) zone="$2"; shift ;;
     --name) name="$2"; shift ;;
     --region) region="$2"; shift ;;
     --keep-on-failure) keep_on_failure=1 ;;
+    --rust) rust=1 ;;
     --cleanup-only) cleanup_only=1 ;;
     -h|--help) sed -n '2,24p' "$0"; exit 0 ;;
     *) echo "unknown option $1" >&2; exit 2 ;;
@@ -46,6 +49,11 @@ for tool in openssl curl; do command -v "$tool" >/dev/null || { echo "$tool need
 
 work="$(mktemp -d)"
 chmod 700 "$work"
+rm -f satmux-relay   # the release directory below is this checkout: only --rust puts the binary in
+if [ "$rust" = 1 ] && [ "$cleanup_only" = 0 ]; then
+  make -s rust-relay >/dev/null || { echo "make rust-relay failed (needs Docker)" >&2; exit 2; }
+  cp rust/target/x86_64-unknown-linux-musl/release/satmux-relay satmux-relay
+fi
 export SATMUX_DNS_ZONE="$zone" SATMUX_DNS_NAME="$name" SATMUX_REGIONS="$region" SATMUX_DATA="$work/data" \
        SATMUX_RELEASE_DIR="$PWD" SATMUX_MAX_RELAYS=1 SATMUX_MAX_HOURS=1
 fails=0 client_pid="" keep_vm=0
@@ -55,6 +63,7 @@ ctl() { python3 satmuxctl.py "$@"; }
 
 cleanup() {
   echo "== cleanup"
+  rm -f satmux-relay
   [ -n "$client_pid" ] && kill "$client_pid" 2>/dev/null
   if [ "$keep_vm" = 1 ]; then
     cat <<HELP
@@ -158,3 +167,7 @@ trace="$(curl -s --max-time 20 --socks5-hostname 127.0.0.1:19180 https://1.1.1.1
 exit_ip="$(echo "$trace" | sed -n 's/^ip=//p')" colo="$(echo "$trace" | sed -n 's/^colo=//p')"
 if [ "$exit_ip" = "$ip" ]; then pass "client connected with the key derived for $region.$name; traffic exits at $ip (Cloudflare colo $colo)"
 else fail "no traffic through the relay (exit '${exit_ip:-none}'); client log: $(tail -2 "$work/client.log" | tr '\n' ' ')"; fi
+impl="$(curl -s --max-time 20 --socks5-hostname 127.0.0.1:19180 http://stats.satmux/stats.json \
+  | python3 -c 'import json, sys; d = json.load(sys.stdin); print(d.get("impl", "python"), d.get("server", ""))' 2>/dev/null)"
+want=python; [ "$rust" = 1 ] && want=rust
+case "$impl" in "$want "*) pass "the $want relay answers (${impl#* })";; *) fail "expected the $want relay, got '${impl:-no stats page}'";; esac

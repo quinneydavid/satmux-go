@@ -1,0 +1,8 @@
+#!/bin/sh
+# A USB Wi-Fi adapter plugged in: its radio becomes the second Wi-Fi uplink (wwan2, joined from the
+# router page as USB Wi-Fi), never an access point. Runs after 10-wifi-detect (`wifi config`), which
+# gives the new radio a section. Needs the adapter's driver, e.g. kmod-mt76x0u.
+[ "$ACTION" = add ] || exit 0
+case "$(readlink -f "/sys/class/ieee80211/$DEVICENAME/device" 2>/dev/null)" in *usb*) ;; *) exit 0 ;; esac
+uci -q show wireless | grep -q "\.path='[^']*usb" || /sbin/wifi config >/dev/null 2>&1
+/usr/libexec/satmux/usb-wifi.sh on

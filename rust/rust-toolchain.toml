@@ -1,0 +1,6 @@
+# Nightly because the travel router's target (mipsel-unknown-linux-musl) is tier 3: its standard
+# library is built from source (-Z build-std). Pinned so builds repeat.
+[toolchain]
+channel = "nightly-2026-11-15"
+components = ["rust-src", "clippy", "rustfmt"]
+profile = "minimal"

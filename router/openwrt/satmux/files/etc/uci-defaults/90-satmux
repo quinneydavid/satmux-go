@@ -1,0 +1,95 @@
+#!/bin/sh
+# First install: uplink preference (Ethernet, then Wi-Fi, then the phone), the per-minute sampler,
+# the web app at /satmux/.
+uci -q get network.wan >/dev/null && uci -q set network.wan.metric=10
+uci -q get network.wwan >/dev/null || { uci -q set network.wwan=interface; uci -q set network.wwan.proto=dhcp; }
+uci -q set network.wwan.metric=20
+uci -q get network.wwan2 >/dev/null || { uci -q set network.wwan2=interface; uci -q set network.wwan2.proto=dhcp; }
+uci -q set network.wwan2.metric=25
+# routers set up before USB Wi-Fi: add it as an uplink
+uci -q get satmux.main.uplink | grep -qw wwan2 || { uci -q add_list satmux.main.uplink=wwan2; uci commit satmux; }
+# wwan, wwan2 and tethering belong to the wan firewall zone
+for z in $(uci -q show firewall | sed -n "s/^firewall\.\([^.]*\)\.name='wan'$/\1/p"); do
+	for n in wwan tethering; do
+		uci -q get "firewall.$z.network" | grep -qw "$n" || uci -q add_list "firewall.$z.network=$n"
+	done
+	# satmux0, the client's TUN device for UDP: forwarded to like an uplink
+	uci -q get "firewall.$z.device" | grep -qw satmux0 || uci -q add_list "firewall.$z.device=satmux0"
+	# satmux1: the -home network's client
+	uci -q get "firewall.$z.device" | grep -qw satmux1 || uci -q add_list "firewall.$z.device=satmux1"
+done
+# routers set up before 0.8.6: the shared network gets its own bridge (its 2.4 and 5 GHz networks were
+# not joined) and moves to its fixed subnet (the shared network's address is not editable)
+reload=""
+if uci -q get network.shared >/dev/null; then
+	if [ -z "$(uci -q get network.shared.device)" ]; then
+		uci -q set network.satmux_br_shared=device
+		uci -q set network.satmux_br_shared.name=br-shared
+		uci -q set network.satmux_br_shared.type=bridge
+		uci -q set network.shared.device=br-shared
+		reload=1
+	fi
+	[ "$(uci -q get network.shared.ipaddr)" != 192.168.10.1 ] && { uci -q set network.shared.ipaddr=192.168.10.1; reload=1; }
+fi
+# TCP from the -home network goes to satmux on the router (an input the zone would refuse); 18083 is
+# the -home network's own client
+if uci -q get firewall.satmux_shared >/dev/null; then
+	uci -q set firewall.satmux_shared_tcp=rule
+	uci -q set firewall.satmux_shared_tcp.name='satmux shared TCP'
+	uci -q set firewall.satmux_shared_tcp.src=shared
+	uci -q set firewall.satmux_shared_tcp.proto=tcp
+	uci -q set firewall.satmux_shared_tcp.dest_port='18082 18083'
+	uci -q set firewall.satmux_shared_tcp.target=ACCEPT
+	fwreload=1
+fi
+# routers set up before 0.8.6: the shared network becomes <name>-home, which exits through the home
+# connection. With a home connection it keeps its password and is renamed; without one it is off.
+if uci -q get satmux.shared >/dev/null && [ -z "$(uci -q get satmux.shared.exit)" ]; then
+	uci -q set satmux.shared.exit=home
+	main=""
+	for s in $(uci -q show wireless | sed -n "s/^wireless\.\(satmux_home_[^.=]*\)=wifi-iface$/\1/p"); do
+		[ -n "$main" ] || main=$(uci -q get "wireless.$s.ssid")
+	done
+	pf=$(uci -q get satmux.main.profile_file)
+	if [ -s "${pf:-/etc/satmux/profile}" ] && [ "$(uci -q get satmux.main.home_exit)" != 0 ] && [ -n "$main" ]; then
+		for s in $(uci -q show wireless | sed -n "s/^wireless\.\(satmux_shared_[^.=]*\)=wifi-iface$/\1/p"); do
+			uci -q set "wireless.$s.ssid=$main-home"
+			uci -q set "wireless.$s.isolate=0"
+		done
+		uci -q set satmux.shared.keyed=1
+	else
+		uci -q set satmux.main.shared_wifi=0
+		for s in $(uci -q show wireless | sed -n "s/^wireless\.\(satmux_shared_[^.=]*\)=wifi-iface$/\1/p"); do
+			uci -q set "wireless.$s.disabled=1"
+		done
+	fi
+	uci commit satmux
+	uci commit wireless
+	reload=1
+fi
+# routers set up before the -home network kept no shared_wifi: record what the radios show, so the
+# init script starts the -home network's client (it reads only this)
+if uci -q get satmux.shared >/dev/null && [ -z "$(uci -q get satmux.main.shared_wifi)" ]; then
+	on=0
+	for s in $(uci -q show wireless | sed -n "s/^wireless\.\(satmux_shared_[^.=]*\)=wifi-iface$/\1/p"); do
+		[ "$(uci -q get "wireless.$s.disabled")" = 1 ] || on=1
+	done
+	uci -q set satmux.main.shared_wifi=$on
+	uci commit satmux
+fi
+uci commit network
+uci commit firewall
+[ -n "${fwreload:-}" ] && [ -z "${IPKG_INSTROOT:-}" ] && /etc/init.d/firewall reload >/dev/null 2>&1
+# not in the background: a job left behind by opkg over ssh dies with the session
+[ -n "$reload" ] && [ -z "${IPKG_INSTROOT:-}" ] && { ubus call network reload; wifi reload; } >/dev/null 2>&1
+# satmux.router: the name the satmux page's Set Up Router opens
+ip=$(uci -q get network.lan.ipaddr | cut -d/ -f1)  # gitleaks:allow
+uci -q del_list "dhcp.@dnsmasq[0].address=/satmux.router/$ip"
+uci -q add_list "dhcp.@dnsmasq[0].address=/satmux.router/$ip"
+uci commit dhcp
+sed -i '/routerapi.py sample/d' /etc/crontabs/root 2>/dev/null   # the old line ran routerapi.py itself
+grep -q "satmux/routerapi sample" /etc/crontabs/root 2>/dev/null || echo "* * * * * /usr/libexec/satmux/routerapi sample" >> /etc/crontabs/root
+# our Wi-Fi networks back up if a radio failed to start them (wifi-reload.sh)
+grep -q "satmux/wifi-reload.sh --check" /etc/crontabs/root 2>/dev/null || echo "* * * * * /usr/libexec/satmux/wifi-reload.sh --check" >> /etc/crontabs/root
+/etc/init.d/cron enable 2>/dev/null
+exit 0

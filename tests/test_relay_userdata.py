@@ -86,3 +86,15 @@ def test_rebuilds_keep_keys_that_only_devices_txt_still_names():
     for script in ("deploy/relay-vm.sh", "deploy/ground-relay.sh"):
         src = open(os.path.join(ROOT, script)).read()
         assert '"$STATE/keyring.txt" "$STATE/devices.txt"' in src, script
+
+
+def test_relay_bin_adds_the_rust_relay(tmp_path):
+    binary = tmp_path / "satmux-relay"
+    binary.write_bytes(b"\x7fELF" + os.urandom(1000))
+    r = run("--host", "relay.example.com", "--keys", "phone", "--relay-bin", str(binary))
+    assert r.returncode == 0, r.stderr
+    (f,) = yaml.safe_load(r.stdout)["write_files"]
+    tar = tarfile.open(fileobj=io.BytesIO(base64.b64decode(f["content"])))
+    member = tar.getmember("satmux/satmux-relay")
+    assert member.mode == 0o755 and tar.extractfile(member).read() == binary.read_bytes()
+    assert "satmux/deploy/relay-start" in tar.getnames()

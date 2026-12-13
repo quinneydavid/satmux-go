@@ -23,35 +23,43 @@ FROM debian:trixie
 RUN apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends \
     python3 openssl iptables iproute2 procps curl ca-certificates >/dev/null
 DOCKER
-docker network inspect satlab >/dev/null 2>&1 || docker network create --subnet 172.30.0.0/24 satlab >/dev/null
-docker network inspect satlab2 >/dev/null 2>&1 || docker network create --subnet 172.32.0.0/24 satlab2 >/dev/null
-docker network inspect satfiber >/dev/null 2>&1 || docker network create --subnet 172.31.0.0/24 satfiber >/dev/null
+# a lab network with this subnet (made again if an older run left it with another)
+labnet() {
+  local cur
+  cur=$(docker network inspect -f '{{range .IPAM.Config}}{{.Subnet}}{{end}}' "$1" 2>/dev/null || true)
+  [ "$cur" = "$2" ] && return 0
+  [ -z "$cur" ] || docker network rm "$1" >/dev/null
+  docker network create ${3:-} --subnet "$2" "$1" >/dev/null
+}
+labnet satlab 198.51.100.0/25
+labnet satlab2 172.32.0.0/24
+labnet satfiber 203.0.113.0/24
 for n in ground plane origin; do docker stop -t 1 "satlab-$n" >/dev/null 2>&1 || true; done
 run() { docker run -d --rm --name "satlab-$1" --hostname "$1" --network "$3" --ip "$2" --cap-add NET_ADMIN \
           --device /dev/net/tun --sysctl net.ipv4.ip_forward=1 --sysctl net.ipv4.tcp_slow_start_after_idle=0 \
           -v "$PWD:/src:ro" satmux-lab sleep infinity >/dev/null; }
-run ground 172.30.0.10 satlab
+run ground 198.51.100.10 satlab
 docker network connect --ip 172.32.0.10 satlab2 satlab-ground
-docker network connect --ip 172.31.0.2 satfiber satlab-ground
-run plane 172.30.0.20 satlab
+docker network connect --ip 203.0.113.2 satfiber satlab-ground
+run plane 198.51.100.20 satlab
 docker network connect --ip 172.32.0.20 satlab2 satlab-plane
-run origin 172.31.0.10 satfiber
+run origin 203.0.113.10 satfiber
 [ -n "${KEEP:-}" ] || trap 'docker stop -t 1 satlab-ground satlab-plane satlab-origin >/dev/null 2>&1 || true' EXIT
 G() { docker exec satlab-ground bash -c "$1"; }
 P() { docker exec satlab-plane bash -c "$1"; }
-docker exec satlab-origin bash -c "ip route add 172.30.0.0/24 via 172.31.0.2; ip route add 172.32.0.0/24 via 172.31.0.2
+docker exec satlab-origin bash -c "ip route add 198.51.100.0/25 via 203.0.113.2; ip route add 172.32.0.0/24 via 203.0.113.2
   mkdir -p /www && head -c ${MB}M /dev/urandom > /www/big && cd /www && (python3 -m http.server 8080 >/dev/null 2>&1 &)"
-G "echo '172.31.0.10 origin.test' >> /etc/hosts
-   python3 /src/satmux.py keygen --state-dir /st --name lab --host 172.30.0.10 >/st.out 2>&1
+G "echo '203.0.113.10 origin.test' >> /etc/hosts
+   python3 /src/satmux.py keygen --state-dir /st --name lab --host 198.51.100.10 >/st.out 2>&1
    (python3 /src/satmux.py server --state-dir /st --keyring /st/keyring.txt --health-port 8445 \
       --geoip-url '' --no-ground-probe --allow-private >/relay.log 2>&1 &)
    for d in eth0 eth1; do tc qdisc add dev \$d root netem delay ${HALF}ms 10ms loss ${LOSS}% rate ${DOWN}; done
-   for n in 172.30.0.0/24 172.32.0.0/24; do ip route change \$n dev \$(ip -o route get \${n%/*} | awk '{print \$3}') proto kernel scope link initcwnd 64 initrwnd 64 2>/dev/null || true; done"
+   for n in 198.51.100.0/25 172.32.0.0/24; do ip route change \$n dev \$(ip -o route get \${n%/*} | awk '{print \$3}') proto kernel scope link initcwnd 64 initrwnd 64 2>/dev/null || true; done"
 P "for d in eth0 eth1; do tc qdisc add dev \$d root netem delay ${HALF}ms 10ms loss ${LOSS}% rate ${UP}; done"
 sleep 3
 PROFILE="$(G "grep -o 'satmux://[^ ]*' /st.out | head -1")"
-# the relay is 172.30.0.10 on eth0's network; via eth1 the plane reaches it at the same address over a host route
-P "ip route add 172.30.0.10/32 via 172.32.0.10 dev eth1 table 101; ip rule add oif eth1 table 101"
+# the relay is 198.51.100.10 on eth0's network; via eth1 the plane reaches it at the same address over a host route
+P "ip route add 198.51.100.10/32 via 172.32.0.10 dev eth1 table 101; ip rule add oif eth1 table 101"
 G "ip route add 172.32.0.20/32 dev eth1 2>/dev/null || true"
 echo "two seats, each: RTT ${RTT} ms, loss ${LOSS}%, down ${DOWN}, up ${UP}; 4 parallel ${MB} MB downloads through stream mode"
 
@@ -81,6 +89,6 @@ report "two uplinks, eth1 cut after 8 s" "$(fetch)"
 P "ip link set eth1 up"
 P "grep -E 'uplink' /client.log | tail -3 | sed 's/^/    log: /'"
 # transparent mode: redirect TCP to the origin into the client
-P "iptables -t nat -A OUTPUT -p tcp -d 172.31.0.10 --dport 8080 -j REDIRECT --to-ports 18082"
-out="$(P "curl -s -o /dev/null --max-time 120 -w '%{http_code} %{time_total}' http://172.31.0.10:8080/big")"
+P "iptables -t nat -A OUTPUT -p tcp -d 203.0.113.10 --dport 8080 -j REDIRECT --to-ports 18082"
+out="$(P "curl -s -o /dev/null --max-time 120 -w '%{http_code} %{time_total}' http://203.0.113.10:8080/big")"
 echo "  transparent (REDIRECT -> satmux): HTTP ${out% *} in ${out#* } s"

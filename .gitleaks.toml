@@ -1,0 +1,106 @@
+[extend]
+useDefault = true
+
+# OpenWrt's LAN interface is the uci section named "lan" (in the network and dhcp configs, and the
+# firewall zone), and the router code keeps it in fields of that name. These are not host names.
+[[allowlists]]
+description = "OpenWrt lan interface and lan fields"
+condition = "AND"
+regexTarget = "line"
+paths = [
+  '''^router/openwrt/''',
+  '''^rust/satmux-routerapi/''',
+  '''^tests/''',
+  '''^scripts/lab/''',
+  '''^docs/''',
+  '''^router/README\.md$''',
+  '''^CHANGELOG\.md$''',
+]
+regexes = ['''\.lan\b''']
+
+# The router page demo's made-up -home password (demo.js is not installed on routers).
+[[allowlists]]
+description = "router page demo password"
+condition = "AND"
+regexTarget = "line"
+paths = ['''^router/openwrt/satmux/files/www/satmux/demo\.js$''']
+regexes = ['''return \{ok: true, password: '[a-z0-9-]+'\}''']
+
+# Product and vendor defaults, each defined once: not internal addresses.
+#   - GL.iNet routers ship with this LAN address.
+#   - The -home network's fixed subnet on every satmux router.
+#   - The relay's tunnel network for app clients (its gateway serves the stats page).
+#   - The private ranges (RFC 1918 and friends) that stay off satmux or the proxy.
+[[allowlists]]
+description = "router API: vendor LAN address and the -home subnet"
+condition = "AND"
+regexTarget = "line"
+paths = ['''^router/openwrt/satmux/files/usr/share/satmux/routerapi\.py$''', '''^rust/satmux-routerapi/src/router\.rs$''']
+regexes = ['''^(const )?(SHARED_NET|GL_LAN_IP)(: &str)? = "192\.168\.(10|8)\.1";?$''']
+
+[[allowlists]]
+description = "router package: private ranges and the -home subnet on upgrade"
+condition = "AND"
+regexTarget = "line"
+paths = [
+  '''^router/openwrt/satmux/files/etc/init\.d/satmux$''',
+  '''^router/openwrt/satmux/files/usr/libexec/satmux/login\.sh$''',
+  '''^router/openwrt/satmux/files/etc/uci-defaults/90-satmux$''',
+]
+regexes = [
+  '''^PRIVATE4=\$\{SATMUX_PRIVATE:-10\.0\.0\.0/8, 172\.16\.0\.0/12, 192\.168\.0\.0/16, ''',
+  '''\$\{SATMUX_PRIVATE:-10\.0\.0\.0/8, 172\.16\.0\.0/12, 192\.168\.0\.0/16, 169\.254\.0\.0/16\}''',
+  '''uci -q get network\.shared\.ipaddr\)" != 192\.168\.10\.1 \] && \{ uci -q set network\.shared\.ipaddr=192\.168\.10\.1;''',
+]
+
+[[allowlists]]
+description = "router setup instructions: GL.iNet's default address"
+condition = "AND"
+regexTarget = "line"
+paths = ['''^router/README\.md$''']
+regexes = ['''then open `http://192\.168\.8\.1/satmux/`''']
+
+[[allowlists]]
+description = "relay: default tunnel network for app clients"
+condition = "AND"
+regexTarget = "line"
+paths = ['''^satmux\.py$''', '''^rust/satmux-relay/src/config\.rs$''', '''^deploy/ground-relay\.sh$''']
+regexes = [
+  '''add_argument\("--tun-net", default="10\.77\.0\.0/24"\)''',
+  '''tun_net: "10\.77\.0\.0/24"\.into\(\),''',
+  '''local net=10\.77\.0\.0/24 dev=satmux0''',
+]
+
+[[allowlists]]
+description = "private ranges kept off the relay, the proxy and the home tunnel"
+condition = "AND"
+regexTarget = "line"
+paths = ['''^deploy/relay-vm\.sh$''', '''^bin/satmux-macos$''', '''^apple/App/Tunnel/HomeNetwork\.swift$''', '''^rust/satmux-relay/src/policy\.rs$''']
+regexes = [
+  '''^PRIVATE="10\.0\.0\.0/8, 172\.16\.0\.0/12, 192\.168\.0\.0/16, ''',
+  '''bypass=\(127\.0\.0\.1 localhost "\*\.local" 169\.254/16 10\.0\.0\.0/8 172\.16\.0\.0/12 192\.168\.0\.0/16\)''',
+  '''privateRanges = RouteSet\(parsing: \["10\.0\.0\.0/8", "172\.16\.0\.0/12", "192\.168\.0\.0/16"\]\)''',
+  '''^\s+\("(10\.0\.0\.0|172\.16\.0\.0|192\.168\.0\.0)", (8|12|16)\),$''',
+]
+
+# The home tunnel's address when its config gives none (AmneziaWG needs one).
+[[allowlists]]
+description = "home tunnel fallback address"
+condition = "AND"
+regexTarget = "line"
+paths = ['''^apple/App/Tunnel/HomeNetwork\.swift$''']
+regexes = ['''\[IPv4Prefix\("10\.255\.255\.2/32"\)\]''']
+
+# Tests of the private-range logic itself: these must be real private addresses.
+[[allowlists]]
+description = "tests of private-address refusal and the default tunnel network"
+condition = "AND"
+regexTarget = "line"
+paths = ['''^rust/satmux-relay/src/policy\.rs$''', '''^tests/test_units\.py$''', '''^tests/test_protocol\.py$''', '''^tests/test_satmuxctl\.py$''']
+regexes = [
+  '''^\s+\("(10\.1\.2\.3|172\.20\.0\.1|192\.168\.1\.1)", false\),$''',
+  '''for ip in \("127\.0\.0\.1", "10\.1\.2\.3", "192\.168\.0\.1", ''',
+  '''enumerate\(\["127\.0\.0\.1", "169\.254\.169\.254", "10\.0\.0\.1", "localhost"\], 1\)''',
+  '''cfg\["gateway"\] == "10\.77\.0\.1"''',
+  '''for bad in \("ip=10\.0\.0\.5", "ip=192\.168\.1\.1", ''',
+]

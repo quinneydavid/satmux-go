@@ -61,6 +61,10 @@ cmd_install() {
   install -m 0755 "$ROOT/satmux.py" /opt/satmux/satmux.py
   install -m 0644 "$ROOT/VERSION" /opt/satmux/VERSION
   install -m 0755 "$HERE/ground-relay.sh" /opt/satmux/ground-relay.sh
+  install -m 0755 "$HERE/relay-start" /opt/satmux/relay-start
+  # The Rust relay when the release carries it; otherwise satmux.py (an old binary would win)
+  if [ -f "$ROOT/satmux-relay" ]; then install -m 0755 "$ROOT/satmux-relay" /opt/satmux/satmux-relay
+  else rm -f /opt/satmux/satmux-relay; fi
   install -m 0644 "$HERE/satmux.service" /etc/systemd/system/satmux.service
   if [ ! -f /etc/default/satmux ]; then
     args="--host $bind"
@@ -203,7 +207,8 @@ cmd_remote() {
   local tmp="/tmp/satmux-deploy-$$"
   ssh "$target" "mkdir -p $tmp/deploy"
   scp -q "$ROOT/satmux.py" "$ROOT/VERSION" "$target:$tmp/"
-  scp -q "$HERE/ground-relay.sh" "$HERE/satmux.service" "$target:$tmp/deploy/"
+  scp -q "$HERE/ground-relay.sh" "$HERE/satmux.service" "$HERE/relay-start" "$target:$tmp/deploy/"
+  if [ -f "$ROOT/satmux-relay" ]; then scp -q "$ROOT/satmux-relay" "$target:$tmp/"; fi
   local host="${target#*@}"
   # shellcheck disable=SC2029
   ssh "$target" "sudo bash $tmp/deploy/ground-relay.sh install --host $host $*; rm -rf $tmp"

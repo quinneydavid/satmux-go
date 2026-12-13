@@ -19,7 +19,8 @@ case "$cmd" in
       server_ip="$(cat "$STATE_FILE")"
     fi
 
-    bypass=(127.0.0.1 localhost "*.local" 169.254/16 172.19.248.0/23 10.0.0.0/8)
+    # local and private networks never go through the proxy
+    bypass=(127.0.0.1 localhost "*.local" 169.254/16 10.0.0.0/8 172.16.0.0/12 192.168.0.0/16)
     if [ -n "$server_ip" ]; then
       bypass+=("$server_ip")
     fi

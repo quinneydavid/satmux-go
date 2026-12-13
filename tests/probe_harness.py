@@ -88,7 +88,10 @@ def main():
     pin = satmux.cert_pin_from_pem(cert)
     psk = os.urandom(32).hex()
     relay_port, health, term_port, echo_port = free_port(), free_port(), free_port(), free_port()
-    relay = subprocess.Popen([sys.executable, os.path.join(os.path.dirname(HERE), "satmux.py"), "server",
+    # SATMUX_RELAY=path/to/satmux-relay runs the probe against the Rust relay
+    relay_cmd = [os.environ["SATMUX_RELAY"]] if os.environ.get("SATMUX_RELAY") else \
+        [sys.executable, os.path.join(os.path.dirname(HERE), "satmux.py")]
+    relay = subprocess.Popen([*relay_cmd, "server",
                               "--host", "127.0.0.1", "--port", str(relay_port), "--psk-hex", psk,
                               "--cert", cert, "--key", key, "--health-port", str(health),
                               "--allow-cidr", "127.0.0.0/8", "--tun", "--tun-backend", "loopback", "--geoip-url", ""])

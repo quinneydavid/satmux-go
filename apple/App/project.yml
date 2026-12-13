@@ -29,13 +29,21 @@ targets:
       - path: Shared
       - path: iOS
         excludes: ["*.plist", "*.entitlements"]
+      - path: WidgetShared
+      - path: Intents
       - path: Resources/iOS.xcassets
     dependencies:
       - target: SatmuxTunnel-iOS
+      - target: SatmuxWidget-iOS
       - package: SatmuxKit
         product: SatmuxProtocol
       - package: SatmuxKit
         product: SatmuxTunnelCore
+      # Rust core: scripts/build-rust-apple.sh; empty without it (Rust Engine hidden)
+      - package: SatmuxKit
+        product: SatmuxRust
+      - package: SatmuxKit
+        product: SatmuxSpeedTest
     settings:
       base:
         PRODUCT_NAME: Satmux
@@ -50,6 +58,7 @@ targets:
     platform: iOS
     sources:
       - path: Common
+      - path: WidgetShared
       - path: Tunnel
         excludes: ["*.plist", "*.entitlements"]
     dependencies:
@@ -57,6 +66,11 @@ targets:
         product: SatmuxProtocol
       - package: SatmuxKit
         product: SatmuxTunnelCore
+      # Rust core: scripts/build-rust-apple.sh; empty without it (Rust Engine hidden)
+      - package: SatmuxKit
+        product: SatmuxRust
+      - package: SatmuxKit
+        product: SatmuxSpeedTest
       # AmneziaWG (Go, static): scripts/build-awg.sh (build-apple.sh runs it)
       - framework: ../../build/awg/SatmuxAWG.xcframework
         embed: false
@@ -68,6 +82,24 @@ targets:
         CODE_SIGN_ENTITLEMENTS: Tunnel/Tunnel-iOS.entitlements
         OTHER_LDFLAGS: ["-lresolv"]   # the Go runtime's resolver (AmneziaWG)
         TARGETED_DEVICE_FAMILY: "1,2"
+  SatmuxWidget-iOS:
+    # Home Screen and Lock Screen widgets (iOS 17) and the Control Center control (iOS 18)
+    type: app-extension
+    platform: iOS
+    deploymentTarget: "17.0"
+    sources:
+      - path: Widget
+        excludes: ["*.plist", "*.entitlements"]
+      - path: WidgetShared
+      - path: Intents
+    settings:
+      base:
+        PRODUCT_NAME: SatmuxWidget
+        PRODUCT_BUNDLE_IDENTIFIER: $(SATMUX_BUNDLE_ID).widget
+        INFOPLIST_FILE: Widget/Info.plist
+        CODE_SIGN_ENTITLEMENTS: Widget/Widget.entitlements
+        TARGETED_DEVICE_FAMILY: "1,2"
+        SWIFT_ACTIVE_COMPILATION_CONDITIONS: "$(inherited) SATMUX_WIDGET"
   Satmux-macOS:
     type: application
     platform: macOS
@@ -76,6 +108,7 @@ targets:
       - path: Shared
       - path: macOS
         excludes: ["*.plist", "*.entitlements"]
+      - path: WidgetShared
       - path: Resources/macOS.xcassets
     dependencies:
       - target: SatmuxTunnel-macOS
@@ -83,6 +116,11 @@ targets:
         product: SatmuxProtocol
       - package: SatmuxKit
         product: SatmuxTunnelCore
+      # Rust core: scripts/build-rust-apple.sh; empty without it (Rust Engine hidden)
+      - package: SatmuxKit
+        product: SatmuxRust
+      - package: SatmuxKit
+        product: SatmuxSpeedTest
     settings:
       base:
         PRODUCT_NAME: Satmux
@@ -96,6 +134,7 @@ targets:
     platform: macOS
     sources:
       - path: Common
+      - path: WidgetShared
       - path: Tunnel
         excludes: ["*.plist", "*.entitlements"]
     dependencies:
@@ -103,6 +142,11 @@ targets:
         product: SatmuxProtocol
       - package: SatmuxKit
         product: SatmuxTunnelCore
+      # Rust core: scripts/build-rust-apple.sh; empty without it (Rust Engine hidden)
+      - package: SatmuxKit
+        product: SatmuxRust
+      - package: SatmuxKit
+        product: SatmuxSpeedTest
       # AmneziaWG (Go, static): scripts/build-awg.sh (build-apple.sh runs it)
       - framework: ../../build/awg/SatmuxAWG.xcframework
         embed: false

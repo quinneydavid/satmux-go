@@ -61,6 +61,7 @@ private struct RootView: View {
         case "diagnostics": return [.diagnostics]
         case "statistics": return [.diagnostics, .statistics]
         case "autoconnect": return [.autoConnect]
+        case "speedtest": return [.speedTest]
         default: return []
         }
     }

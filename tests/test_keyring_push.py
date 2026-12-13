@@ -113,7 +113,7 @@ def test_bad_pushes_get_the_decoy_and_change_nothing(admin, tmp_path):
 
 def test_pushes_from_outside_the_admin_network_are_never_considered(admin):
     make, priv, old, d = admin
-    relay = make(admin_from="10.99.0.0/16")
+    relay = make(admin_from="192.0.2.0/24")
     doc = sign(priv, {"relay": "home.example", "serial": 1, "issued": int(time.time()),
                       "keyring": f"evil {'ab' * 32}\n"}, d)
     assert post(relay.port, json.dumps(doc).encode()).startswith("HTTP/1.1 404")
@@ -142,8 +142,9 @@ def test_satmuxctl_asking_for_json_gets_where_clients_exit(admin):
     assert set(report) == {"relay", "exits", "health", "wants"} and report["wants"] == []
     h = report["health"]
     assert h["version"] == satmux.__version__ and h["counters"]["handshakes_ok"] >= 1 and "tun" not in h
-    assert report["exits"] and set(report["exits"][0]) == {"last_seen", "carriers", "ground_ms", "city", "country",
-                                                          "org", "loc"}
+    assert report["exits"] and set(report["exits"][0]) == {"last_seen", "carriers", "ground_ms", "net", "city",
+                                                          "country", "org", "loc"}
+    assert report["exits"][0]["net"] == "127.0.0.0/24", "the exit's network, for Starlink's list"
     assert b"127.0.0.1" not in body, "no addresses in the report"
     bad = sign(priv, {"relay": "home.example", "serial": 5, "issued": int(time.time()), "keyring": "x"}, d)
     assert post(relay.port, json.dumps(bad).encode(), accept="application/json").endswith("404 Not Found")

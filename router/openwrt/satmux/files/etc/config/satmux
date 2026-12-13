@@ -1,22 +1,35 @@
-# satmux on a travel router (OpenWrt / GL.iNet). Edit with uci or on the router page.
+# satmux on a travel router (OpenWrt / GL.iNet). Changed by the router page; uci works too.
 config satmux 'main'
-	# off | satmux (planes: satmux, TCP in stream mode) | stealth (AmneziaWG only; the side switch)
+	# off | satmux (TCP in stream mode) | stealth (AmneziaWG only; the side switch)
 	option mode 'satmux'
+	# 1 until first setup finishes (4); the page shows setup until then
+	option setup_step '1'
 	# the satmux:// profile of this router (one device on the satmux page); secret: file mode 600
 	option profile_file '/etc/satmux/profile'
-	# Wi-Fi/Ethernet uplinks to bond: the cabin seats (built-in radio, USB adapter) and the WAN port
+	# uplinks satmux may use: Wi-Fi (the network the router joins), USB Wi-Fi, the phone or modem, the WAN port
 	list uplink 'wwan'
+	# a USB Wi-Fi adapter on another network (a second Wi-Fi uplink at once)
 	list uplink 'wwan2'
+	list uplink 'tethering'
 	list uplink 'wan'
 	option carriers '12'
+	# auto: the Rust client when installed (package satmux-client), else Python | python
+	option client 'auto'
 	option transparent_port '18082'
+	# Accelerate VPN: LAN UDP (company VPNs, calls) through satmux too, on a TUN device (Rust client
+	# only), and GlobalProtect's UDP 4501 refused so it uses TLS
+	option vpn '1'
+	# 0: the router's own Wi-Fi networks are off (Ethernet only)
+	option wifi '1'
+	option use_phone '1'
+	option join_known '1'
+	option auto_update '1'
+	# 0: no home connection on this router (no -home network)
+	option home_exit '1'
 
-# LAN networks whose TCP goes through satmux (the "satmux" and "satmux-home" Wi-Fi, the LAN port).
-# A "direct" network is simply not listed here.
-config lan 'satmux'
-	option network 'lan'
-	option home '0'
-
+# networks whose TCP goes through satmux: the main network (satmux-XXXX, the LAN port) and
+# satmux-XXXX-home (uci name "shared", created at setup with option exit 'home': its own client on the
+# profile's own relay)
 config lan 'home'
-	option network 'home'
+	option network 'lan'
 	option home '1'

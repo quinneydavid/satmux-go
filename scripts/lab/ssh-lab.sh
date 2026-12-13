@@ -30,16 +30,24 @@ RUN apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq 
     python3 openssl iptables iproute2 procps curl ca-certificates openssh-client openssh-server git \
     netcat-openbsd wireguard-tools >/dev/null
 DOCKER
-docker network inspect satlab >/dev/null 2>&1 || docker network create --subnet 172.30.0.0/24 satlab >/dev/null
-docker network inspect satfiber >/dev/null 2>&1 || docker network create --subnet 172.31.0.0/24 satfiber >/dev/null
+# a lab network with this subnet (made again if an older run left it with another)
+labnet() {
+  local cur
+  cur=$(docker network inspect -f '{{range .IPAM.Config}}{{.Subnet}}{{end}}' "$1" 2>/dev/null || true)
+  [ "$cur" = "$2" ] && return 0
+  [ -z "$cur" ] || docker network rm "$1" >/dev/null
+  docker network create ${3:-} --subnet "$2" "$1" >/dev/null
+}
+labnet satlab 198.51.100.0/25
+labnet satfiber 203.0.113.0/24
 for n in ground plane home origin; do docker stop -t 1 "satlab-$n" >/dev/null 2>&1 || true; done
 run() { docker run -d --rm --name "satlab-$1" --hostname "$1" --network "$3" --ip "$2" --cap-add NET_ADMIN \
           --device /dev/net/tun --sysctl net.ipv4.ip_forward=1 --sysctl net.ipv4.tcp_slow_start_after_idle=0 \
           -v "$PWD:/src:ro" satmux-sshlab sleep infinity >/dev/null; }
-run ground 172.30.0.10 satlab
-docker network connect --ip 172.31.0.2 satfiber satlab-ground
-run plane 172.30.0.20 satlab
-run home 172.31.0.20 satfiber
+run ground 198.51.100.10 satlab
+docker network connect --ip 203.0.113.2 satfiber satlab-ground
+run plane 198.51.100.20 satlab
+run home 203.0.113.20 satfiber
 [ "$KEEP" = 1 ] || trap 'docker stop -t 1 satlab-ground satlab-plane satlab-home >/dev/null 2>&1 || true' EXIT
 G() { docker exec satlab-ground bash -c "$1"; }
 P() { docker exec satlab-plane bash -c "$1"; }
@@ -54,17 +62,17 @@ H "useradd -m dev && install -d -m 700 -o dev /home/dev/.ssh && echo '$PLANE_SSH
    su dev -c 'git init -q --bare /home/dev/repo.git && git init -q /tmp/w && cd /tmp/w && git config user.email l@b && git config user.name lab
      for i in \$(seq $REPO_MB); do head -c 1M /dev/urandom > f\$i; done && git add . && git commit -qm data && git push -q /home/dev/repo.git HEAD:main'
    head -c 10M /dev/urandom > /home/dev/blob && chown dev /home/dev/blob
-   ip route add 172.30.0.0/24 via 172.31.0.2
-   ip link add wg0 type wireguard && wg set wg0 listen-port 51820 private-key /wg.key peer '$PLANE_WG' allowed-ips 10.99.0.2/32
-   ip addr add 10.99.0.1/24 dev wg0 && ip link set wg0 mtu 1280 up"
+   ip route add 198.51.100.0/25 via 203.0.113.2
+   ip link add wg0 type wireguard && wg set wg0 listen-port 51820 private-key /wg.key peer '$PLANE_WG' allowed-ips 192.0.2.2/32
+   ip addr add 192.0.2.1/24 dev wg0 && ip link set wg0 mtu 1280 up"
 # ground: the relay (tuned as a real one) and the satellite side of the link
-G "python3 /src/satmux.py keygen --state-dir /st --name lab --host 172.30.0.10 >/st.out 2>&1
+G "python3 /src/satmux.py keygen --state-dir /st --name lab --host 198.51.100.10 >/st.out 2>&1
    (python3 /src/satmux.py server --state-dir /st --keyring /st/keyring.txt --health-port 8445 --tun --allow-private \
       --geoip-url '' --no-ground-probe >/relay.log 2>&1 &)
-   ip route change 172.30.0.0/24 dev eth0 proto kernel scope link src 172.30.0.10 initcwnd 64 initrwnd 64
+   ip route change 198.51.100.0/25 dev eth0 proto kernel scope link src 198.51.100.10 initcwnd 64 initrwnd 64
    tc qdisc add dev eth0 root netem delay ${HALF}ms 10ms loss ${LOSS}% rate ${DOWN}"
-P "ip route add 172.31.0.0/24 via 172.30.0.10
-   printf 'Host gw\n  HostName 172.31.0.20\n  ProxyCommand nc -X 5 -x 127.0.0.1:1080 %%h %%p\nHost *\n  StrictHostKeyChecking no\n  UserKnownHostsFile /dev/null\n  LogLevel ERROR\n  User dev\n' > /root/.ssh/config
+P "ip route add 203.0.113.0/24 via 198.51.100.10
+   printf 'Host gw\n  HostName 203.0.113.20\n  ProxyCommand nc -X 5 -x 127.0.0.1:1080 %%h %%p\nHost *\n  StrictHostKeyChecking no\n  UserKnownHostsFile /dev/null\n  LogLevel ERROR\n  User dev\n' > /root/.ssh/config
    tc qdisc add dev eth0 root netem delay ${HALF}ms 10ms loss ${LOSS}% rate ${UP}"
 sleep 3
 PROFILE="$(G "grep -o 'satmux://[^ ]*' /st.out | head -1")"
@@ -97,15 +105,15 @@ PY
 
 for m in $MODES; do
   case "$m" in
-    direct) bench direct 172.31.0.20 "" ;;
+    direct) bench direct 203.0.113.20 "" ;;
     awg)
-      P "(cd /src && python3 scripts/lab/tun_client.py --host 172.30.0.10 --psk-hex $PSK --pin $PIN \
-          --carriers $CARRIERS --route 172.31.0.20/32 >/tun.log 2>&1 &)"
+      P "(cd /src && python3 scripts/lab/tun_client.py --host 198.51.100.10 --psk-hex $PSK --pin $PIN \
+          --carriers $CARRIERS --route 203.0.113.20/32 >/tun.log 2>&1 &)"
       for _ in $(seq 60); do P "grep -q 'tun-client:' /tun.log" && break; sleep 1; done
-      P "ip link add wg0 type wireguard && wg set wg0 private-key /wg.key peer '$HOME_WG' allowed-ips 10.99.0.1/32 \
-           endpoint 172.31.0.20:51820 persistent-keepalive 25 && ip addr add 10.99.0.2/24 dev wg0 && ip link set wg0 mtu 1280 up"
-      bench awg 10.99.0.1 ""
-      P "ip link del wg0; pkill -f '[t]un_client.py' || true; ip route add 172.31.0.0/24 via 172.30.0.10 2>/dev/null || true" ;;
+      P "ip link add wg0 type wireguard && wg set wg0 private-key /wg.key peer '$HOME_WG' allowed-ips 192.0.2.1/32 \
+           endpoint 203.0.113.20:51820 persistent-keepalive 25 && ip addr add 192.0.2.2/24 dev wg0 && ip link set wg0 mtu 1280 up"
+      bench awg 192.0.2.1 ""
+      P "ip link del wg0; pkill -f '[t]un_client.py' || true; ip route add 203.0.113.0/24 via 198.51.100.10 2>/dev/null || true" ;;
     gateway)
       P "(cd /src && python3 satmux.py client --profile '$PROFILE' --carriers $CARRIERS --socks-port 1080 \
           --http-port 18080 --fast-port 18081 --gh-sock '' >/client.log 2>&1 &)"

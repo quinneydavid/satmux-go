@@ -180,14 +180,16 @@ public struct TunnelConfig: Codable, Equatable {
     public var error: String?
     /// The relay's stats page, reachable through the tunnel (absent when the relay does not serve it).
     public var statsURL: String?
+    /// The device's public address as the relay sees it (on Starlink it moves with the PoP).
+    public var exit: String?
 
     enum CodingKeys: String, CodingKey {
-        case ipv4, prefix, gateway, dns, mtu, error
+        case ipv4, prefix, gateway, dns, mtu, error, exit
         case statsURL = "stats_url"
     }
 
     public init(ipv4: String?, prefix: Int?, gateway: String?, dns: [String]?, mtu: Int?, error: String? = nil,
-                statsURL: String? = nil) {
+                statsURL: String? = nil, exit: String? = nil) {
         self.ipv4 = ipv4
         self.prefix = prefix
         self.gateway = gateway
@@ -195,6 +197,7 @@ public struct TunnelConfig: Codable, Equatable {
         self.mtu = mtu
         self.error = error
         self.statsURL = statsURL
+        self.exit = exit
     }
 }
 

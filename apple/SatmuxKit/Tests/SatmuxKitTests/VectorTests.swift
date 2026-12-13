@@ -211,7 +211,7 @@ final class VectorTests: XCTestCase {
             XCTAssertEqual(PacketTools.flowHash(packet), packetVector.flowHash)
             XCTAssertEqual(PacketTools.checksum(Array(packet.prefix(20))), 0)
         }
-        let ping = PacketTools.icmpEcho(source: [10, 77, 0, 2], destination: [8, 8, 8, 8], ident: 7, sequence: 9,
+        let ping = PacketTools.icmpEcho(source: [192, 0, 2, 2], destination: [8, 8, 8, 8], ident: 7, sequence: 9,
                                         payload: Array("vector".utf8))
         XCTAssertEqual(ping, hex(vec.packets[0].hex))
         XCTAssertNil(IPv4Header(Data([0x60] + [UInt8](repeating: 0, count: 39))))
@@ -261,9 +261,9 @@ final class VectorTests: XCTestCase {
 
     func testTunnelConfigDecodes() throws {
         let vec = try Self.loadVectors()
-        XCTAssertEqual(vec.tunConfig.ipv4, "10.77.0.2")
+        XCTAssertEqual(vec.tunConfig.ipv4, "192.0.2.2")
         XCTAssertEqual(vec.tunConfig.dns ?? [], ["1.1.1.1", "9.9.9.9"])
-        XCTAssertEqual(vec.tunConfig.statsURL, "http://10.77.0.1:8445/")
+        XCTAssertEqual(vec.tunConfig.statsURL, "http://192.0.2.1:8445/")
         let refused = try JSONDecoder().decode(TunnelConfig.self, from: Data(#"{"error":"packet mode is not enabled"}"#.utf8))
         XCTAssertNotNil(refused.error)
         XCTAssertNil(refused.ipv4)

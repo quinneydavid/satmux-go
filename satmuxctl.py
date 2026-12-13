@@ -55,6 +55,8 @@ import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
+import starlink
+
 VERSION = (Path(__file__).with_name("VERSION").read_text().strip()
            if Path(__file__).with_name("VERSION").exists() else "dev")
 CF_API = "https://api.cloudflare.com/client/v4"
@@ -239,9 +241,10 @@ BUILTIN_REGIONS = [
     ("sgp", "Singapore", "SG", "Asia"), ("sjc", "Silicon Valley", "US", "North America"),
     ("sto", "Stockholm", "SE", "Europe"), ("syd", "Sydney", "AU", "Australia"), ("tlv", "Tel Aviv", "IL", "Asia"),
     ("waw", "Warsaw", "PL", "Europe"), ("yto", "Toronto", "CA", "North America")]
-# The regions offered when nothing has been chosen yet: Amsterdam, London, Frankfurt, New York, Dallas,
-# Los Angeles, Honolulu, Tokyo, Sydney, Mumbai (near where satellite Wi-Fi reaches the internet).
-DEFAULT_REGIONS = ["nl", "gb", "de", "us", "dfw", "usw", "hnl", "jp", "au", "in"]
+# The regions offered when nothing has been chosen yet, where most in-flight Wi-Fi reaches the
+# internet: New Jersey, Frankfurt, Los Angeles, Singapore, Tokyo, Sydney, Dallas, London.
+# None in India (VPN providers there must keep user logs); none in the Middle East for now.
+DEFAULT_REGIONS = ["us", "de", "usw", "sg", "jp", "au", "dfw", "gb"]
 # key -> Vultr id, key -> (lat, lon), key -> description. Filled from the catalogue (built in first).
 REGIONS: dict = {}
 REGION_LOC: dict = {}
@@ -442,7 +445,7 @@ class CloudRelays:
                 out[region] = inst
         return out
 
-    def _userdata(self, region: str) -> str:
+    def _userdata(self, region: str, rust: bool = True) -> str:
         relay_userdata = load_userdata_module()
         if region not in self.bundles and self.authority is not None:
             self.bundles[region] = self.authority.region_bundle(region)
@@ -456,7 +459,7 @@ class CloudRelays:
                 args.admin_pubkey_pem, args.admin_from = self.authority.public_key_pem(), self.admin_from()
             except Exception as e:   # no address known: the region still works, it just is not watched
                 log.warning("cloud relay %s: keyring pushes off (%s)", region, e)
-        tar, commit, version = relay_userdata.release_from_dir(self.release_dir)
+        tar, commit, version = relay_userdata.release_from_dir(self.release_dir, rust=rust)
         return relay_userdata.render(args, tar, commit, version, bundle)
 
     def up(self, region: str, hours: float = 12) -> dict:
@@ -478,12 +481,22 @@ class CloudRelays:
             if len(running) >= self.max_relays:
                 raise CloudError(f"{len(running)} cloud relays already run (limit {self.max_relays}): "
                                  f"stop one first ({', '.join(sorted(running))})")
-            user_data = self.userdata(region)
-            inst = self.vultr.create(region=REGIONS[region], plan=self.plan, os_id=self.vultr.os_id(),
-                                     label=f"satmux-{region}", hostname=f"satmux-{region}", tags=tags,
-                                     user_data=base64.b64encode(user_data.encode()).decode(),
-                                     backups="disabled", enable_ipv6=False,
-                                     firewall_group_id=self.vultr.firewall_group())
+            def create(user_data: str) -> dict:
+                return self.vultr.create(region=REGIONS[region], plan=self.plan, os_id=self.vultr.os_id(),
+                                         label=f"satmux-{region}", hostname=f"satmux-{region}", tags=tags,
+                                         user_data=base64.b64encode(user_data.encode()).decode(),
+                                         backups="disabled", enable_ipv6=False,
+                                         firewall_group_id=self.vultr.firewall_group())
+            try:
+                inst = create(self.userdata(region))
+            except CloudError as e:
+                # The Rust relay makes the startup file about 2 MB: if Vultr refuses that, the region
+                # starts with satmux.py instead
+                if self.userdata != self._userdata or "HTTP 4" not in str(e):
+                    raise
+                log.warning("cloud relay %s: Vultr refused the release with the Rust relay (%s); using satmux.py",
+                            region, e)
+                inst = create(self._userdata(region, rust=False))
             log.info("cloud relay %s: instance %s created in %s, expires %s", region, inst["id"], REGIONS[region],
                      time.strftime("%Y-%m-%d %H:%M", time.gmtime(expires)))
         ip = inst.get("main_ip", "0.0.0.0")
@@ -542,44 +555,77 @@ class AutoRegions:
     region is at least `saving_km` closer to it than home, that region is started for `hours` (and
     extended while the exit stays active). The app already moves to the faster relay by itself; the
     region ends `hours` after the exit was last seen, through the usual expiry and reaper. The limits of
-    CloudRelays (relays at once, hours each) apply to these starts too."""
+    CloudRelays (relays at once, hours each) apply to these starts too.
+
+    With Starlink's geofeed (`starlink`), an exit in Starlink's ranges is placed at its point of
+    presence (the city the feed names, at that city's coordinates) instead of the IP-location guess.
+    The PoP changes a few times per flight; the newest one comes first, so its region starts as soon
+    as the relay reports it, and the region of the PoP left behind ends by itself."""
 
     def __init__(self, cloud: "CloudRelays", regions, hours: float = 3, saving_km: float = 2000,
-                 active_s: int = 900, home_loc=None, clock=time.time):
+                 active_s: int = 900, home_loc=None, clock=time.time, starlink: "starlink.StarlinkFeed | None" = None):
         self.cloud, self.regions = cloud, [r for r in regions if r in REGION_LOC]
         self.hours, self.saving_km, self.active_s, self.home_loc, self.clock = hours, saving_km, active_s, home_loc, clock
+        self.starlink = starlink
+        self.pop: str | None = None   # the Starlink PoP of the newest exit, "City, CC"
         self.events: list[dict] = []   # newest last, for the page
         self._said: dict = {}
         self.suppress: dict = {}   # region -> until: stopped for being unused, do not start it again yet
+
+    def place(self, ex: dict) -> tuple:
+        """(loc, "City, CC", on Starlink) for an exit: Starlink's PoP when the feed knows its network."""
+        hit = self.starlink.lookup(ex["net"]) if self.starlink is not None and ex.get("net") else None
+        src = hit or ex
+        where = ", ".join(x for x in (src.get("city"), src.get("country")) if x) or "unknown place"
+        loc = (hit or {}).get("loc") or ex.get("loc")
+        return (loc if isinstance(loc, list) and len(loc) == 2 else None), where, hit is not None
+
+    def active(self, report: dict) -> list:
+        """Exits seen in the last `active_s`, newest first, as (exit, loc, where, on Starlink)."""
+        now = self.clock()
+        exits = sorted(report.get("exits") or [], key=lambda e: e.get("last_seen") or 0, reverse=True)
+        return [(ex, *self.place(ex)) for ex in exits if now - (ex.get("last_seen") or 0) <= self.active_s]
 
     def wanted(self, report: dict) -> list[dict]:
         """Regions to run for this report, most recently active exit first."""
         home = (report.get("relay") or {}).get("loc") or self.home_loc
         if not home or not self.regions:
             return []
-        now, out, seen = self.clock(), [], set()
-        exits = sorted(report.get("exits") or [], key=lambda e: e.get("last_seen") or 0, reverse=True)
-        for ex in exits:
-            loc = ex.get("loc")
-            if not (isinstance(loc, list) and len(loc) == 2) or now - (ex.get("last_seen") or 0) > self.active_s:
+        out, seen = [], set()
+        for ex, loc, where, on_starlink in self.active(report):
+            if loc is None:
                 continue
             region = min(self.regions, key=lambda r: great_circle_km(REGION_LOC[r], loc))
             saving = great_circle_km(home, loc) - great_circle_km(REGION_LOC[region], loc)
             if saving >= self.saving_km and region not in seen:
                 seen.add(region)
-                where = ", ".join(x for x in (ex.get("city"), ex.get("country")) if x) or "unknown place"
-                out.append({"region": region, "exit": where, "org": ex.get("org"), "saving_km": round(saving)})
+                out.append({"region": region, "exit": where + (" (Starlink)" if on_starlink else ""),
+                            "org": ex.get("org"), "saving_km": round(saving)})
         return out
+
+    def pop_moved(self, report: dict) -> str | None:
+        """'Starlink moved from A to B' when the newest exit is at another Starlink PoP than before."""
+        newest = self.active(report)[:1]
+        if not newest or not newest[0][3]:
+            return None
+        pop, before = newest[0][2], self.pop
+        self.pop = pop
+        return f"Starlink moved from {before} to {pop}" if before and before != pop else None
 
     def consider(self, report: dict | None) -> list[str]:
         """Starts or extends what the report calls for; returns what it did, for the log."""
         if not report:
             return []
+        done = []
+        moved = self.pop_moved(report)
+        if moved:
+            self.events = (self.events + [{"t": int(self.clock()), "region": None, "what": "moved", "exit": self.pop,
+                                           "org": None, "msg": moved}])[-20:]
+            done.append(moved)
         wanted = self.wanted(report)
         if not wanted:
-            return []
+            return done
         running = {r["region"]: r for r in self.cloud.status()}
-        done = []
         for w in wanted:
             region, now = w["region"], self.clock()
             if self.suppress.get(region, 0) > now and region not in running:
@@ -603,9 +649,9 @@ class AutoRegions:
 
 
 class RegionControl:
-    """Regions on request. Devices ask the home relay (through their tunnel) to start a region or to
-    change which regions are offered; the relay hands those wishes back with its push answer, and this
-    acts on them for devices allowed to (Authority.may_start). Running regions get keyring pushes too:
+    """Regions start automatically (AutoRegions) or from the page; devices never pick one (the exit is
+    Automatic or Home). Wishes devices send through the home relay are ignored, except turning a region
+    off. Running regions get keyring pushes too:
     their answer says whether anyone is connected, and a region nobody used for `idle_s` is stopped,
     whoever started it, so an unused region costs nothing."""
 
@@ -619,6 +665,11 @@ class RegionControl:
         self.last_used: dict = {}   # region -> last push answer with a device connected
         self.carriers: dict = {}    # region -> carriers at the last push
         self.events: list = []      # newest last, for the page
+        self.last_ok: dict = {}     # region -> last push its relay answered (this VM)
+        self.fails: dict = {}       # region -> pushes missed in a row
+        self.replaced: dict = {}    # region -> times its VM was replaced (the last hour counts)
+        self.replacing: set = set()
+        self.failing: set = set()   # replaced too often: left alone and shown on the page
         self._pins: dict = {}
         self._running = (0.0, {})
         self.lock = threading.Lock()
@@ -643,14 +694,63 @@ class RegionControl:
                 log.warning("cloud relays not listed: %s", e)
         return cached
 
+    # A relay VM that stops answering pushes is replaced by a new one in the same region; a brake stops
+    # a VM that fails over and over (a bad image, a Vultr outage) from being replaced forever.
+    REPLACE_AFTER_S = 180     # missed pushes this long (and 3 in a row) after the last answer
+    BOOT_LIMIT_S = 600        # a new VM that never answered by then
+    REPLACE_MAX = 3           # per region per hour
+
+    def _should_replace(self, region: str, now: float) -> bool:
+        if region in self.replacing or self.fails.get(region, 0) < 3:
+            return False
+        ok = self.last_ok.get(region)
+        if not (ok is not None and now - ok >= self.REPLACE_AFTER_S
+                or ok is None and now - self.seen.get(region, now) >= self.BOOT_LIMIT_S):
+            return False
+        recent = [t for t in self.replaced.get(region, []) if now - t < 3600]
+        self.replaced[region] = recent
+        if len(recent) >= self.REPLACE_MAX:
+            if region not in self.failing:
+                self.failing.add(region)
+                self._event(region, f"not responding; replaced {len(recent)} times this hour, left off")
+                log.error("region %s keeps failing: not replaced again until an hour after the first", region)
+            return False
+        return True
+
+    def replace(self, region: str, now: float):
+        """A new VM for the region: the old one is destroyed, the new one gets the same name and pin."""
+        self.replacing.add(region)
+        self.replaced.setdefault(region, []).append(now)
+        self.starting[region] = now
+        for table in (self.seen, self.last_ok, self.fails, self.carriers):
+            table.pop(region, None)
+        self.ready.discard(region)
+
+        def swap():
+            try:
+                self.cloud.down(region)
+                self._running = (0.0, {})
+                self.cloud.up(region, self.cloud.max_hours)
+                self._event(region, "not responding; replaced")
+            except (CloudError, DNSError) as e:
+                self._event(region, f"not responding; not replaced ({e})")
+                self.starting.pop(region, None)
+            finally:
+                self.replacing.discard(region)
+                self._running = (0.0, self._running[1])
+        self.runner(swap)
+
     def state(self, region: str, running: dict) -> str:
+        if region in self.failing:
+            return "failing"
         if region in running:
             return "on" if region in self.ready else "starting"
         return "starting" if region in self.starting else "off"
 
     def doc(self) -> dict:
         """What devices see (signed, through the home relay): the offered regions with their state and
-        certificate pin, every region Vultr has (to choose from), and who may start regions."""
+        certificate pin, and each device's default (auto or home). No catalogue and no starters: a device
+        cannot choose or start a region."""
         running = self.running()
         offered = []
         for key in self.auth.regions:
@@ -662,33 +762,22 @@ class RegionControl:
                             # dialled directly by the app: a just-created DNS name can be cached as
                             # "does not exist" for a while on the device's network
                             "ip": (running.get(key) or {}).get("ip")})
-        catalog = [{k: info[k] for k in ("key", "city", "country", "continent")}
-                   for info in sorted(REGION_INFO.values(), key=lambda i: (i["continent"] or "", i["city"] or ""))]
-        starters = sorted(n for n in self.auth.devices() if self.auth.may_start(n))
         lists = {n: self.auth.device_regions(n) for n in self.auth.devices()}
         defaults = {n: self.auth.default_location(n) for n in self.auth.devices()}
-        return {"regions": offered, "catalog": catalog, "starters": starters, "idle_minutes": round(self.idle_s / 60),
-                "devices": lists, "defaults": defaults, "recommended": self.auth.recommended,
-                "max": self.auth.MAX_DEVICE_REGIONS}
+        return {"regions": offered, "catalog": [], "starters": [], "idle_minutes": round(self.idle_s / 60),
+                "devices": lists, "defaults": defaults, "recommended": self.auth.recommended, "max": 0}
 
     def wants(self, wants: list):
-        """Wishes from devices, as the home relay collected them."""
+        """Wishes from devices, as the home relay collected them (older apps and relays). Only "stop" is
+        honoured: a device may turn a region off, never start or choose one."""
         for w in wants[:20]:
             if not isinstance(w, dict):
                 continue
-            device, action = str(w.get("device", "")), w.get("action")
-            if not self.auth.may_start(device) or device not in self.auth.devices():
-                log.info("region request from %s ignored: not allowed", device or "?")
-                continue
-            if action == "start":
-                if str(w.get("region", "")) in self.auth.device_regions(device):
-                    self.start(str(w.get("region", "")), device)
-            elif action == "stop":
-                if str(w.get("region", "")) in self.auth.device_regions(device):
-                    self.stop(str(w.get("region", "")), device)
-            elif action == "choose" and isinstance(w.get("regions"), list):
-                chosen = self.auth.set_device_regions(device, w["regions"])
-                log.info("regions chosen by %s: %s", device, ",".join(chosen))
+            device, action, region = str(w.get("device", "")), w.get("action"), str(w.get("region", ""))
+            if action == "stop" and device in self.auth.devices() and region in self.auth.regions:
+                self.stop(region, device)
+            else:
+                log.info("region request from %s ignored: %s", device or "?", action)
 
     def start(self, region: str, by: str = "page"):
         with self.lock:
@@ -717,7 +806,8 @@ class RegionControl:
             return
         self.starting.pop(region, None)
         self.ready.discard(region)
-        for table in (self.seen, self.last_used, self.carriers, self._running[1]):
+        self.failing.discard(region)
+        for table in (self.seen, self.last_used, self.carriers, self.last_ok, self.fails, self._running[1]):
             table.pop(region, None)
 
     def tick(self):
@@ -731,6 +821,8 @@ class RegionControl:
                 if region not in self.ready:
                     self._event(region, "ready")
                 self.ready.add(region)
+                self.last_ok[region], self.fails[region] = now, 0
+                self.failing.discard(region)
                 self.starting.pop(region, None)
                 carriers = int(((report or {}).get("health") or {}).get("carriers") or 0)
                 self.carriers[region] = carriers
@@ -738,6 +830,10 @@ class RegionControl:
                     self.last_used[region] = now
             except CloudError:
                 self.ready.discard(region)   # still booting, or not reachable
+                self.fails[region] = self.fails.get(region, 0) + 1
+                if self._should_replace(region, now):
+                    self.replace(region, now)
+                    continue
             since = max(self.last_used.get(region, 0), self.seen[region], self.starting.get(region, 0))
             if now - since > self.idle_s:
                 try:
@@ -747,9 +843,10 @@ class RegionControl:
                         self.auto.suppress[region] = now + self.auto.hours * 3600
                 except (CloudError, DNSError) as e:
                     log.warning("region %s not stopped: %s", region, e)
-                for table in (self.seen, self.last_used, self.carriers, self._running[1]):
+                for table in (self.seen, self.last_used, self.carriers, self.last_ok, self.fails, self._running[1]):
                     table.pop(region, None)
                 self.ready.discard(region)
+                self.failing.discard(region)
         for region in list(self.ready - set(running)):
             self.ready.discard(region)
         for region, at in list(self.starting.items()):
@@ -764,6 +861,7 @@ ADMIN_LABEL = b"satmux/keyring/1\n"
 ADMIN_PATH = "/.well-known/satmux/keyring"
 REGIONS_LABEL = b"satmux/regions/1\n"
 DEVICE_RE = re.compile(r"^[A-Za-z0-9_.-]{1,40}$")
+DEVICE_KINDS = ("iphone", "android", "mac", "windows", "router")
 
 
 def relay_key(device_key: bytes, relay_name: str) -> bytes:
@@ -837,38 +935,23 @@ class Authority:
         return openssl("pkey", "-in", self.signing_key, "-pubout").decode()
 
     # --- regions
-    MAX_DEVICE_REGIONS = 10
-
     def device_regions(self, name: str) -> list:
-        """A device's own list (up to 10, chosen in its app or on the page); the recommended regions
-        (SATMUX_REGIONS, else DEFAULT_REGIONS) until it chooses. Only ones Vultr still lists."""
-        dev = self.devices().get(name, {})
-        chosen = dev.get("regions")
-        if chosen is None:
-            chosen = self.recommended
-        return [r for r in chosen if r in REGIONS][:self.MAX_DEVICE_REGIONS]
-
-    def set_device_regions(self, name: str, keys) -> list:
-        devs = self.devices()
-        if name not in devs:
-            raise CloudError(f"no device {name}")
-        keys = [k for k in dict.fromkeys(str(k) for k in keys) if k in REGIONS][:self.MAX_DEVICE_REGIONS]
-        devs[name]["regions"] = keys
-        self._save("devices.json", devs)
-        return keys
+        """The regions in every device's profile: the recommended ones, the same for all. Devices never
+        choose (no region picker: satmux is not a way to change country); a list stored by an older
+        version is ignored."""
+        return self.recommended
 
     def default_location(self, name: str) -> str:
-        """Where the device connects unless its user picks something else: "auto", "home" or a region
-        from its list. Set per device on the page; the app follows it until overridden there."""
+        """How the device exits: "auto" (nearest relay, regions started automatically) or "home"."""
         loc = self.devices().get(name, {}).get("default", "auto")
-        return loc if loc in ("auto", "home") or loc in self.device_regions(name) else "auto"
+        return loc if loc in ("auto", "home") else "auto"
 
     def set_default_location(self, name: str, loc: str) -> str:
         devs = self.devices()
         if name not in devs:
             raise CloudError(f"no device {name}")
-        if not (loc in ("auto", "home") or loc in self.device_regions(name)):
-            raise CloudError("default location: auto, home or a region in the device's list")
+        if loc not in ("auto", "home"):
+            raise CloudError("Choose Automatic or Home.")
         devs[name]["default"] = loc
         self._save("devices.json", devs)
         return loc
@@ -880,11 +963,8 @@ class Authority:
 
     @property
     def regions(self) -> list:
-        """Every region some device has in its list (what may run, and what automatic starts pick from)."""
-        out = []
-        for name in sorted(self.devices()):
-            out += [r for r in self.device_regions(name) if r not in out]
-        return out or self.recommended
+        """What may run, and what automatic starts pick from: the recommended regions."""
+        return self.recommended
 
     def region_name(self, region: str) -> str:
         return f"{region}.{self.base}"
@@ -911,26 +991,16 @@ class Authority:
         return json.dumps({"name": name, "pin": pem_pin(cert), "cert": cert, "key": key, "keyring": self.keyring_for(name)})
 
     # --- devices
-    def add_device(self, name: str):
+    def add_device(self, name: str, kind: str = ""):
         if not DEVICE_RE.match(name):
             raise CloudError("Device names can use letters, numbers, dots, dashes and underscores (no spaces), up to 40.")
         devs = self.devices()
         if name in devs:
             raise CloudError(f"device {name} exists (remove it first to issue a new key)")
-        devs[name] = {"key": os.urandom(32).hex(), "created": int(self.clock()), "may_start": True}
+        devs[name] = {"key": os.urandom(32).hex(), "created": int(self.clock())}
+        if kind in DEVICE_KINDS:   # only for the page: which set-up steps to show
+            devs[name]["kind"] = kind
         self._save("devices.json", devs)
-
-    def may_start(self, name: str) -> bool:
-        """Whether the device may start regions and change the list (on unless turned off)."""
-        return bool(self.devices().get(name, {}).get("may_start", True))
-
-    def set_may_start(self, name: str, on: bool) -> bool:
-        devs = self.devices()
-        if name not in devs:
-            return False
-        devs[name]["may_start"] = bool(on)
-        self._save("devices.json", devs)
-        return True
 
     def remove_device(self, name: str) -> bool:
         devs = self.devices()
@@ -947,7 +1017,6 @@ class Authority:
         if not home.get("pin"):
             raise CloudError("the home relay's pin is not known yet (no keyring push has reached it)")
         port, *alt = CARRIER_PORTS
-        # this device's own regions (up to 10): the QR code stays small however many regions others use
         relays = [(self.region_name(r), port, pem_pin(self.region_cert(r)[0])) for r in self.device_regions(name)]
         return profile_uri(self.base, port, dev["key"], home["pin"], name, alt_ports=alt, relays=relays)
 
@@ -1116,11 +1185,9 @@ class Console:
                     "state": self.control.state(r, running) if self.control else ("on" if r in running else "off"),
                     "carriers": self.control.carriers.get(r) if self.control else None}
                    for r in self.auth.regions]
-        return {"devices": [{"name": n, "created": d["created"], "may_start": d.get("may_start", True),
-                             "regions": self.auth.device_regions(n), "default": self.auth.default_location(n)}
+        return {"devices": [{"name": n, "created": d["created"], "default": self.auth.default_location(n),
+                             "kind": d.get("kind", "")}
                             for n, d in sorted(self.auth.devices().items())],
-                "recommended": self.auth.recommended,
-                "catalog": sorted(REGION_INFO.values(), key=lambda i: (i["continent"] or "", i["city"] or "")),
                 "region_events": (self.control.events[-5:][::-1] if self.control else []),
                 "home": {"name": self.auth.base, "last_push": self.auth.last_push, "error": self.auth.last_error,
                          "admin_pubkey": self.auth.public_key_pem()},
@@ -1154,7 +1221,7 @@ class Console:
                     threading.Timer(1.0, lambda: os._exit(0)).start()
                 return 200, {"changed": changed, "restarting": bool(changed)}
             if method == "POST" and parts == ["api", "devices"]:
-                self.auth.add_device(str(body.get("name", "")))
+                self.auth.add_device(str(body.get("name", "")), str(body.get("kind", "")))
                 return 200, {"push": push_quietly(self.auth)}
             if len(parts) == 4 and parts[:2] == ["api", "devices"]:
                 name = parts[2]
@@ -1165,18 +1232,12 @@ class Console:
                     if not self.auth.remove_device(name):
                         return 404, {"error": f"no device {name}"}
                     return 200, {"push": push_quietly(self.auth)}
-                if method == "POST" and parts[3] == "may-start":
-                    if not self.auth.set_may_start(name, bool(body.get("on"))):
-                        return 404, {"error": f"no device {name}"}
-                    return 200, {"may_start": bool(body.get("on"))}
-                if method == "POST" and parts[3] == "regions":
-                    return 200, {"regions": self.auth.set_device_regions(name, body.get("regions") or [])}
                 if method == "POST" and parts[3] == "default":
                     return 200, {"default": self.auth.set_default_location(name, str(body.get("location", "")))}
             if len(parts) == 4 and parts[:2] == ["api", "regions"] and method == "POST" and self.cloud:
                 region = parts[2]
                 if region not in self.auth.regions:
-                    return 404, {"error": f"region {region} is not offered (choose it first)"}
+                    return 404, {"error": f"region {region} is not offered"}
                 if parts[3] == "up":
                     if self.control is not None:   # in the background; the page shows "starting"
                         self.control.start(region, "page")
@@ -1332,7 +1393,7 @@ def save_settings(changes: dict) -> list:
         if kind.get("bool"):
             value = "on" if value.lower() in ("1", "on", "yes", "true") else "off"
         if key == "SATMUX_HOME_RELAY" and value and not re.fullmatch(r"[A-Za-z0-9.\-]+:\d{1,5}", value):
-            raise CloudError("home relay: host:port, e.g. 192.168.1.20:8444")
+            raise CloudError("home relay: host:port, e.g. 192.0.2.20:8444")
         if key in ("SATMUX_DNS_ZONE", "SATMUX_DNS_NAME") and value and not re.fullmatch(r"[A-Za-z0-9.\-]+", value):
             raise CloudError(f"{key}: a domain name")
         if os.environ.get(key, "") != value:
@@ -1388,8 +1449,13 @@ def make_auto(cloud: "CloudRelays", authority: "Authority") -> "AutoRegions":
         except ValueError:
             raise SystemExit("SATMUX_HOME_LOC: latitude,longitude, e.g. 1.35,103.82") from None
     hours = min(float(os.environ.get("SATMUX_AUTO_HOURS", 3)), cloud.max_hours)
+    feed = None
+    if os.environ.get("SATMUX_STARLINK_FEED", starlink.FEED_URL):   # '' turns Starlink's list off
+        feed = starlink.StarlinkFeed(os.environ.get("SATMUX_STARLINK_FEED", starlink.FEED_URL),
+                                     os.path.join(authority.dir, "starlink-geofeed.csv"))
     return AutoRegions(cloud, authority.regions, hours=hours,
-                       saving_km=float(os.environ.get("SATMUX_AUTO_SAVING_KM", 2000)), home_loc=home_loc)
+                       saving_km=float(os.environ.get("SATMUX_AUTO_SAVING_KM", 2000)), home_loc=home_loc,
+                       starlink=feed)
 
 
 def make_dns() -> "Cloudflare":
@@ -1606,8 +1672,9 @@ def cmd_ddns(args) -> int:
     def catalog_loop():   # refresh() itself fetches at most once a day
         while not stop.is_set():
             catalog.refresh()
+            if auto is not None and auto.starlink is not None and auto.starlink.refresh():
+                log.info("starlink geofeed: %d ranges", len(auto.starlink))
             stop.wait(3600)
-    threading.Thread(target=catalog_loop, daemon=True).start()
     if os.environ.get("VULTR_API_KEY"):
         cloud = make_cloud(cf, authority)
 
@@ -1622,6 +1689,7 @@ def cmd_ddns(args) -> int:
             auto = make_auto(cloud, authority)
             log.info("auto regions on: start the nearest of %s when traffic exits %g km or more closer to it "
                      "than to home, for %g h", ",".join(auto.regions), auto.saving_km, auto.hours)
+    threading.Thread(target=catalog_loop, daemon=True).start()
     if cloud and authority:
         control = RegionControl(authority, cloud, idle_s=60 * float(os.environ.get("SATMUX_IDLE_MINUTES", 15)), auto=auto)
         log.info("regions on request: offered %s; a region stops %g minutes after its last device leaves",

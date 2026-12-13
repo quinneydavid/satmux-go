@@ -1,0 +1,50 @@
+# Apple builds on the Mac mini (self-hosted runner labelled `satmux-mac`, repository variable
+# SATMUX_MAC_RUNNER). Without it, nothing runs.
+#   - every PR touching the apps: unsigned compile check (scripts/build-apple.sh --check)
+#   - a v* tag or the "Run workflow" button: signed archives uploaded to TestFlight (Mac mini only)
+# Not secret, set as repository variables: SATMUX_TEAM_ID, SATMUX_BUNDLE_ID.
+# Secret, kept in the runner's own environment on the Mac (runner .env file), never in the repo:
+#   ASC_KEY_ID, ASC_ISSUER_ID, ASC_KEY_PATH (path to the AuthKey_XXXX.p8 on the Mac).
+name: apple
+on:
+  pull_request:
+    paths: ["apple/**", "scripts/build-apple.sh", "VERSION", ".github/workflows/apple.yml"]
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      platform:
+        description: "ios, macos or all"
+        default: all
+permissions:
+  contents: read
+concurrency:
+  group: apple-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  check:
+    # only on the Mac mini: GitHub's macOS runners cost ten times Linux minutes
+    if: github.event_name == 'pull_request' && vars.SATMUX_MAC_RUNNER != ''
+    runs-on: [self-hosted, "${{ vars.SATMUX_MAC_RUNNER }}"]
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Compile check (unsigned)
+        run: scripts/build-apple.sh --check
+
+  testflight:
+    if: github.event_name != 'pull_request' && vars.SATMUX_MAC_RUNNER != ''
+    runs-on: [self-hosted, "${{ vars.SATMUX_MAC_RUNNER }}"]
+    timeout-minutes: 60
+    environment: testflight
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Archive and upload to TestFlight
+        env:
+          SATMUX_TEAM_ID: ${{ vars.SATMUX_TEAM_ID }}
+          SATMUX_BUNDLE_ID: ${{ vars.SATMUX_BUNDLE_ID }}
+        run: scripts/build-apple.sh --upload --platform "${{ github.event.inputs.platform || 'all' }}"

@@ -42,7 +42,7 @@ import urllib.parse
 import urllib.request
 import zlib
 
-__version__ = "0.7.0"
+__version__ = "0.8.7"
 
 HDR_FMT = "!BIH"
 HDR_LEN = struct.calcsize(HDR_FMT)
@@ -168,6 +168,39 @@ def bounded_inflate(data: bytes, limit: int) -> bytes:
     if d.unconsumed_tail:
         raise ProtocolError("zlib payload expands beyond limit")
     return out
+
+
+STREAM_ZLIB_LEVEL = 1   # plain-text streams: level 1 keeps most of level 6's saving at a fraction of the CPU
+
+
+class StreamCompression:
+    """Per-stream choice: compress only what shrinks. Encrypted data (TLS from its first record,
+    SSH, anything already compressed) gets no zlib at all once seen, so the relay spends no CPU on
+    data that cannot shrink."""
+    __slots__ = ("level", "misses")
+
+    def __init__(self, port: int):
+        self.level = 0 if port == 443 else STREAM_ZLIB_LEVEL
+        self.misses = 0
+
+    def first(self, data: bytes):
+        if self.level and len(data) >= 3 and data[0] in (0x14, 0x15, 0x16, 0x17) and data[1] == 3:
+            self.level = 0      # a TLS record
+
+    def sent(self, buf: bytes):
+        """After pack_data: a raw frame from a compressing stream means zlib did not help."""
+        if self.level and buf[0] == FT_DATA_RAW and len(buf) > HDR_LEN + 128:
+            self.misses += 1
+            if self.misses >= 2:
+                self.level = 0
+
+
+def is_ip_literal(host: str) -> bool:
+    try:
+        ipaddress.ip_address(host)
+        return True
+    except ValueError:
+        return False
 
 
 def frame(ftype: int, sid: int, payload: bytes = b"") -> bytes:
@@ -690,6 +723,14 @@ class StatsRecorder:
             os.replace(tmp, self.path)
         except OSError as e:
             log(f"[satmux-server] could not save stats: {e}")
+
+
+def exit_net(ip: str) -> str | None:
+    """The network an exit address belongs to, coarse enough to name no device: /24 (IPv4) or /48."""
+    try:
+        return str(ipaddress.ip_network(f"{ip}/{24 if ':' not in ip else 48}", strict=False))
+    except ValueError:
+        return None
 
 
 def great_circle_km(a, b) -> float:
@@ -1609,11 +1650,11 @@ class Server:
 
     def admin_report(self, tun=None) -> dict:
         """The answer to an accepted keyring push: where this relay is and where its clients' traffic
-        reached the internet in the last hour (city level, no addresses), so satmuxctl can start the
-        region nearest a far-away exit point."""
+        reached the internet in the last hour (city level and the exit's /24, no addresses), so
+        satmuxctl can start the region nearest a far-away exit point."""
         places = self.places.describe(self.stats.snapshot(60)["egress"])
         exits = [{"last_seen": r.get("last_seen", 0), "carriers": r.get("carriers", 0), "ground_ms": r.get("ground_ms"),
-                  **{k: (r.get("geo") or {}).get(k) for k in ("city", "country", "org", "loc")}}
+                  "net": exit_net(r["ip"]), **{k: (r.get("geo") or {}).get(k) for k in ("city", "country", "org", "loc")}}
                  for r in places["exits"][:20]]
         relay = places["relay"] or {}
         wants, self.region_wants = self.region_wants, []
@@ -1870,14 +1911,17 @@ class Server:
                 last = e
         raise ConnectionError(f"connect {host}:{port}: {last}")
 
-    async def send_data(self, cc, sid, data: bytes, level: int, encrypt: bool = False) -> bool:
+    async def send_data(self, cc, sid, data: bytes, level: int, encrypt: bool = False, zc=None) -> bool:
         buf = cc.pack_data(sid, data, encrypt=encrypt, level=level)
+        if zc is not None:
+            zc.sent(buf)
         self.stats.add("payload_down", len(data), cc.key_name)
         self.stats.add("dwire_down", len(buf), cc.key_name)
         return await cc.send_raw(buf)
 
     async def pump_target_to_carrier(self, cc, sid, st, t_reader):
-        lvl = 0 if st.get("port") == 443 else 6
+        zc = StreamCompression(st.get("port", 0))
+        first = True
         try:
             while cc.alive and not st["closed"]:
                 data = await t_reader.read(MAX_CHUNK)
@@ -1885,7 +1929,10 @@ class Server:
                     await cc.send_ctrl(FT_FIN, sid)
                     break
                 self.metrics.inc("stream_bytes_down", len(data))
-                if not await self.send_data(cc, sid, data, lvl):
+                if first:
+                    zc.first(data)
+                    first = False
+                if not await self.send_data(cc, sid, data, zc.level, zc=zc):
                     break
         except Exception:
             await cc.send_ctrl(FT_RST, sid, bytes([RST_CONNECT_FAILED]))
@@ -2138,6 +2185,7 @@ class Server:
             "dns": self.args.tun_dns.split(",") if self.args.tun_dns else [],
             "mtu": self.args.tun_mtu,
             "ipv6": None,
+            "exit": cc.peer,   # the client's public address: when it moves, the client looks for a nearer relay
         }
         if self.stats_url:
             cfg["stats_url"] = self.stats_url
@@ -2485,6 +2533,8 @@ async def run_client(args):
     uplink_rest: dict = {}      # iface -> monotonic time until which it is not dialled
     uplink_of: dict = {}        # carrier idx -> iface
 
+    counters = {"opens": 0, "rtt_saved": 0}   # since start; the router page keeps the daily totals
+
     def pick_uplink(idx: int):
         if not uplinks:
             return None
@@ -2612,6 +2662,7 @@ async def run_client(args):
                     if ftype == FT_PONG:
                         if len(payload) == 8:
                             cc.rtt_ms = (time.time() - struct.unpack("!d", payload)[0]) * 1000.0
+                            cc.rtt_measured = True
                         continue
                     if ftype == FT_PING:
                         await cc.send_ctrl(FT_PONG, 0, payload[:64])
@@ -2712,6 +2763,10 @@ async def run_client(args):
         cc = await wait_carrier()
         if cc is None:
             return None, None, None
+        # round trips this open skips over the satellite: the connect (OPEN rides with the first
+        # bytes), plus the DNS lookup when the relay resolves the name (same estimate as the relay)
+        counters["opens"] += 1
+        counters["rtt_saved"] += 1 if is_ip_literal(host) else 2
         sid = cc.next_sid
         cc.next_sid += 1
         st = {"writer": local_writer, "closed": False, "got_first_byte": False, "port": port}
@@ -2724,14 +2779,20 @@ async def run_client(args):
         return cc, sid, st
 
     async def pump_local(cc, sid, st, local_reader):
-        lvl = 0 if st.get("port") == 443 else 6
+        zc = StreamCompression(st.get("port", 0))
+        first = True
         try:
             while cc.alive and not st["closed"]:
                 data = await local_reader.read(MAX_CHUNK)
                 if not data:
                     await cc.send_ctrl(FT_FIN, sid)
                     break
-                if not await cc.send_raw(cc.pack_data(sid, data, level=lvl)):
+                if first:
+                    zc.first(data)
+                    first = False
+                buf = cc.pack_data(sid, data, level=zc.level)
+                zc.sent(buf)
+                if not await cc.send_raw(buf):
                     break
         except Exception:
             await cc.send_ctrl(FT_RST, sid)
@@ -3026,6 +3087,7 @@ async def run_client(args):
     async def status_writer(path: str):
         """--status-file: the client's state as JSON every 2 s (the router page reads it)."""
         while True:
+            rtts = sorted(c.rtt_ms for c in carriers.values() if c.alive and c.rtt_measured)
             now = time.monotonic()
             per = {u: {"carriers": 0, "resting_s": max(0, int(uplink_rest.get(u, 0) - now))} for u in uplinks}
             ready = 0
@@ -3037,7 +3099,9 @@ async def run_client(args):
                         per[u]["carriers"] += 1
             doc = {"version": __version__, "relay": server_host, "port": ports[port_idx], "carriers": ready,
                    "wanted": num_carriers, "streams": sum(len(c.streams) for c in carriers.values()),
-                   "uplinks": per, "time": int(time.time())}
+                   "uplinks": per, "time": int(time.time()),
+                   "rtt_ms": round(rtts[len(rtts) // 2], 1) if rtts else None,
+                   "opens": counters["opens"], "rtt_saved": counters["rtt_saved"]}
             try:
                 tmp = path + ".tmp"
                 with open(tmp, "w", encoding="utf-8") as f:

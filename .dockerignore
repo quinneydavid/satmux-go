@@ -2,8 +2,12 @@
 !satmux.py
 !VERSION
 !satmuxctl.py
+!starlink.py
 !scripts/relay-userdata.py
 !deploy/ground-relay.sh
 !deploy/satmux.service
 !deploy/relay-vm.sh
 !satmuxctl.html
+!deploy/relay-start
+!rust
+rust/target

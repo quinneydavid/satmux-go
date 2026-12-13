@@ -102,7 +102,7 @@ carrier. No port forwarding needed; open it through satmux itself:
 
 * **iPhone / iPad / Mac app:** Diagnostics → Statistics while connected (on the Mac, Settings →
   Statistics): latency, throughput, compression, round trips saved, carriers, session and server
-  numbers. The full page is at `http://10.77.0.1:8445/` through the tunnel.
+  numbers. The full page is on port 8445 of the tunnel gateway, through the tunnel.
 * **Laptop client:** `http://stats.satmux/` in a browser using the satmux proxy (`bin/satmux-macos on`),
   or `curl -x http://127.0.0.1:8080 http://stats.satmux/stats.json`.
 * **On the VM:** `curl 127.0.0.1:8445/stats.json`, or `ssh -L 8445:127.0.0.1:8445 root@<vm>` and open
@@ -136,6 +136,14 @@ is switched off drops out. Each relay has its own key, derived from the device k
 ([why](SECURITY.md#per-relay-keys-several-relays)). `satmux.py derive-keyring --relay-name
 nl.relay.example.com` prints the keyring for another relay.
 
+**When the exit moves** (on Starlink, a new point of presence, 2 to 5 times per flight), the apps
+re-check at once. The relay reports the device's public address in each `TUN_CONFIG` (`exit`);
+the apps treat a new /24 that holds for a minute as a move, at most one every 5 minutes
+(`ExitWatch`). If another relay is clearly faster, new connections go to it and connections
+already open finish on the relay they started on (`FlowSplitter`): the system keeps its tunnel
+address, packets are rewritten to each relay's address, and the old relay is let go once it
+carries nothing (TCP: after FIN or RST, or 10 minutes idle; other traffic: 1 minute idle).
+
 ### 4. Relay at home: dynamic DNS (satmuxctl)
 
 A relay behind a home connection needs a name that follows the home IP. `satmuxctl.py ddns` keeps
@@ -161,7 +169,7 @@ internet only (no LAN), inbound only the carrier port.
 
 With `SATMUX_DATA` set, satmuxctl holds the device keys, its push signing key (Ed25519), the region
 certificates and the page's settings in that directory (mode 700), and serves the Satmux page.
-Behind your login proxy it lists devices (QR code, default location, regions, may start regions),
+Behind your login proxy it lists devices (QR code, exit: Automatic or Home),
 regions (start / stop), and Settings (Cloudflare, home relay, Vultr, limits).
 
 - **The home relay** is built with `relay-userdata --admin-pubkey <satmuxctl's public key>
@@ -173,12 +181,11 @@ regions (start / stop), and Settings (Cloudflare, home relay, Vultr, limits).
   relay's certificate is pinned on first contact, and satmuxctl refuses to push if it changes.
   An accepted push is answered with where the relay's clients reached the internet in the last
   hour (city, country, network; no addresses), which drives the automatic regions below.
-- **Profiles** list the home relay and the device's own regions (up to 10), each with its pin.
+- **Profiles** list the home relay and the recommended regions, each with its pin.
   Region bundles are made on demand when a region starts.
-- **The regions document** rides along with each push, signed on its own: the device's regions, their
-  state (on, starting, off), address and pin, and every region Vultr offers. Devices read it through
-  the tunnel and ask for a region to start, stop, or for a new list; the relay hands those wishes back
-  in the next push answer, and satmuxctl acts on them for devices allowed to.
+- **The regions document** rides along with each push, signed on its own: the regions, their
+  state (on, starting, off), address and pin, and each device's exit (Automatic or Home). Devices read
+  it through the tunnel. They cannot start or choose a region; a device may turn one off.
 - **The page** requires the header your login proxy sets (`Remote-User`; strip it from clients at
   the proxy). Changes also need an `X-Satmux` header, and the page runs under a strict CSP.
 
@@ -205,13 +212,18 @@ satmuxctl relay down nl
 - **Profiles:** add each region once with `--relay nl.relay.example.com:8444~<pin from the bundle>`.
   While a region is off its name doesn't resolve, and the apps skip it.
 
-#### Regions on request
+#### Regions
 
-Devices pick a region in Location. One that is off starts when chosen (about 2 minutes) and turns
-off `SATMUX_IDLE_MINUTES` (default 15) after its last device leaves, whoever started it. satmuxctl
-reads Vultr's list of locations daily (`vultr-regions.json` in the data directory caches it), so a
-new location can be offered without a release. Each device offers up to 10; the recommended ones sit
-near where satellite Wi-Fi reaches the internet.
+Devices don't pick a region: satmux speeds up slow links, it doesn't change your country. The
+regions are `SATMUX_REGIONS` (default near where satellite Wi-Fi reaches the internet). One starts by
+itself (below) or from the page and turns off `SATMUX_IDLE_MINUTES` (default 15) after its last
+device leaves. satmuxctl reads Vultr's list of locations daily (`vultr-regions.json` in the data
+directory caches it).
+
+A region relay that stops answering keyring pushes for 3 minutes (or a new one that never answers
+within 10) is replaced: satmuxctl destroys the VM and starts a new one with the same name and pin.
+After 3 replacements in an hour it stops trying, logs an error and the page shows the region as Not
+Responding; the idle stop still turns it off.
 
 #### Regions that start by themselves (SATMUX_AUTO_REGIONS=on)
 
@@ -227,6 +239,22 @@ is clearly faster. Like every region, it turns off 15 minutes after its last dev
 - Exit points near home start nothing.
 - The relay limits above apply. The page shows each automatic start and why it happened.
 - Home's location comes from the relay's own lookup, or from `SATMUX_HOME_LOC=lat,lon`.
+
+#### Starlink: following the exit point
+
+On a Starlink flight the plane reaches the internet at a Starlink point of presence (PoP), and the
+PoP changes 2 to 5 times per flight. Each PoP hands out addresses from its own ranges, which
+Starlink publishes with their city ([geofeed](https://geoip.starlinkisp.net/feed.csv), RFC 8805:
+`prefix,country,region,city,postal`).
+
+- **Relay:** each exit in the push answer carries its network (`/24`, or `/48` for IPv6), never
+  the address. Each `TUN_CONFIG` carries the client's own public address (`exit`).
+- **satmuxctl** (`starlink.py`) reads the geofeed at start and daily (`starlink-geofeed.csv` in
+  the data directory caches it; `SATMUX_STARLINK_FEED=''` turns it off). An exit in Starlink's
+  ranges is placed at its PoP city, which beats the IP-location guess. When the newest exit is at
+  a new PoP, the log says so ("Starlink moved from London, GB to Frankfurt, DE") and
+  the region nearest the new PoP starts, with the usual 2000 km rule: no region where home is
+  about as close. The region of the PoP left behind ends 15 minutes after its last device leaves.
 
 #### Measuring on an emulated satellite link
 

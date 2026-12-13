@@ -124,18 +124,12 @@ On the Mac, Satmux lives in the menu bar. Settings (⌘,) has Profiles, Statisti
 
 ## 5. Regions
 
-With a Vultr API key set, each device offers up to 10 regions. Open a device on the page to set:
+With a Vultr API key set, regions start by themselves near where satellite Wi-Fi reaches the
+internet (`SATMUX_REGIONS`), and the page can start or stop one. Devices don't choose a region. Open a
+device on the page to set its **Exit**: Automatic (the nearest relay) or Home.
 
-- **Default:** where the app connects unless someone picks something else on the device (Automatic,
-  Home or a region).
-- **May Start Regions:** whether the device may start, turn off and choose regions.
-- **Regions:** which ones the device offers. The recommended ones sit near where satellite Wi-Fi
-  reaches the internet.
-
-In the app, Location lists them with latency. Choosing one that is off asks first, starts it in about
-2 minutes, and switches over when it's ready. A region turns off 15 minutes after its last device
-disconnects, or right away with a swipe and **Turn Off**. A region costs about $0.007 an hour while it
-runs.
+A region turns off 15 minutes after its last device disconnects. It costs about $0.007 an hour while
+it runs.
 
 ## 6. Home Network and Stealth Mode
 

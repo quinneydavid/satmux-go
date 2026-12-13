@@ -61,8 +61,8 @@ final class RelayStatsTests: XCTestCase {
     }
 
     func testEndpoint() {
-        XCTAssertEqual(RelayStats.endpoint(statsURL: "http://10.77.0.1:8445/", minutes: 60)?.absoluteString,
-                       "http://10.77.0.1:8445/stats.json?minutes=60")
+        XCTAssertEqual(RelayStats.endpoint(statsURL: "http://192.0.2.1:8445/", minutes: 60)?.absoluteString,
+                       "http://192.0.2.1:8445/stats.json?minutes=60")
         XCTAssertEqual(RelayStats.endpoint(statsURL: "http://stats.satmux", minutes: 15)?.absoluteString,
                        "http://stats.satmux/stats.json?minutes=15")
     }

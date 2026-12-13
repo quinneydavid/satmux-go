@@ -19,12 +19,16 @@ enum StoredProfile {
     static let keyHomeOnly = "homeOnly"
     static let keyHomeNetwork = "homeNetwork"
     static let keyAmneziaOnly = "amneziaOnly"
+    static let keyRustCore = "rustCore"
     /// A chosen region: its key, and the relay to dial (from the home relay's signed region list).
     static let keyRegion = "region"
     static let keyRegionHost = "regionHost"
     static let keyRegionPort = "regionPort"
     static let keyRegionPin = "regionPin"
     static let keyRegionAddress = "regionAddress"
+    /// When the app asked the server to start the chosen region (seconds since 1970): the tunnel then
+    /// says so in a notification when it is ready, or when it did not start.
+    static let keyRegionStart = "regionStart"
     /// The Amnezia profile (an AmneziaWG client .conf: private key inside) is a keychain item; the
     /// configuration keeps its persistent reference and, for display, the server it names.
     static let keyAmneziaRef = "amneziaRef"
@@ -44,6 +48,10 @@ enum StoredProfile {
         var amneziaOnly = false
         /// Location set to one region: its key and relay (nil: Automatic or Home).
         var region: ChosenRegion?
+        /// Set when the chosen region was off and the app just asked for it to start.
+        var regionStart: Double?
+        /// The tunnel on the Rust core instead of the Swift engine (only when the core is built in).
+        var rustCore = false
     }
 
     struct ChosenRegion: Equatable {
@@ -58,15 +66,10 @@ enum StoredProfile {
 
     static func options(from proto: NETunnelProviderProtocol?) -> Options {
         let cfg = proto?.providerConfiguration ?? [:]
-        var region: ChosenRegion?
-        if let key = cfg[keyRegion] as? String, let host = cfg[keyRegionHost] as? String,
-           let pin = Data(hexString: cfg[keyRegionPin] as? String ?? ""), pin.count == 32 {
-            region = ChosenRegion(key: key, host: host, port: UInt16(clamping: cfg[keyRegionPort] as? Int ?? 8444), pin: pin,
-                                  address: cfg[keyRegionAddress] as? String)
-        }
+        // Location is Automatic or Home: a region chosen in an older version counts as Automatic.
         return Options(fastWeb: cfg[keyFastWeb] as? Bool ?? true, homeOnly: cfg[keyHomeOnly] as? Bool ?? false,
                        homeNetwork: cfg[keyHomeNetwork] as? Bool ?? false, amneziaOnly: cfg[keyAmneziaOnly] as? Bool ?? false,
-                       region: region)
+                       region: nil, regionStart: nil, rustCore: cfg[keyRustCore] as? Bool ?? false)
     }
 
     /// Writes the options into a provider configuration (the region keys are removed for none).
@@ -75,14 +78,18 @@ enum StoredProfile {
         cfg[keyHomeOnly] = options.homeOnly
         cfg[keyHomeNetwork] = options.homeNetwork
         cfg[keyAmneziaOnly] = options.amneziaOnly
+        cfg[keyRustCore] = options.rustCore
         if let region = options.region {
             cfg[keyRegion] = region.key
             cfg[keyRegionHost] = region.host
             cfg[keyRegionPort] = Int(region.port)
             cfg[keyRegionPin] = region.pin.hexString
             cfg[keyRegionAddress] = region.address
+            cfg[keyRegionStart] = options.regionStart
         } else {
-            for key in [keyRegion, keyRegionHost, keyRegionPort, keyRegionPin, keyRegionAddress] { cfg.removeValue(forKey: key) }
+            for key in [keyRegion, keyRegionHost, keyRegionPort, keyRegionPin, keyRegionAddress, keyRegionStart] {
+                cfg.removeValue(forKey: key)
+            }
         }
     }
 

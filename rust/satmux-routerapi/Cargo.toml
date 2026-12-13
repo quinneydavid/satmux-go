@@ -1,0 +1,12 @@
+[package]
+name = "satmux-routerapi"
+description = "The travel router page's API (/cgi-bin/satmux-api): CGI, the socket nginx proxies to, the per-minute sampler"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+hmac.workspace = true
+sha2.workspace = true
+getrandom.workspace = true
+libc = "=0.2.169"

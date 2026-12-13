@@ -6,7 +6,7 @@ import SatmuxProtocol
 /// with NAT), and the server's answers are taken out of the down path before they reach the system.
 /// Use on the engine queue.
 public final class CarriedUDP {
-    public let engine: PacketTunnelEngine
+    public let engine: any TunnelEngine
     public let localAddress: [UInt8]
     public let localPort: UInt16
     public private(set) var sent = 0
@@ -14,7 +14,7 @@ public final class CarriedUDP {
     /// A datagram from `from` (the server) came back through satmux.
     public var onDatagram: ((Data, [UInt8], UInt16) -> Void)?
 
-    public init(engine: PacketTunnelEngine, localAddress: [UInt8], localPort: UInt16 = 51_821) {
+    public init(engine: any TunnelEngine, localAddress: [UInt8], localPort: UInt16 = 51_821) {
         self.engine = engine
         self.localAddress = localAddress
         self.localPort = localPort

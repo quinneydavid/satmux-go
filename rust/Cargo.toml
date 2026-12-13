@@ -1,0 +1,31 @@
+[workspace]
+resolver = "2"
+members = ["satmux-core", "satmux-probe", "satmux-client", "satmux-relay", "satmux-tunnel", "satmux-routerapi", "satmux-android", "satmux-windows"]
+
+[workspace.package]
+version = "0.8.7"
+edition = "2021"
+license = "MIT"
+
+[workspace.dependencies]
+hmac = "=0.12.1"
+sha2 = "=0.10.8"
+miniz_oxide = "=0.8.0"
+url = "=2.5.4"
+getrandom = "=0.2.15"
+hex = "=0.4.3"
+serde_json = "=1.0.133"
+tokio = { version = "=1.42.0", features = ["rt-multi-thread", "net", "io-util", "time", "macros", "sync"] }
+tokio-rustls = { version = "=0.26.1", default-features = false, features = ["ring", "tls12"] }
+rustls = { version = "=0.23.20", default-features = false, features = ["ring", "std", "tls12"] }
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
+
+# The router page API: small beats fast (it runs a few times a minute on routers with little flash).
+[profile.release.package.satmux-routerapi]
+opt-level = "z"

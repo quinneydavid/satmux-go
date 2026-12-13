@@ -2,6 +2,190 @@
 
 ## Unreleased
 
+- **satmuxctl page for desktop.** A sidebar (Devices, Regions, Settings) and a devices table with Copy
+  Link, QR Code and Edit on each row. Add Device asks the type (iPhone or iPad, Android, Mac, Windows
+  PC, Router) and shows that device's set-up steps: a QR code for phones, Copy Link and Paste Link for
+  Mac and Windows, Set Up Router for routers. Settings moved off the devices page.
+
+## 0.8.7 (2026-12-12)
+
+- **Router: Forget This Network.** Wi-Fi › Known Networks lists the networks the router has joined;
+  each has Forget This Network. Forgetting the network in use leaves it (our networks go back to
+  5 GHz). Tapping the joined network opens the same page.
+- **Router: our Wi-Fi networks come back if a radio fails to start them** (found on a real Mango 2).
+  After a radio switched from joining a network back to access points, the firmware sometimes left
+  both networks down. Each Wi-Fi reload is now checked twice, 15 s apart, and once a minute; a
+  radio whose networks have no interface is started again.
+- **Router: the Wi-Fi list sees every 5 GHz channel** (found on a real Mango 2 with a plane on
+  channel 149). The 5 GHz radio runs our networks, and an access point scans only its own channels
+  (36–48), so Join fell back to 2.4 GHz and the router stayed offline. A radio without a station
+  now scans through a temporary one, four channels at a time (one long scan returns stale results
+  or hangs on this chip), skipping radar channels and counting only fresh results. Join no longer
+  joins a network nobody sees: it says "Can't find" it.
+- **Windows app, first cut** (`make windows`, docs/WINDOWS.md): a tray app with Connect, Disconnect
+  and Paste Link, running the app core in packet mode on a Wintun adapter; all traffic through it
+  except the relay and the local network. Cross-built and unit-tested on Linux; not yet run on
+  Windows.
+- **Router: UDP stops using a dead tunnel in seconds** (found on a real Mango 2). A silent outage
+  took the UDP tunnel 42 s to notice; it now PINGs every 5 s on the router and closes a carrier
+  10 s after an unanswered PING (lab: down at 16 s). Phones keep the relay's ping interval but
+  get the same fast close. After a login page, an uplink rests 5 s instead of 15 between tries.
+
+## 0.8.6 (2026-12-12)
+
+- **Router: Log In works on GL.iNet routers** (found on a real Mango 2). The login script stopped at
+  OpenWrt's network.sh, which reads a global it never sets, so the button failed with "Can't start
+  login."
+- **Router: login pages that answer with a bare redirect are found** (found on a real Mango 2 with an
+  airline-style page). The check looked for a body; it now goes by the answer, so the page shows
+  Login Required. The client no longer exits and restarts every 30 s while no relay answers
+  (behind a login page); it keeps trying and the status shows 0 carriers.
+- **Router: the -home network's client starts after the upgrade** (found on a real Mango 2). Routers
+  set up before 0.8.6 kept no record of the second network being on, so the init script skipped
+  its client and -home traffic used the main one.
+- **Router: a satellite outage is noticed in seconds** (found on a real Mango 2 with a plane-Wi-Fi
+  lab). Carriers whose PINGs go unanswered stop counting and get no new streams within a few
+  seconds, and close after about 10 s instead of 45; passengers' connections are refused at once
+  while the link is down instead of hanging for 8 s.
+- **Lab: an airline login page** (`plane-wifi.sh portal airline`, `scenario walled`): seat, last name
+  and plan before anything works, sessions by MAC address that run out, a walled garden, optional DNS
+  answers pointing at the page and a self-signed certificate on HTTPS.
+- **Router: `<name>-home` replaces the shared network.** A second Wi-Fi network whose traffic exits
+  through the home connection, with its own password, so the main network's password can be given
+  out. Its name follows the main network's; it gets a new password the first time it is switched
+  on, shown once. It is offered only with a home connection and stays apart from the main network.
+  A second client on the profile's own relay carries it (port 18083, `satmux1`). Setup names one
+  network. Routers with a shared network move it to `-home` on upgrade, or switch it off without a
+  home connection.
+- **Router: the shared network's web traffic works** (found on a real Mango 2). Its TCP goes to
+  satmux on the router, which the shared network's firewall refused; DNS and UDP worked.
+- **Router: Wi-Fi list shows 2.4 GHz networks before the first join.** The 2.4 GHz radio runs
+  nothing until the router joins a network, so the scan only saw 5 GHz networks; it now scans on
+  that radio too.
+- **Router: one radio for the uplink, one for our networks.** The plane's Wi-Fi is joined on
+  2.4 GHz when it is offered there (5 GHz only when it is not), and the home and shared networks run
+  on the other radio at 12 dBm. Before, both radios carried our networks and the uplink shared one.
+- **Router (found on a real Mango 2):** the shared network gets its own bridge, so its 2.4 and 5 GHz
+  networks both work (only one did); routers set up earlier move it to
+  its fixed subnet on upgrade. satmux's packet marks keep GL.iNet's own Wi-Fi mark (bit 31) instead
+  of overwriting it.
+
+## 0.8.5 (2026-12-11)
+
+- **Router page: Wi-Fi and Accelerate VPN.** Settings has a Wi-Fi switch (off: the home and shared
+  networks are off and devices connect by Ethernet; on: the shared network comes back as it was) and
+  Accelerate VPN (on: UDP through the relay and GlobalProtect's UDP 4501 refused; off: both stop).
+- **Lab: company VPN through the router** (`scripts/lab/vpn-lab.sh`): an OpenVPN server over TCP 443
+  behind a 600 ms link, reached from a laptop behind the router. Connects in 2.5 s through satmux
+  instead of 5.5 s; a page inside the office network loads in 1.2 s instead of 2.7 s.
+- **Router:** the shared network has a new fixed subnet.
+- **Router: UDP through the relay.** With the Rust client, UDP from the home and shared networks
+  (IPsec and IKEv2, WireGuard, OpenVPN) goes through the relay on a TUN device (`satmux0`) instead of
+  straight out over the cabin Wi-Fi. Without a carrier, or without the client, UDP goes direct.
+  Accelerate VPN on the router page turns it off.
+- **Router:** UDP 4501 (GlobalProtect's IPsec channel) is refused while Accelerate VPN is on, so
+  GlobalProtect uses its TLS connection, which gets stream mode.
+
+## 0.8.4 (2026-12-11)
+
+- **Apps: Speed Test.** Page loads, connection setup and quality, direct and through Satmux, on
+  iPhone (main screen) and Mac (menu bar and Settings), the same test as the router's. It runs in
+  the tunnel extension, so both sides use the same network, pages and servers; the last 10 results
+  are kept.
+- **Apps: Rust Engine.** With the Rust core built in (`scripts/build-apple.sh --rust`), debug builds
+  have a Rust Engine switch in Advanced: the tunnel then runs on the Rust core, Fast Web on its own
+  proxy. If it does not come up, the Swift engine takes over and Activity says so. Release builds
+  always use the Swift engine for now.
+- **Android app** (`android/`): Kotlin and Compose on the Rust app core, through a JNI layer
+  (`rust/satmux-android`) that moves packets between the VpnService interface and the relay. Scan QR
+  Code or Paste Link, Connect, Location (Automatic or Home), Statistics. `make android` builds a debug
+  APK in Docker.
+- **Apps: Location is Automatic or Home.** The region list, Choose Regions and Turn Off are gone from
+  the iPhone and Mac apps, the menu bar and the Set Location shortcut. A region picked in an older
+  version becomes Automatic.
+- **Regions:** the offered regions are New Jersey, Frankfurt, Los Angeles, Singapore, Tokyo, Sydney,
+  Dallas and London. Mumbai, Amsterdam and Honolulu are no longer offered.
+- **Router: USB Wi-Fi.** A USB Wi-Fi adapter joins a second network as its own uplink (`wwan2`), next
+  to the built-in Wi-Fi or the phone, and the carriers spread over both. The router page shows it as
+  USB Wi-Fi with its own network list.
+- **Router: page API in Rust** (`rust/satmux-routerapi`, package `satmux-routerapi`): the same
+  requests and answers as `routerapi.py`, without Python. The router uses it once the package is
+  installed; the speed test is still Python. USB Wi-Fi's network list now works through the API
+  socket too (it showed the built-in radios' networks).
+- **Starlink: following the exit point.** satmuxctl reads Starlink's published address list (once a
+  day) and relays report each device's network and exit, so on Starlink flights Automatic picks the
+  relay nearest the current exit. In the iPhone and Mac apps, when the exit moves, new connections go
+  to the nearer relay and open ones finish on the relay they started on.
+- **Router: Round Trips Saved Today** starts again at midnight (the first sample of the day added
+  everything since the client started).
+
+## 0.8.3 (2026-12-10)
+
+- **Rust app core** (`rust/satmux-tunnel`): carriers, packet mode and the local HTTPS proxy behind a
+  C interface, with `RustTunnelEngine` for the Apple apps (the same surface as the Swift engine).
+  Tested against both relays from Rust and from Swift on Linux; the Mac builds the iOS library with
+  `scripts/build-rust-apple.sh`. The apps do not use it yet.
+- **Rust relay** (`rust/satmux-relay`): the same flags, protocol, keyring pushes, stats and pages
+  as `satmux.py server`, and it passes the same tests. Half the CPU per GB and a fifth of the memory.
+  Region relays get it from satmuxctl's image; if Vultr refuses the larger startup file, the region
+  starts with `satmux.py`. Home relay rebuilds: `make rust-relay`, then `make relay-userdata RUST=1`.
+- **Rust router client** (`rust/satmux-client`, package `satmux-client`): the same flags and status
+  file as `satmux.py client`, ChaCha20 only, one thread per core. On the Mango 2 about
+  60 Mbit/s for one download (Python: 22). The router uses it when installed;
+  `option client 'python'` picks Python.
+
+## 0.8.2 (2026-12-10)
+
+- **Region relays replace themselves.** A region VM that stops answering for 3 minutes is replaced by
+  a new one; after 3 in an hour satmuxctl stops and the page shows Not Responding.
+- **Exit is Automatic or Home.** Devices no longer choose regions: the device sheet on the Satmux page
+  has Exit (Automatic, Home) in place of Default, May Start Regions and the region list. satmuxctl
+  ignores region starts and lists sent by apps; a device may still turn a region off.
+- **Set Up Router** works from a laptop plugged into the router, and **Copy Router Link** copies the
+  link to open there.
+- **Rust core** (`rust/`): frames, the v4/v5 handshake and profiles, the same bytes as `satmux.py`;
+  a probe runs it against a real relay (stream and packet mode, ChaCha20 only). Builds for the
+  travel router (`make rust-router`).
+
+## 0.8.1 (2026-12-09)
+
+- **Router, speed test:** page loads replace download and upload. Wikipedia, BBC News, GitHub and
+  Apple load both ways (the page and its first 12 scripts, stylesheets and images, 6 at a time); the
+  headline is how much faster pages load, with the time saved per page. Order alternates per page.
+  About 3 MB instead of 10 MB.
+- **Router page:** the API stays running behind nginx, so requests no longer wait for Python to
+  start (about 1.6 s on the Mango 2). Runs on OpenWrt's minimal Python and curl.
+- **Router:** the key is no longer on the client's command line. ChaCha20 first (the Mango 2 has no
+  AES hardware): about 30% faster through satmux. Reinstalling keeps satmux on.
+- `scripts/build-router-ipk.sh` builds the router package without the OpenWrt SDK.
+
+## 0.8.0 (2026-12-09)
+
+- **Apps, widgets (iPhone, iPad):** a Home Screen widget (status, place, round trip, Connect or
+  Disconnect without opening the app) and Lock Screen widgets (iOS 17); a Satmux control for Control
+  Center (iOS 18).
+- **Apps, regions with the app closed:** choosing a region that is off sets it at once; the tunnel
+  runs through Home, checks for the region every 15 s (its address from 1.1.1.1 over HTTPS, past a
+  cached missing name), moves to it when it answers, and sends "Tokyo is ready" or "Tokyo didn't
+  start" itself.
+- **Apps, Add Current Network:** reads the Wi-Fi name (Wi-Fi information entitlement on iPhone,
+  CoreWLAN on the Mac), asking for location access only when the system requires it. New on the Mac.
+- **Router web app** (`/satmux/` on the router, `http://satmux.router/satmux/`): first setup (Wi-Fi
+  names from the serial number, the label's Wi-Fi password, router password; the router's key from
+  the satmux page's Set Up Router), home and shared networks (shared: internet only, can be off),
+  Wi-Fi joining with known networks, phone or USB modem as backup uplink, Devices (live rate, today's
+  usage, rename, Reserve IP Address, Pause Internet), Network (router address, DHCP range), latency
+  graph with carriers and time saved today, and a speed test (websites, SSH, email, loss, jitter,
+  download and upload, Direct and Satmux side by side). JSON API in `routerapi.py`; the old page at
+  `/cgi-bin/satmux` redirects. Two-seat bonding is no longer part of the router design.
+- **Client status file:** `rtt_ms` (median carrier round trip), `opens` and `rtt_saved` (satellite
+  round trips skipped since start), for the router page.
+- **satmux page:** Set Up Router on each device.
+- **Relay CPU:** streams on ports other than 443 are compressed at level 1 and stop compressing
+  when they start with a TLS record or two chunks do not shrink (relay and client); stream download
+  on an incompressible stream 25.1 -> 3.3 CPU-s/GB. `scripts/bench/relay_cpu.py` measures relay CPU
+  per GB, per open and per packet.
+
 ## 0.7.0 (2026-12-04)
 
 - **Apps, Connect Automatically:** on-demand rules connect on mobile data and Wi-Fi, except on the

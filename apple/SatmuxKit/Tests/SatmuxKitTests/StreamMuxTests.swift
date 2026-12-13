@@ -76,7 +76,7 @@ final class StreamMuxTests: XCTestCase {
         let app = RecordingStream()
         _ = queue.sync { engine.streams.open(host: "example.com", port: 443, initial: Data("s".utf8), local: app) }
         XCTAssertTrue(spin(queue) { record.reader != nil })
-        let packet = PacketTools.icmpEcho(source: [10, 77, 0, 9], destination: [8, 8, 8, 8], ident: 1, sequence: 1, payload: [])
+        let packet = PacketTools.icmpEcho(source: [192, 0, 2, 9], destination: [8, 8, 8, 8], ident: 1, sequence: 1, payload: [])
         let reader = queue.sync { record.reader }
         queue.sync { reader?([packet]) }
         XCTAssertTrue(spin(queue) { record.written.count == 1 && app.received == Data("s".utf8) })

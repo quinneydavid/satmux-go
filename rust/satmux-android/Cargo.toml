@@ -1,0 +1,21 @@
+[package]
+name = "satmux-android"
+description = "satmux app core for Android: the tunnel on the VpnService TUN descriptor, through JNI"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[[bin]]
+name = "satmux-android-probe"
+path = "src/bin/probe.rs"
+
+[dependencies]
+satmux-core = { path = "../satmux-core" }
+satmux-tunnel = { path = "../satmux-tunnel" }
+hex.workspace = true
+serde_json.workspace = true
+libc = "=0.2.169"
+jni = { version = "=0.21.1", default-features = false }

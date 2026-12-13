@@ -1,5 +1,6 @@
 import PhotosUI
 import SatmuxProtocol
+import SatmuxSpeedTest
 import SatmuxTunnelCore
 import SwiftUI
 import UniformTypeIdentifiers
@@ -50,8 +51,16 @@ struct AutoConnectView: View {
                     names.remove(atOffsets: offsets)
                     controller.setTrustedNetworks(names)
                 }
-                if let current = current, !controller.trustedNetworks.contains(current) {
-                    Button("Add Current Network") { controller.setTrustedNetworks(controller.trustedNetworks + [current]) }
+                if current.map({ !controller.trustedNetworks.contains($0) }) ?? true {
+                    Button("Add Current Network") {
+                        Task {
+                            if await controller.addCurrentNetwork() {
+                                current = await controller.currentWiFiName()
+                            } else {
+                                adding = true   // the name can't be read: type it
+                            }
+                        }
+                    }
                 }
                 Button("Add Network…") { adding = true }
             } header: {
@@ -105,6 +114,13 @@ struct MainView: View {
         }
     }
 
+    /// "Testing…", "2.4× faster", or nothing before the first test.
+    private var speedTestSummary: String {
+        if controller.speedTestRunning { return "Testing…" }
+        guard let latest = controller.speedTests.first else { return "" }
+        return "\(SpeedTestFormat.factor(latest.factor)) faster"
+    }
+
     @ViewBuilder private func rows(sidebar: Bool) -> some View {
         StatusCard()
         Section {
@@ -130,6 +146,14 @@ struct MainView: View {
         }
         HomeNetworkSections()
         Section {
+            NavigationLink(value: Screen.speedTest) {
+                HStack {
+                    Text("Speed Test")
+                    Spacer()
+                    Text(speedTestSummary)
+                        .foregroundStyle(sidebar && sidebarSelection?.wrappedValue == .speedTest ? Color.white : Color.secondary)
+                }
+            }
             if sidebar {
                 NavigationLink("Statistics", value: Screen.statistics)
             }
@@ -142,7 +166,7 @@ struct MainView: View {
 
 /// The screens pushed from the main screen (and from Diagnostics, Statistics).
 enum Screen: String, Hashable {
-    case location, profiles, diagnostics, statistics, autoConnect
+    case location, profiles, diagnostics, statistics, autoConnect, speedTest
 
     @ViewBuilder var destination: some View {
         switch self {
@@ -151,6 +175,7 @@ enum Screen: String, Hashable {
         case .diagnostics: DiagnosticsView()
         case .statistics: StatisticsView()
         case .autoConnect: AutoConnectView()
+        case .speedTest: SpeedTestView()
         }
     }
 }

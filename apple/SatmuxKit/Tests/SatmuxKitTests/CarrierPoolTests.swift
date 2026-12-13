@@ -74,7 +74,8 @@ final class FakeRelayTransport: CarrierTransport {
     private func reply(to frame: Frame) {
         switch frame.kind {
         case .tunOpen?:
-            let cfg = Data(#"{"ipv4":"10.77.0.9","prefix":24,"gateway":"10.77.0.1","dns":["1.1.1.1"],"mtu":1380}"#.utf8)
+            let exit = relay.exit.map { #","exit":"\#($0)""# } ?? ""
+            let cfg = Data(#"{"ipv4":"\#(relay.tunAddress)","prefix":24,"gateway":"192.0.2.1","dns":["1.1.1.1"],"mtu":1380\#(exit)}"#.utf8)
             onData?(Frame(.tunConfig, payload: cfg).encoded())
         case .ping?:
             onData?(Frame(.pong, payload: frame.payload).encoded())
@@ -100,6 +101,9 @@ final class FakeRelay: CarrierTransportFactory {
     let certHash: Data
     /// Time before the relay answers (a far-away relay).
     var delay: TimeInterval = 0
+    /// The tunnel address it gives, and the device's public address it reports (nil: none).
+    var tunAddress = "192.0.2.9"
+    var exit: String?
 
     init(psk: Data = Data(repeating: 7, count: 32), certHash: Data = Data(repeating: 0xAB, count: 32)) {
         self.psk = psk
@@ -176,7 +180,7 @@ final class CarrierPoolTests: XCTestCase {
                                         options: CarrierPool.Options(carriers: 3, packetMode: true, maxBackoff: 0.05), queue: queue)
         let started = expectation(description: "config")
         engine.start(timeout: 5) { result in
-            if case .success(let cfg) = result, cfg.ipv4 == "10.77.0.9" { started.fulfill() }
+            if case .success(let cfg) = result, cfg.ipv4 == "192.0.2.9" { started.fulfill() }
         }
         wait(for: [started], timeout: 5)
         XCTAssertTrue(spin(queue) { engine.pool.readyCarriers.count == 3 })
@@ -184,7 +188,7 @@ final class CarrierPoolTests: XCTestCase {
 
         let io = FakeIO()
         engine.attach(io)
-        let packets = (0..<10).map { PacketTools.icmpEcho(source: [10, 77, 0, 9], destination: [8, 8, 8, 8],
+        let packets = (0..<10).map { PacketTools.icmpEcho(source: [192, 0, 2, 9], destination: [8, 8, 8, 8],
                                                          ident: UInt16($0), sequence: 1, payload: []) }
         queue.sync { io.reader?(packets) }
         XCTAssertTrue(spin(queue) { io.written.count == 10 })
@@ -216,7 +220,7 @@ final class CarrierPoolTests: XCTestCase {
                 defer { record.reader = nil }
                 return record.reader
             }
-            let packet = PacketTools.icmpEcho(source: [10, 77, 0, 9], destination: [8, 8, 8, 8],
+            let packet = PacketTools.icmpEcho(source: [192, 0, 2, 9], destination: [8, 8, 8, 8],
                                               ident: UInt16(round), sequence: 1, payload: [])
             queue.sync { reader?([packet]) }
             XCTAssertTrue(spin(queue) { record.written.count == round }, "round \(round): the echo came back")
