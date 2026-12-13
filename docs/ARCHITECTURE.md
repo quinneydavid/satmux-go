@@ -27,7 +27,7 @@ flowchart LR
   phone == "TLS carriers<br/>8444 / 993 / 443" ==> relay
   router == "TLS carriers" ==> relay
   phone -. "or a region" .-> region
-  phone -. "AmneziaWG (Home Network,<br/>Stealth Mode)" .-> awg
+  phone -. "WireGuard / AmneziaWG<br/>(Your VPNs)" .-> awg
   relay --> internet
   region --> internet
   awg --> lan
@@ -47,22 +47,26 @@ flowchart LR
 - **Region relays.** The same relay on a Vultr VM, started when a device asks for one (or when your
   traffic reaches the internet far from home, with automatic regions on). Each has its own
   certificate and its own derived keys.
-- **AmneziaWG.** Your existing home VPN server. The app uses it for Home Network (your LAN only) and
-  Stealth Mode (everything).
+- **Your VPNs.** Your existing WireGuard or AmneziaWG servers. The app sends them the addresses each
+  one reaches, or everything when one is the exit.
 - **Travel router.** Runs the same client for every device on its Wi-Fi, and can spread traffic over
   two paid seats.
+- **VPNs.** WireGuard or AmneziaWG profiles you import on the page, each run by one of your servers
+  (Runs On). Devices choose one as their exit, or turn on one that reaches only some ranges. Never on
+  a region.
 
 ### Interfaces
 
 | From → to | Transport | Authentication | What | When |
 |---|---|---|---|---|
 | Device → relay | TCP 8444, then 993, then 443; TLS 1.3 | pinned certificate (SHA-256 of the DER) + PSK challenge bound to it; key derived per relay name | carriers: `FT_OPEN`/`FT_DATA*` streams, `FT_TUN_*`/`FT_IP` packets, `FT_PING` | 6 carriers (apps), kept warm |
-| Device → relay, through the tunnel | HTTP to the tunnel gateway (port 8445, the first address of `--tun-net`) | the tunnel address identifies the device | `stats.json`, `regions.json`; `POST /regions/start`, `/regions/stop`, `/regions/choose` | on demand; every 5 s while a region starts |
-| satmuxctl → home relay | TCP 8444, TLS 1.3, certificate pinned on first contact | Ed25519 over `satmux/keyring/1` + canonical JSON; serial in ms (strictly increasing); ≤ 600 s old; only from `--admin-from` | keyring; regions document signed separately (`satmux/regions/1`); answer: health, exit points (city, /24), device wishes | every 15 s (`SATMUX_PUSH_INTERVAL`) |
+| Device → relay, through the tunnel | HTTP to the tunnel gateway (port 8445, the first address of `--tun-net`) | the tunnel address identifies the device | `stats.json`, `regions.json`, `vpn.json`; `POST /regions/start`, `/regions/stop`, `/regions/choose`, `/vpn/select` | on demand; every 5 s while a region starts |
+| satmuxctl → home relay | TCP 8444, TLS 1.3, certificate pinned on first contact | Ed25519 over `satmux/keyring/1` + canonical JSON; serial in ms (strictly increasing); ≤ 600 s old; only from `--admin-from` | keyring; regions document signed separately (`satmux/regions/1`); the VPNs that run there, keys included, signed separately (`satmux/vpns/1`); answer: health, exit points (city, /24), device wishes, VPN status | every 15 s (`SATMUX_PUSH_INTERVAL`) |
 | satmuxctl → region relay | TCP 8444 to the VM's address | same signature; `--admin-from` is your home IP | keyring for the region's name; answer: carriers connected | every 15 s while it runs |
 | satmuxctl → Vultr | HTTPS API | API key | create/delete instances (tags `satmux-region-<key>`, `satmux-expires-<t>`), firewall group | on request; public `/v2/regions` once a day |
 | satmuxctl → Cloudflare | HTTPS API | API token (one zone, DNS edit) | A record for the home relay; `<region>.<name>` for regions | every 5 min, and on region start/stop |
-| Device → AmneziaWG | UDP to the profile's `Endpoint` | AmneziaWG keys; the server accepts only the peer's own address | Home Network (home routes) or Stealth Mode (everything) | direct; inside the carriers as `FT_IP` UDP when no handshake within 10 s |
+| Your server → a VPN | UDP to the VPN profile's `Endpoint`, from wireguard-go or amneziawg-go on the server | the VPN's keys (in the server's memory only) | the packets of devices that chose it | while the VPN is On |
+| Device → AmneziaWG | UDP to the profile's `Endpoint` | AmneziaWG keys; the server accepts only the peer's own address | the VPN's Reaches (longest prefix wins), or everything as the exit | direct; inside the carriers as `FT_IP` UDP when no handshake within 10 s |
 
 ## Starting a region
 
@@ -131,10 +135,34 @@ flowchart LR
   go, and the relay opens the connection on the ground. A new site costs one satellite round trip
   instead of three. TLS is end to end. The relay forwards ciphertext.
 - **Other traffic** (other apps, UDP) is sent as IP packets through the same carriers.
-- **Home addresses** go to AmneziaWG, from the address your AmneziaWG profile gives this device.
-  When UDP doesn't get through (common on planes), AmneziaWG rides inside satmux to your home's
-  public address, and back to direct after a network change.
-- **Stealth Mode** sends all traffic through AmneziaWG. No satmux carriers are opened.
+- **Your VPNs' addresses** go to that VPN (the most specific Reaches wins), from the address its
+  profile gives this device. When UDP doesn't get through (common on planes), the VPN rides inside
+  satmux to its server's public address, and back to direct after a network change. A VPN chosen as
+  the exit takes everything else.
+- **Can't Connect:** when the internet works but no relay answers on 8444, 993 or 443, the tunnel
+  holds traffic and the app asks: use one of your VPNs, try again, or go without satmux until the
+  network changes.
+
+## VPNs on your servers
+
+```mermaid
+flowchart LR
+  phone["Device"] == "TLS carriers" ==> srv["Your server<br/>(Runs On)"]
+  srv -- "device chose it as exit,<br/>or its ranges are On" --> wg["wireguard-go /<br/>amneziawg-go"]
+  wg -- "UDP" --> vpn["The VPN's server<br/>(office, cabin, provider)"]
+  srv -- "everything else" --> internet(("Internet"))
+  ctl["satmuxctl"] -- "signed push with<br/>that server's VPNs" --> srv
+```
+
+- satmuxctl keeps the profiles (`vpns.json`). Each push to a server carries only the VPNs that run
+  there, keys included, signed with the admin key, over TLS to the pinned certificate.
+- The server runs one userspace WireGuard process per VPN (no kernel module), hands it the key over
+  its control socket and keeps nothing on disk. It forgets a VPN when a push no longer lists it.
+- Each device address that chose something gets its own routing table and an `ip rule` for its
+  address; the kernel picks the longest prefix. NAT onto the VPN's address is the relay's existing
+  rule. A VPN that is down blackholes its ranges.
+- Devices choose through the tunnel gateway (`/vpn.json`, `/vpn/select`): [PROTOCOL.md](PROTOCOL.md) 3.5.
+- satmux.py only. The Rust relay ignores VPNs; the page then says the server needs an update.
 
 See [HOW-IT-WORKS.md](HOW-IT-WORKS.md) for the details behind each box, [PROTOCOL.md](PROTOCOL.md)
 for the wire format and [SECURITY.md](SECURITY.md) for the threat model.

@@ -1,11 +1,113 @@
 # Changelog
 
-## Unreleased
+## 0.9.0 (2026-12-13)
+
+- **Apps: new design (iPhone, iPad, Mac).** Home shows the status, the exit ("Automatic · Singapore
+  (Satmux) · 35 ms"), Connect, and Download, Upload and Quality. Settings (the gear) holds VPNs,
+  Statistics, Diagnostics, Connect On Demand, Control Page and About. First run: Scan QR Code or
+  Paste Link. On the Mac the menu bar panel is Home; the Settings window has the same pages.
+- **Apps: Exit.** Automatic picks the fastest relay; one of your own servers wins when it is within
+  20 ms of the fastest region (a region that is off counts a minute to start). Then the Satmux
+  regions (`relay=`, fastest three, the rest under More), Your Servers (the home relay and `srv=`
+  servers, by label) and Your VPNs (VPNs that carry everything). Allow Local Network Access (off by
+  default); the travel router's page stays reachable either way. Replaces Location.
+- **Apps: Your VPNs.** WireGuard and AmneziaWG profiles (amneziawg-go runs both), several at once:
+  each destination goes to the VPN whose Reaches match it most specifically, the rest through
+  satmux. Two VPNs with the same range can't both be on. Reaches and DNS are filled in from the
+  profile and editable; for a profile that carries everything the app suggests its own network. Each
+  VPN's UDP goes direct, or inside the carriers where UDP is blocked. Home Network and Stealth Mode
+  are gone: their profile becomes a VPN named Home (Stealth Mode: that VPN as the exit).
+- **Apps: Can't Connect.** When the internet works but no relay answers on 8444, 993 or 443 and
+  there is no login page, the tunnel holds all traffic, says "Can't connect on this network." and
+  the app offers Use <VPN>, Try Again or Use Without Satmux (until the network changes).
+- **Apps: your servers and their VPNs.** The app reads your servers (`srv=`) and the VPNs they run
+  (`vpn=`, docs/PROTOCOL.md 3.5). Through the gateway of the server the tunnel runs through it reads
+  `/vpn.json` (state) and sends its choice with `POST /vpn/select`, again after every reconnect. Names
+  under a chosen VPN's `domains` go to its `dns`; a server VPN as the exit answers all DNS. A server
+  that answers 404 shows its VPNs as Unavailable.
+- **Android: the same design.** Home (status, the exit line, Connect, Download, Upload, Quality,
+  Statistics), Exit (Automatic, Satmux regions with latency and Fastest, Your Servers, Your VPNs,
+  Allow Local Network Access), Settings (VPNs, Statistics, Diagnostics, Control Page, About), the
+  server VPN pages and the new first run. Can't Connect holds traffic, posts a notification and
+  offers Try Again or Use Without Satmux; a login page shows Wi-Fi Login Needed. Replaces Location.
+- **Android: your servers and their VPNs.** The app reads `srv=` and `vpn=`, picks among your
+  servers like the Apple apps, and talks to the server's tunnel gateway (`/vpn.json`,
+  `POST /vpn/select`, `regions.json`) through the tunnel: the app is outside its own VPN, so the
+  Rust core sends that request as packets inside the tunnel (`SatmuxCore.gateway`). A server VPN as
+  the exit answers all DNS. Not yet: DNS by domain for server VPNs.
+- **Android: VPNs on this device, not yet.** Their profiles, routing table, Add VPN and VPN pages
+  are in place behind a build flag (`-Psatmux.deviceVPNs`, off); the WireGuard packet path inside
+  the one Android TUN is still to come.
+- **Windows: the same design in the tray menu.** The status ("Connected · Automatic · Singapore
+  (Satmux)"), Connect, Exit (Automatic, Satmux regions with latency and the fastest marked, Your
+  Servers, Your VPNs), VPNs (server VPNs with a check to turn them on, Add VPN… for a `.conf`), Allow
+  Local Network Access (off: the local network goes through Satmux too), Paste Link, Diagnostics….
+  Server VPNs work as in the other apps; their `domains` go to their `dns` through Windows' name
+  resolution policy. Can't Connect holds traffic, shows "Can't connect on this network." and asks
+  Try Again or Use Without Satmux. VPNs on this PC are listed but not available yet. The tray icon
+  is the app's own (tray-icon is gone), so the menu is current each time it opens.
+- **Rust core: `srv=` and `vpn=`.** The profile parser reads your servers and their VPNs; your
+  servers join the relays the apps can use (Android and Windows).
+
+- **satmuxctl: Your Servers.** Servers you run besides the home relay, each with a name people see
+  (`Parents’ House`) and a DNS name (`parents-house.vpn.example.com`). satmuxctl pushes each one the
+  keyring derived for its name, pins its certificate on first contact and, with Cloudflare, keeps an
+  A record for a public IPv4. Profiles list pinned servers in a new `srv` parameter that current apps
+  ignore. The page has a Your Servers section (status, connected devices, version, last update; Add
+  Server, Edit, Remove Server). Devices get a display name (`Work Laptop`) and can be renamed.
+  Setup: docs/SETUP.md, "More servers".
+- **Pairing new servers.** Add Server makes a one-time code (4 characters, 15 minutes) and an install
+  command with satmuxctl's key, the server's name and `--pair CODE@<home relay>`. The new relay posts
+  the code, its address and its certificate pin to the home relay (`satmux.py pair`, run once by
+  `ground-relay.sh install --pair`; `satmux.py server --pair` does the same on start). The home relay
+  keeps requests only for codes satmuxctl has open (sent with each push), limited in size, rate and
+  number, and returns them in its push report. The page shows each one with Approve and Decline;
+  Approve adds the server with the pin from the request, checked on the first push. Enter Address
+  Instead keeps the manual way. The Rust relay answers pairing requests too. Security: docs/SECURITY.md.
+- **One-command server install.** Add Server's command is now
+  `curl -fsSL https://github.com/quinneydavid/satmux-go/releases/download/vX.Y.Z/relay.sh | sudo sh -s -- --pair ...`,
+  for satmuxctl's own version. `deploy/relay.sh` downloads the relay bundle of that release, checks
+  its SHA-256 (written into relay.sh at release time), unpacks it and runs `ground-relay.sh install`.
+  Debian and Ubuntu only; off x86_64 the bundle's Rust relay is left out and satmux.py runs. A new
+  release workflow builds `satmux-relay-X.Y.Z.tar.gz`, `relay.sh` and `SHA256SUMS`
+  (`scripts/relay-release.py`, `make relay-release`) and attaches them to the v* release.
+  Installing from a git checkout still works: docs/SETUP.md, "More servers".
+- **Device status.** Relay push reports list each device: connected now, last seen, carriers. The
+  page merges the reports of all your servers into a Status column on Devices ("Connected · Home",
+  "Last seen 2 h ago").
+- **Router: Second Network.** Settings › Second Network: on or off, Exit (Home or one of your
+  servers from the profile's `srv` list), Name, Password. Its client connects to the chosen server.
+  The name follows the exit (`satmux-2062-home`, `satmux-2062-parents-house`) until you give it one
+  of its own; the password stays when the exit changes.
+- **Router: Airplane Mode on the side switch.** Away from the dot, our Wi-Fi networks stop
+  broadcasting; joining the plane's Wi-Fi and Ethernet keep working. Read from the switch itself,
+  also at boot. The page shows a banner. Stealth Mode is gone (routers in it go back to satmux).
+- **Router: Satmux Can't Connect.** When the uplink reaches the internet but no relay port answers
+  (8444, 993, 443), devices' web pages go to the router page: Try Again, or Use Without Satmux until
+  the network changes. Nothing leaves unprotected until then. Login pages still show Login Required.
+- **Router page wording.** Quality (Good, Fair, Poor) replaces Carriers on the main page;
+  Diagnostics shows Links and Fast Opens Today. Accelerate VPN is no longer a switch (always on).
+  "Satmux Link" is now "Device Link".
+
+- **VPNs on your servers.** A VPNs section on the page imports WireGuard and AmneziaWG profiles
+  (Choose File, drop or Paste) and runs each on one of your servers (Runs On, never a region) for the
+  devices you tick. Reaches (addresses, DNS) comes from the profile. A VPN that reaches everything is
+  an exit choice; any other reaches its ranges whenever it is on. Several can run at once (longest
+  prefix wins; overlapping ranges are flagged). Each push carries that server's VPNs, keys included,
+  signed on their own (`satmux/vpns/1`); satmux.py runs them with wireguard-go or amneziawg-go,
+  keeps the keys in memory only and reports each VPN's handshake and traffic. Devices get a `vpn`
+  profile parameter per VPN and choose through the tunnel gateway (`GET /vpn.json`,
+  `POST /vpn/select`). The apps follow in another release; the Rust relay ignores VPNs for now.
+  Contract: docs/PROTOCOL.md 3.5. Security: docs/SECURITY.md, "VPN keys".
+
+## 0.8.8 (2026-12-13)
 
 - **satmuxctl page for desktop.** A sidebar (Devices, Regions, Settings) and a devices table with Copy
   Link, QR Code and Edit on each row. Add Device asks the type (iPhone or iPad, Android, Mac, Windows
   PC, Router) and shows that device's set-up steps: a QR code for phones, Copy Link and Paste Link for
   Mac and Windows, Set Up Router for routers. Settings moved off the devices page.
+- **Router packages: no stale Rust binaries.** `scripts/build-router-ipk.sh` stops when a binary is
+  older than the Rust sources (the first 0.8.7 packages built here carried the day before's router API).
 
 ## 0.8.7 (2026-12-12)
 

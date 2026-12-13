@@ -6,7 +6,7 @@ RUFF = $(UV) run -q --with ruff ruff
 SWIFT_IMAGE ?= swift:6.1-noble
 SWIFTLINT_IMAGE ?= ghcr.io/realm/swiftlint:0.59.1
 
-.PHONY: windows android android-image android-test android-lab android-lab-connect android-release test test-rust-relay rust-relay swift-rust-test lint test-root vectors swift-test swift-lint swift-probe-test image uv relay-userdata awg-test rust-image rust-test rust-lint rust-router
+.PHONY: windows android android-image android-test android-lab android-lab-connect android-release test test-rust-relay rust-relay swift-rust-test lint test-root vectors swift-test swift-lint swift-probe-test image uv relay-userdata relay-release awg-test rust-image rust-test rust-lint rust-router
 
 uv:
 	@test -x "$(UV)" || curl -LsSf https://astral.sh/uv/install.sh | sh
@@ -20,7 +20,7 @@ test: uv
 # neither is there.
 RUST_TESTED = -p satmux-relay -p satmux-tunnel -p satmux-routerapi -p satmux-android -p satmux-client -p satmux-windows
 RELAY_TESTS = tests/test_protocol.py tests/test_v5.py tests/test_keyring_push.py tests/test_stats.py \
-  tests/test_authority.py tests/test_client_e2e.py
+  tests/test_authority.py tests/test_pairing.py tests/test_client_e2e.py
 test-rust-relay: uv
 	@if command -v cargo >/dev/null; then cd rust && cargo test -q --locked $(RUST_TESTED) && cargo build -q --locked --release $(RUST_TESTED); \
 	elif command -v docker >/dev/null; then $(MAKE) -s rust-image && $(RUST_RUN) sh -c 'cargo test -q --locked $(RUST_TESTED) && cargo build -q --locked --release $(RUST_TESTED)'; \
@@ -34,7 +34,7 @@ test-rust-relay: uv
 	  rust/target/release/satmux-android-probe --profile '{profile}' --relay '{relay}'
 
 lint: uv
-	$(RUFF) check satmux.py satmuxctl.py starlink.py scripts/relay-userdata.py tests bin/satmux-get bin/satmux-bench router/openwrt/satmux/files/usr/share/satmux/routerapi.py
+	$(RUFF) check satmux.py satmuxctl.py starlink.py scripts/relay-userdata.py scripts/relay-release.py tests bin/satmux-get bin/satmux-bench router/openwrt/satmux/files/usr/share/satmux/routerapi.py
 	python3 -m py_compile satmux.py satmuxctl.py starlink.py
 
 # Real kernel TUN + NAT (needs sudo, /dev/net/tun, internet).
@@ -83,6 +83,12 @@ relay-userdata:
 awg-test:
 	@if command -v go >/dev/null; then cd apple/AmneziaWG && GOTOOLCHAIN=auto go vet ./... && GOTOOLCHAIN=auto go test -count=1 ./satmuxawg; \
 	else docker run --rm -v "$(CURDIR)/apple/AmneziaWG":/src -w /src -e GOTOOLCHAIN=auto golang:1.24 sh -c 'go vet ./... && go test -count=1 ./satmuxawg'; fi
+
+# The relay install files for this commit in dist/ (the release workflow attaches them to v* releases):
+# make relay-release [REPO=owner/name] [RUST=1]
+REPO ?= quinneydavid/satmux-go
+relay-release:
+	python3 scripts/relay-release.py --repo $(REPO) $(if $(RUST),--relay-bin $(RELAY_BIN)) --out dist
 
 # Rust workspace (rust/): core crate and probe, in Docker with the pinned nightly.
 RUST_IMAGE ?= satmux-rust:dev

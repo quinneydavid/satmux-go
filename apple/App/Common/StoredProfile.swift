@@ -5,6 +5,7 @@ import Security
 
 /// How a profile is kept: host, port, pin and name in the VPN configuration's providerConfiguration;
 /// the PSK in the keychain (shared access group), referenced by the configuration's passwordReference.
+/// The VPNs on this device are listed in the providerConfiguration; each config is a keychain item.
 enum StoredProfile {
     static let keyHost = "host"
     static let keyPort = "port"
@@ -14,103 +15,98 @@ enum StoredProfile {
     static let keyAltPorts = "altPorts"
     static let keyRelays = "relays"
     static let keyDerivation = "kd"
+    static let keyServers = "servers"
+    static let keyRelayVPNs = "relayVPNs"
     static let keyCarriers = "carriers"
     static let keyFastWeb = "fastWeb"
-    static let keyHomeOnly = "homeOnly"
-    static let keyHomeNetwork = "homeNetwork"
-    static let keyAmneziaOnly = "amneziaOnly"
     static let keyRustCore = "rustCore"
-    /// A chosen region: its key, and the relay to dial (from the home relay's signed region list).
-    static let keyRegion = "region"
-    static let keyRegionHost = "regionHost"
-    static let keyRegionPort = "regionPort"
-    static let keyRegionPin = "regionPin"
-    static let keyRegionAddress = "regionAddress"
-    /// When the app asked the server to start the chosen region (seconds since 1970): the tunnel then
-    /// says so in a notification when it is ready, or when it did not start.
-    static let keyRegionStart = "regionStart"
-    /// The Amnezia profile (an AmneziaWG client .conf: private key inside) is a keychain item; the
-    /// configuration keeps its persistent reference and, for display, the server it names.
-    static let keyAmneziaRef = "amneziaRef"
-    static let keyAmneziaServer = "amneziaServer"
-    static let amneziaAccount = "amnezia"
+    /// Where traffic leaves (`ExitChoice.rawValue`).
+    static let keyExit = "exit"
+    static let keyAllowLocal = "allowLocal"
+    /// Can't Connect › Use <VPN>: that VPN alone, until the network changes.
+    static let keyDirectVPN = "directVPN"
+    /// The VPNs on this device ([VPNProfile] as JSON) and, by id, each config's keychain reference.
+    static let keyVPNs = "vpns"
+    static let keyVPNRefs = "vpnRefs"
+    /// Before VPNs: one AmneziaWG profile (Home Network, Stealth Mode) and Location Home. Read once to
+    /// migrate (`VPNMigration`), then removed.
+    static let legacyHomeOnly = "homeOnly"
+    static let legacyHomeNetwork = "homeNetwork"
+    static let legacyAmneziaOnly = "amneziaOnly"
+    static let legacyAmneziaRef = "amneziaRef"
+    static let legacyAmneziaServer = "amneziaServer"
+    static let legacyRegionKeys = ["region", "regionHost", "regionPort", "regionPin", "regionAddress", "regionStart"]
+    static let legacyAmneziaAccount = "amnezia"
+    /// The id a migrated home network profile gets.
+    static let migratedVPNID = "home"
     static let defaultCarriers = 6
 
     /// App settings kept next to the profile (they survive importing a new profile).
     struct Options: Equatable {
         /// Stream mode for apps that use the system proxy (local HTTPS proxy in the extension).
         var fastWeb = true
-        /// Use only the home relay, never a cloud region: one exit IP, always home.
-        var homeOnly = false
-        /// The home network through AmneziaWG (needs an Amnezia profile).
-        var homeNetwork = false
-        /// Stealth: AmneziaWG only, no satmux connections at all (needs an Amnezia profile).
-        var amneziaOnly = false
-        /// Location set to one region: its key and relay (nil: Automatic or Home).
-        var region: ChosenRegion?
-        /// Set when the chosen region was off and the app just asked for it to start.
-        var regionStart: Double?
+        var exit: ExitChoice = .automatic
+        /// Printers and TVs on this Wi-Fi stay reachable (the router page and login pages always are).
+        var allowLocalNetwork = false
+        /// Can't Connect › Use <VPN>: only that VPN, no Satmux, until the network changes.
+        var directVPN: String?
         /// The tunnel on the Rust core instead of the Swift engine (only when the core is built in).
         var rustCore = false
     }
 
-    struct ChosenRegion: Equatable {
-        var key: String
-        var host: String
-        var port: UInt16
-        var pin: Data
-        /// The region relay's IP address, dialled instead of `host` (a freshly created DNS name may
-        /// be cached as missing); the key is still derived for `host` and the pin still checked.
-        var address: String?
-    }
-
     static func options(from proto: NETunnelProviderProtocol?) -> Options {
         let cfg = proto?.providerConfiguration ?? [:]
-        // Location is Automatic or Home: a region chosen in an older version counts as Automatic.
-        return Options(fastWeb: cfg[keyFastWeb] as? Bool ?? true, homeOnly: cfg[keyHomeOnly] as? Bool ?? false,
-                       homeNetwork: cfg[keyHomeNetwork] as? Bool ?? false, amneziaOnly: cfg[keyAmneziaOnly] as? Bool ?? false,
-                       region: nil, regionStart: nil, rustCore: cfg[keyRustCore] as? Bool ?? false)
+        var exit = (cfg[keyExit] as? String).flatMap(ExitChoice.init(rawValue:)) ?? .automatic
+        if cfg[keyExit] == nil, cfg[keyVPNs] == nil {   // not migrated yet: the same answer the app will store
+            exit = migration(cfg).exit
+        }
+        return Options(fastWeb: cfg[keyFastWeb] as? Bool ?? true, exit: exit,
+                       allowLocalNetwork: cfg[keyAllowLocal] as? Bool ?? false,
+                       directVPN: cfg[keyDirectVPN] as? String, rustCore: cfg[keyRustCore] as? Bool ?? false)
     }
 
-    /// Writes the options into a provider configuration (the region keys are removed for none).
+    /// Writes the options into a provider configuration.
     static func store(_ options: Options, into cfg: inout [String: Any]) {
         cfg[keyFastWeb] = options.fastWeb
-        cfg[keyHomeOnly] = options.homeOnly
-        cfg[keyHomeNetwork] = options.homeNetwork
-        cfg[keyAmneziaOnly] = options.amneziaOnly
+        cfg[keyExit] = options.exit.rawValue
+        cfg[keyAllowLocal] = options.allowLocalNetwork
+        cfg[keyDirectVPN] = options.directVPN
         cfg[keyRustCore] = options.rustCore
-        if let region = options.region {
-            cfg[keyRegion] = region.key
-            cfg[keyRegionHost] = region.host
-            cfg[keyRegionPort] = Int(region.port)
-            cfg[keyRegionPin] = region.pin.hexString
-            cfg[keyRegionAddress] = region.address
-            cfg[keyRegionStart] = options.regionStart
-        } else {
-            for key in [keyRegion, keyRegionHost, keyRegionPort, keyRegionPin, keyRegionAddress, keyRegionStart] {
-                cfg.removeValue(forKey: key)
-            }
-        }
     }
 
-    /// True when the text looks like an AmneziaWG/WireGuard client config.
-    static func isAmneziaConfig(_ text: String) -> Bool {
-        text.contains("[Interface]") && text.contains("[Peer]") && text.range(of: "PrivateKey", options: .caseInsensitive) != nil
+    // MARK: VPNs
+
+    /// The VPNs of a configuration; one migrated from the home network profile when it has none yet.
+    static func vpns(from proto: NETunnelProviderProtocol?) -> [VPNProfile] {
+        let cfg = proto?.providerConfiguration ?? [:]
+        if let data = cfg[keyVPNs] as? Data { return (try? JSONDecoder().decode([VPNProfile].self, from: data)) ?? [] }
+        return migration(cfg).vpn.map { [$0] } ?? []
     }
 
-    /// The Endpoint host of an Amnezia config (shown in the app; not secret like the key).
-    static func amneziaServer(in text: String) -> String? {
-        for line in text.split(whereSeparator: \.isNewline) {
-            let parts = line.split(separator: "=", maxSplits: 1).map { $0.trimmingCharacters(in: .whitespaces) }
-            if parts.count == 2, parts[0].lowercased() == "endpoint" { return parts[1] }
-        }
+    static func store(_ vpns: [VPNProfile], into cfg: inout [String: Any]) {
+        cfg[keyVPNs] = try? JSONEncoder().encode(vpns)
+    }
+
+    /// A VPN's config text (private key inside), from the keychain.
+    static func vpnConfig(_ id: String, from proto: NETunnelProviderProtocol?) -> String? {
+        let cfg = proto?.providerConfiguration ?? [:]
+        let refs = cfg[keyVPNRefs] as? [String: Data] ?? [:]
+        if let ref = refs[id], let data = try? readSecret(persistentRef: ref) { return String(bytes: data, encoding: .utf8) }
+        if id == migratedVPNID, cfg[keyVPNs] == nil { return legacyAmneziaConfig(cfg) }
         return nil
     }
 
-    /// The Amnezia config text of a configuration (tunnel extension), or nil when there is none.
-    static func amneziaConfig(from proto: NETunnelProviderProtocol?) -> String? {
-        guard let ref = proto?.providerConfiguration?[keyAmneziaRef] as? Data,
-              let data = try? readSecret(persistentRef: ref) else { return nil }
+    static func vpnAccount(_ id: String) -> String { "vpn.\(id)" }
+
+    /// What the settings of an earlier version become.
+    static func migration(_ cfg: [String: Any]) -> VPNMigration.Result {
+        VPNMigration.migrate(.init(config: legacyAmneziaConfig(cfg), homeNetwork: cfg[legacyHomeNetwork] as? Bool ?? false,
+                                   stealth: cfg[legacyAmneziaOnly] as? Bool ?? false, homeOnly: cfg[legacyHomeOnly] as? Bool ?? false,
+                                   homeHost: cfg[keyHost] as? String ?? ""), id: migratedVPNID)
+    }
+
+    private static func legacyAmneziaConfig(_ cfg: [String: Any]) -> String? {
+        guard let ref = cfg[legacyAmneziaRef] as? Data, let data = try? readSecret(persistentRef: ref) else { return nil }
         return String(bytes: data, encoding: .utf8)
     }
 
@@ -122,8 +118,8 @@ enum StoredProfile {
         var errorDescription: String? {
             switch self {
             case .keychain(let status): return "Keychain error \(status)"
-            case .missingConfiguration: return "The VPN configuration has no satmux profile"
-            case .missingSecret: return "The profile's key is missing from the keychain; import the profile again"
+            case .missingConfiguration: return "No Satmux link."
+            case .missingSecret: return "Key missing. Add the link again."
             }
         }
     }
@@ -140,7 +136,11 @@ enum StoredProfile {
          keyRelays: profile.relays.map {
              ["host": $0.host, "port": Int($0.port), "pin": $0.pin.hexString] as [String: Any]
          },
-         keyDerivation: profile.keyDerivation]
+         keyDerivation: profile.keyDerivation,
+         keyServers: profile.servers.map {
+             ["name": $0.name, "port": Int($0.port), "pin": $0.pin.hexString, "label": $0.label] as [String: Any]
+         }]
+        cfg[keyRelayVPNs] = try? JSONEncoder().encode(profile.relayVPNs)
         store(options, into: &cfg)
         return cfg
     }
@@ -156,10 +156,16 @@ enum StoredProfile {
                   let rPin = Data(hexString: item["pin"] as? String ?? ""), rPin.count == 32 else { return nil }
             return RelayEndpoint(host: rHost, port: UInt16(clamping: rPort), pin: rPin)
         }
+        let servers: [OwnServer] = (cfg[keyServers] as? [[String: Any]] ?? []).compactMap { item in
+            guard let name = item["name"] as? String, let port = item["port"] as? Int,
+                  let pin = Data(hexString: item["pin"] as? String ?? ""), pin.count == 32 else { return nil }
+            return OwnServer(name: name, port: UInt16(clamping: port), pin: pin, label: item["label"] as? String ?? "")
+        }
+        let relayVPNs = (cfg[keyRelayVPNs] as? Data).flatMap { try? JSONDecoder().decode([RelayVPN].self, from: $0) } ?? []
         return Profile(host: host, port: UInt16(clamping: port), psk: Data(), pin: pin, name: cfg[keyName] as? String ?? "",
                        proto: UInt8(clamping: cfg[keyProto] as? Int ?? 4),
                        altPorts: (cfg[keyAltPorts] as? [Int] ?? []).map { UInt16(clamping: $0) },
-                       relays: relays, keyDerivation: cfg[keyDerivation] as? Bool ?? false)
+                       relays: relays, keyDerivation: cfg[keyDerivation] as? Bool ?? false, servers: servers, relayVPNs: relayVPNs)
     }
 
     /// Full profile, PSK included (used by the tunnel extension).

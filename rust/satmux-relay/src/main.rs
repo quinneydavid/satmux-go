@@ -11,6 +11,7 @@ mod fetch;
 mod http;
 mod httpc;
 mod net;
+mod pair;
 mod places;
 mod policy;
 mod server;

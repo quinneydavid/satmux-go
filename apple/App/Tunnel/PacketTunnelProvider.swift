@@ -32,33 +32,37 @@ final class PacketFlowIO: PacketIO {
 /// the relay forwards them with NAT. TLS from apps stays end to end (the relay only sees packets).
 final class PacketTunnelProvider: NEPacketTunnelProvider {
     private let log = Logger(subsystem: "satmux", category: "tunnel")
-    private let control = DispatchQueue(label: "satmux.relays")
+    let control = DispatchQueue(label: "satmux.relays")
     /// One queue for every engine and the local proxy (the proxy hands streams to the current engine).
-    private let tunnelQueue = DispatchQueue(label: "satmux.tunnel")
+    let tunnelQueue = DispatchQueue(label: "satmux.tunnel")
     private var proxy: LocalHTTPSProxy?
     /// The local proxy's port in the tunnel settings (Fast web), nil when off. On tunnelQueue.
     private var proxyPort: UInt16?
     private let speedTest = TunnelSpeedTest()
-    private var profileOptions = StoredProfile.Options()
-    /// The home network over AmneziaWG (Home network on), or everything over it (Amnezia only).
-    private var home: HomeNetwork?
-    private var stealth: StealthTunnel?
+    var profileOptions = StoredProfile.Options()
+    /// The VPNs on this device that run next to Satmux, or (Can't Connect › Use <VPN>) one VPN alone.
+    var vpnSet: DeviceVPNSet?
+    var direct: DirectTunnel?
+    /// No relay answers although the internet works: traffic is held until the user chooses.
+    var holding = false
+    var holdTimer: DispatchSourceTimer?
+    /// The travel router's page (satmux.router) when it resolves to a private address: never in the tunnel.
+    var routerPageAddress: String?
+    /// Names under a server VPN's domains go to its resolver (rules from the app). tunnelQueue.
+    let dnsRedirect = DNSRedirect()
+    /// The resolvers of the server VPN chosen as the exit (empty: none chosen).
+    var exitDNS: [String] = []
     private var engine: (any TunnelEngine)?
     /// Rust Engine on, but the Rust core failed where the Swift engine worked: Swift for this run.
     private var rustFailed = false
     private var pathMonitor: NWPathMonitor?
     private var lastPathSignature: String?
-    private var running = false
-    private var profile: Profile?
-    /// With a region chosen: the home relay, used when the region does not answer.
-    private var regionFallback: Profile?
-    /// The profile as stored (the home relay and its relays), before any region is chosen.
-    private var homeProfile: Profile?
-    /// Where traffic leaves, for the widgets: set while a chosen region or its Home fallback is in
-    /// use; otherwise worked out from the relay.
-    private var placeOverride: String?
-    /// While running through Home because the chosen region did not answer: checks for it.
-    private var regionTimer: DispatchSourceTimer?
+    var running = false
+    var profile: Profile?
+    /// With one relay chosen as the exit: every relay (Automatic), used when that one does not answer.
+    var exitFallback: Profile?
+    /// The profile as stored (the home relay and its relays), before an exit is chosen.
+    var homeProfile: Profile?
     private var carriers = 6
     /// The single-relay profile in use and its last handshake time.
     private var current: RelayProbe?
@@ -76,8 +80,8 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     private var exitMoved = false
     private var noCarrierSince: Date?
     private var switching = false
-    private let events = TunnelEventLog()
-    private var memoryPeak: Double = 0
+    let events = TunnelEventLog()
+    var memoryPeak: Double = 0
     private var memoryTimer: DispatchSourceTimer?
     private var asleepSince: Date?
     /// Ground exits change rarely (a gateway handover, or Starlink moving region over hours).
@@ -96,14 +100,9 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             carriers = loaded.1
             profileOptions = StoredProfile.options(from: proto)
             homeProfile = profile
-            if let region = profileOptions.region, let home = profile {   // Location: one region
-                var homeOnly = home
-                homeOnly.relays = []
-                regionFallback = homeOnly
-                placeOverride = RegionNames.city(region.key)
-                profile = Self.regionProfile(region, address: region.address, home: home)
-            } else if profileOptions.homeOnly {
-                profile?.relays = []   // the home relay only: one exit IP
+            if let host = exitRelayHost, let full = profile, let single = full.only(host) {   // Exit: one relay
+                exitFallback = full
+                profile = single
             }
         } catch {
             log.error("cannot load profile: \(error.localizedDescription, privacy: .public)")
@@ -115,21 +114,14 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         if events.previousRunEndedAbruptly {
             events.add("previous run ended without a stop: iOS ended the extension (memory/CPU limit or crash)")
         }
-        let amnezia = StoredProfile.amneziaConfig(from: proto)
-        if profileOptions.amneziaOnly {
-            startStealth(amnezia, completionHandler: completionHandler)
+        resolveRouterPage()
+        if let id = profileOptions.directVPN {
+            startDirect(id, proto: proto, completionHandler: completionHandler)
             return
         }
-        if profileOptions.homeNetwork, let amnezia = amnezia {
-            let home = HomeNetwork(config: amnezia, queue: tunnelQueue) { [weak self] line in self?.events.add(line) }
-            do {
-                try home.start()
-                self.home = home
-            } catch {
-                events.add("home network off: \(error.localizedDescription)")
-            }
-        }
-        events.add("start: \(profile.endpoints.count) relay(s), \(carriers) carriers, memory \(Self.mb(TunnelEventLog.footprintMB()))")
+        startVPNs(proto: proto)
+        events.add("start: \(profile.endpoints.count) relay(s), \(carriers) carriers, exit \(profileOptions.exit.rawValue), "
+                   + "memory \(Self.mb(TunnelEventLog.footprintMB()))")
         startMemoryWatch()
         RelayChooser(factory: NWCarrierTransportFactory(), queue: control).probe(profile) { [weak self] ranked in
             guard let self = self else { return }
@@ -138,15 +130,11 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                 self.log.info("relay \(probe.endpoint.host, privacy: .public): \(state, privacy: .public)")
             }
             let answered = ranked.filter(\.answered)
-            if answered.isEmpty, let home = self.regionFallback {   // the region is off or not reachable
-                self.events.add("region \(profile.host) not reachable: using Home")
-                self.regionFallback = nil
-                self.profile = home
-                self.placeOverride = "Home"
-                if let region = self.profileOptions.region, let stored = self.homeProfile {
-                    self.waitForRegion(region, home: stored)
-                }
-                RelayChooser(factory: NWCarrierTransportFactory(), queue: self.control).probe(home) { [weak self] ranked in
+            if answered.isEmpty, let all = self.exitFallback {   // the chosen relay is off or not reachable
+                self.events.add("exit \(profile.host) not reachable: using Automatic")
+                self.exitFallback = nil
+                self.profile = all
+                RelayChooser(factory: NWCarrierTransportFactory(), queue: self.control).probe(all) { [weak self] ranked in
                     self?.startFirst(of: ranked.filter(\.answered), completionHandler: completionHandler)
                 }
                 return
@@ -155,115 +143,19 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         }
     }
 
-    /// The relay to dial for a chosen region. With its address known, the address is dialled (a new
-    /// region's DNS name may be cached as missing); the key is the one derived for the region's name,
-    /// and the pin is still checked.
-    static func regionProfile(_ region: StoredProfile.ChosenRegion, address: String?, home: Profile) -> Profile {
-        if let address = address, !address.isEmpty {
-            let key = home.keyDerivation ? Profile.relayKey(deviceKey: home.psk, relayName: region.host) : home.psk
-            return Profile(host: address, port: region.port, psk: key, pin: region.pin, name: home.name,
-                           proto: home.proto, altPorts: home.altPorts, relays: [], keyDerivation: false)
-        }
-        return Profile(host: region.host, port: region.port, psk: home.psk, pin: region.pin, name: home.name,
-                       proto: home.proto, altPorts: home.altPorts, relays: [], keyDerivation: home.keyDerivation)
-    }
-
-    /// Running through Home because the chosen region did not answer (it is starting, or off): checks
-    /// every 15 s, then every 2 minutes after the first 6, and moves to the region once it answers.
-    /// When the app had just asked for it to start, a notification says it is ready, or that it did
-    /// not start. This keeps working with the app closed.
-    private func waitForRegion(_ region: StoredProfile.ChosenRegion, home: Profile) {
-        regionTimer?.cancel()
-        let city = RegionNames.city(region.key)
-        let started = Date()
-        let requested = profileOptions.regionStart.map { Date().timeIntervalSince1970 - $0 < 600 } ?? false
-        var toldFailure = false
-        var lastTry = Date.distantPast
-        let timer = DispatchSource.makeTimerSource(queue: control)
-        timer.schedule(deadline: .now() + 15, repeating: 15)
-        timer.setEventHandler { [weak self] in
-            guard let self = self, self.running, !self.switching else { return }
-            if Date().timeIntervalSince(started) > 360 {
-                if requested, !toldFailure {
-                    toldFailure = true
-                    self.notify("\(city) didn’t start", "Try again in a few minutes.")
-                }
-                guard Date().timeIntervalSince(lastTry) > 120 else { return }
-            }
-            lastTry = Date()
-            self.switching = true
-            Self.resolve(region.host) { address in
-                self.control.async {
-                    let target = Self.regionProfile(region, address: address ?? region.address, home: home)
-                    RelayChooser(factory: NWCarrierTransportFactory(), queue: self.control).probe(target) { ranked in
-                        guard self.running, let best = ranked.first(where: \.answered) else {
-                            self.switching = false
-                            return
-                        }
-                        self.events.add("region \(region.host) is up: moving to it")
-                        self.placeOverride = city
-                        self.startEngine(best) { error in
-                            self.control.async {
-                                self.switching = false
-                                if let error = error {
-                                    self.placeOverride = "Home"
-                                    self.events.add("region \(region.host) failed, staying on Home: \(error)")
-                                    return
-                                }
-                                self.regionTimer?.cancel()
-                                self.regionTimer = nil
-                                self.profile = target
-                                if requested { self.notify("\(city) is ready", "You’re connected through \(city).") }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        timer.resume()
-        regionTimer = timer
-    }
-
-    /// A name's IPv4 address from 1.1.1.1 over HTTPS, bypassing the system's cache, where a region's
-    /// new name may still be remembered as missing. Nil when it has none yet.
-    static func resolve(_ host: String, done: @escaping (String?) -> Void) {
-        var components = URLComponents(string: "https://1.1.1.1/dns-query")
-        components?.queryItems = [URLQueryItem(name: "name", value: host), URLQueryItem(name: "type", value: "A")]
-        guard let url = components?.url else {
-            done(nil)
-            return
-        }
-        var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 8)
-        request.setValue("application/dns-json", forHTTPHeaderField: "Accept")
-        let config = URLSessionConfiguration.ephemeral
-        config.connectionProxyDictionary = [:]
-        URLSession(configuration: config).dataTask(with: request) { data, _, _ in
-            struct Answer: Decodable {
-                let type: Int
-                let data: String
-            }
-            struct Reply: Decodable {
-                let answers: [Answer]?
-                enum CodingKeys: String, CodingKey { case answers = "Answer" }
-            }
-            let reply = data.flatMap { try? JSONDecoder().decode(Reply.self, from: $0) }
-            done(reply?.answers?.first { $0.type == 1 }?.data)
-        }.resume()
-    }
-
-    private func notify(_ title: String, _ body: String) {
+    func notify(_ title: String, _ body: String) {
         let content = UNMutableNotificationContent()
         content.title = title
         content.body = body
         UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: UUID().uuidString, content: content, trigger: nil))
     }
 
-    /// "Home", or the region's city, for the widgets.
+    /// "Home", the label of one of the user's servers, or the region's city, for the widgets.
     private func placeName(_ host: String) -> String {
-        if let place = placeOverride { return place }
-        if host == homeProfile?.host { return "Home" }
+        if host.lowercased() == homeProfile?.host.lowercased() { return "Home" }
+        if let server = homeProfile?.servers.first(where: { $0.name.lowercased() == host.lowercased() }) { return server.label }
         let label = host.split(separator: ".").first.map(String.init) ?? host
-        return RegionNames.cities[label] ?? "Home"
+        return RegionNames.cities[label] ?? host
     }
 
     /// Milliseconds to open a TCP connection (nil: no answer within 5 s).
@@ -289,11 +181,10 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     }
 
     /// Starts the tunnel on the fastest relay; when its tunnel does not come up, the next one.
-    private func startFirst(of candidates: [RelayProbe], completionHandler: @escaping (Error?) -> Void) {
+    func startFirst(of candidates: [RelayProbe], completionHandler: @escaping (Error?) -> Void) {
         guard let probe = candidates.first else {
             log.error("no relay answered")
-            events.add("stop: no relay answered")
-            completionHandler(RelayError.noRelayAnswered)
+            holdOrFail(completionHandler: completionHandler)
             return
         }
         startEngine(probe) { [weak self] error in
@@ -305,6 +196,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                 return
             }
             self.running = true
+            self.endHold()
             self.startPathMonitor()
             self.startRecheckTimer()
             completionHandler(nil)
@@ -394,8 +286,9 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             self.current = probe
             self.noCarrierSince = nil
         }
-        if let home = home {
-            tunnelQueue.async { home.attach(to: engine, tunnelAddress: config.ipv4, tunnelPrefix: config.prefix) }
+        tunnelQueue.async {
+            self.vpnSet?.attach(to: engine, tunnelAddress: config.ipv4, tunnelPrefix: config.prefix)
+            self.dnsRedirect.install(on: engine)
         }
         engine.attach(PacketFlowIO(flow: packetFlow))
         log.info("up via \(relayProfile.host, privacy: .public): address \(config.ipv4 ?? "-", privacy: .public)")
@@ -428,7 +321,8 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             self.current = probe
             self.noCarrierSince = nil
         }
-        home?.attach(to: engine, tunnelAddress: config.ipv4, tunnelPrefix: config.prefix)
+        vpnSet?.attach(to: engine, tunnelAddress: config.ipv4, tunnelPrefix: config.prefix)
+        dnsRedirect.install(on: engine)
         engine.attach(lane)
         if let previous = previous as? PacketTunnelEngine, previous.pool.readyCarriers.isEmpty,
            let old = lanes.values.first(where: { $0.engine === previous }) {
@@ -461,39 +355,12 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         }
     }
 
-    /// Amnezia only (stealth): AmneziaWG carries everything, no satmux connection is made.
-    private func startStealth(_ config: String?, completionHandler: @escaping (Error?) -> Void) {
-        guard let config = config else {
-            events.add("stop: Amnezia only is on but there is no Amnezia profile")
-            completionHandler(StoredProfile.StoreError.missingConfiguration)
-            return
-        }
-        do {
-            let stealth = try StealthTunnel(config: config, flow: packetFlow, queue: tunnelQueue)
-            self.stealth = stealth
-            events.add("stealth: AmneziaWG only, to \(stealth.tunnel.endpoint.map { IPv4Header.format($0.address) } ?? "?")")
-            setTunnelNetworkSettings(stealth.settings()) { [weak self] error in
-                if let error = error {
-                    stealth.stop()
-                    completionHandler(error)
-                    return
-                }
-                stealth.run()
-                self?.running = true
-                WidgetState(connected: true, place: "Home", ms: nil).save()
-                completionHandler(nil)
-            }
-        } catch {
-            events.add("stop: Amnezia profile did not start: \(error.localizedDescription)")
-            completionHandler(error)
-        }
-    }
-
     /// Fast web: the local HTTPS proxy (stream mode) for this engine. The Swift one is started once and
     /// moved to each new Swift engine; the Rust core runs its own. Nil port when it is off or could not
     /// start (the tunnel then runs packet mode only).
     private func startProxy(for engine: any TunnelEngine, completion: @escaping (UInt16?) -> Void) {
-        guard profileOptions.fastWeb else { completion(nil); return }
+        // With a VPN as the exit, HTTPS must reach it as packets, not as Satmux streams.
+        guard profileOptions.fastWeb, vpnSet?.exitID == nil else { completion(nil); return }
         if let rust = engine as? ProxyTunnelEngine {
             tunnelQueue.async {
                 self.proxy?.stop()
@@ -589,8 +456,9 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         memoryTimer = nil
         recheckTimer?.cancel()
         recheckTimer = nil
-        regionTimer?.cancel()
-        regionTimer = nil
+        holdTimer?.cancel()
+        holdTimer = nil
+        holding = false
         pathMonitor?.cancel()
         pathMonitor = nil
         engine?.stop()
@@ -601,14 +469,14 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             state.ms = nil
             state.save()
         }
-        let proxy = self.proxy, home = self.home, stealth = self.stealth
+        let proxy = self.proxy, vpns = self.vpnSet, direct = self.direct
         self.proxy = nil
-        self.home = nil
-        self.stealth = nil
+        self.vpnSet = nil
+        self.direct = nil
         tunnelQueue.async {
             proxy?.stop()
-            home?.stop()
-            stealth?.stop()
+            vpns?.stop()
+            direct?.stop()
         }
         completionHandler()
     }
@@ -626,7 +494,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             reply(speedTest.current())
             return
         }
-        guard let engine = engine, stealth == nil else {
+        guard let engine = engine, direct == nil else {
             reply(SpeedTestStatus(running: false, error: "Connect to run a speed test."))
             return
         }
@@ -703,19 +571,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             handleSpeedTest(String(text.dropFirst("speedtest ".count)), completionHandler: completionHandler)
             return
         }
-        if let stealth = stealth {   // Amnezia only: no satmux engine
-            var stats = TunnelStats()
-            stats.relay = "Home VPN (Stealth Mode)"
-            stats.packetsUp = stealth.packetsUp
-            stats.packetsDown = stealth.packetsDown
-            stats.homeNetwork = stealth.tunnel.lastHandshake.map { Date().timeIntervalSince($0) < 200 } == true
-                ? "connected" : "connecting…"
-            stats.memoryMB = TunnelEventLog.footprintMB()
-            stats.memoryPeakMB = memoryPeak
-            stats.events = events.recent()
-            completionHandler?(try? JSONEncoder().encode(stats))
-            return
-        }
+        if handleWithoutEngine(messageData, completionHandler: completionHandler) { return }
         guard let engine = engine else {
             completionHandler?(nil)
             return
@@ -728,8 +584,11 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         }
         var stats = engine.currentStats()
         stats.engine = engine is PacketTunnelEngine ? "Swift" : "Rust"
-        if let home = home {
-            stats.homeNetwork = tunnelQueue.sync { home.status }
+        stats.exit = profileOptions.exit.rawValue
+        if let vpns = vpnSet {
+            let statuses = tunnelQueue.sync { vpns.statuses }
+            stats.vpns = statuses
+            stats.homeNetwork = vpns.router.vpnIDs.first.flatMap { statuses[$0] }
         }
         stats.memoryMB = TunnelEventLog.footprintMB()
         stats.memoryPeakMB = memoryPeak
@@ -799,7 +658,7 @@ extension PacketTunnelProvider {
 // Helpers: memory watch, settings, address resolution, path monitor.
 extension PacketTunnelProvider {
     /// Every 10 s: the memory footprint, logged when it reaches a new 5 MB step above 20 MB.
-    private func startMemoryWatch() {
+    func startMemoryWatch() {
         let timer = DispatchSource.makeTimerSource(queue: control)
         timer.schedule(deadline: .now() + 10, repeating: 10)
         var lastLogged = 20.0
@@ -815,7 +674,7 @@ extension PacketTunnelProvider {
         memoryTimer = timer
     }
 
-    private static func mb(_ value: Double?) -> String {
+    static func mb(_ value: Double?) -> String {
         value.map { String(format: "%.1f MB", $0) } ?? "?"
     }
 
@@ -847,16 +706,20 @@ extension PacketTunnelProvider {
         let settings = NEPacketTunnelNetworkSettings(tunnelRemoteAddress: Self.remoteAddress(for: relayHost))
         let ipv4 = NEIPv4Settings(addresses: [address], subnetMasks: [IPv4Header.mask(prefix: config.prefix ?? 24)])
         ipv4.includedRoutes = [NEIPv4Route.default()]
+        ipv4.excludedRoutes = alwaysReachable
         settings.ipv4Settings = ipv4
         // The relay is IPv4 only. Route IPv6 into the tunnel anyway so it cannot bypass it; the
         // engine answers IPv6 TCP SYNs with a reset so apps fall back to IPv4 at once.
         let ipv6 = NEIPv6Settings(addresses: ["fd00:5a7:6d75::2"], networkPrefixLengths: [64])
         ipv6.includedRoutes = [NEIPv6Route.default()]
         settings.ipv6Settings = ipv6
-        // Home network with a resolver in the Amnezia profile: every lookup goes home (the home DNS,
-        // its filtering and encrypted upstream), through AmneziaWG.
-        let homeDNS = home?.dnsServers ?? []
-        let servers = homeDNS.isEmpty ? (config.dns ?? []) : homeDNS
+        // A VPN with a resolver inside what it reaches (or the exit VPN's): every lookup goes there
+        // (the home DNS, its filtering and encrypted upstream), through that VPN.
+        // With a server VPN as the exit, its resolvers answer everything (docs/PROTOCOL.md 3.5).
+        let vpnDNS = exitDNS.isEmpty ? vpnSet?.dnsServers ?? [] : exitDNS
+        let servers = vpnDNS.isEmpty ? (config.dns ?? []) : vpnDNS
+        let resolvers = Set((servers.isEmpty ? ["1.1.1.1"] : servers).compactMap(IPv4Header.parse))
+        tunnelQueue.async { self.dnsRedirect.systemResolvers = resolvers }
         let dns = NEDNSSettings(servers: servers.isEmpty ? ["1.1.1.1"] : servers)
         dns.matchDomains = [""]
         settings.dnsSettings = dns
@@ -871,6 +734,14 @@ extension PacketTunnelProvider {
             settings.proxySettings = proxy
         }
         setTunnelNetworkSettings(settings, completionHandler: completion)
+    }
+
+    /// The settings again (new DNS for a server VPN chosen as the exit). Any queue.
+    func reapplySettings() {
+        control.async {
+            guard let config = self.engine?.config, let host = self.current?.profile.host else { return }
+            self.apply(config, relayHost: host, proxyPort: self.proxyPort) { _ in }
+        }
     }
 
     /// NEPacketTunnelNetworkSettings wants an address; resolve a host name once.
@@ -905,7 +776,7 @@ extension PacketTunnelProvider {
             self.log.notice("network changed (\(signature, privacy: .public)): reconnecting carriers")
             self.events.add("reconnect: network changed (\(previous) -> \(signature))")
             self.engine?.reconnect()
-            self.tunnelQueue.async { self.home?.networkChanged() }
+            self.tunnelQueue.async { self.vpnSet?.networkChanged() }
         }
         monitor.start(queue: DispatchQueue(label: "satmux.path"))
         pathMonitor = monitor

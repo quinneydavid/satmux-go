@@ -20,6 +20,9 @@ public struct RelayEndpoint: Equatable, Codable {
 /// `relay=<host>:<port>~<pin>` (repeatable) adds relays; the client uses the one that answers fastest.
 /// `kd=1`: the key is a device key and each relay's key is derived from it for that relay's name
 /// (`Profile.relayKey`), so a relay holds nothing that works on any other relay.
+/// `srv=<name>:<port>~<pin>~<label>` (repeatable): a server the user runs besides the home relay
+/// (label percent-encoded). `vpn=<server>~<id>~<label>~<exit 0|1>~<cidrs>` (repeatable): a VPN that
+/// one of the user's servers runs (see `RelayVPN`). Malformed `srv` and `vpn` values are skipped.
 public struct Profile: Equatable, Codable {
     public var host: String
     public var port: UInt16
@@ -33,6 +36,10 @@ public struct Profile: Equatable, Codable {
     public var relays: [RelayEndpoint] = []
     /// `psk` is a device key: derive each relay's key for its name.
     public var keyDerivation = false
+    /// Servers the user runs besides the home relay (`srv=`).
+    public var servers: [OwnServer] = []
+    /// VPNs the user's servers run (`vpn=`).
+    public var relayVPNs: [RelayVPN] = []
 
     public enum ParseError: Error, Equatable {
         case notSatmuxURI
@@ -45,7 +52,8 @@ public struct Profile: Equatable, Codable {
     }
 
     public init(host: String, port: UInt16 = 8444, psk: Data, pin: Data, name: String = "", proto: UInt8 = 4,
-                altPorts: [UInt16] = [], relays: [RelayEndpoint] = [], keyDerivation: Bool = false) {
+                altPorts: [UInt16] = [], relays: [RelayEndpoint] = [], keyDerivation: Bool = false,
+                servers: [OwnServer] = [], relayVPNs: [RelayVPN] = []) {
         self.host = host
         self.port = port
         self.psk = psk
@@ -55,6 +63,8 @@ public struct Profile: Equatable, Codable {
         self.altPorts = altPorts.filter { $0 != port }
         self.relays = relays
         self.keyDerivation = keyDerivation
+        self.servers = servers
+        self.relayVPNs = relayVPNs
     }
 
     public init(uri: String) throws {
@@ -65,10 +75,16 @@ public struct Profile: Equatable, Codable {
         guard let psk = Data(hexString: comps.user ?? ""), psk.count >= 16 else { throw ParseError.badPSK }
         var query: [String: String] = [:]
         var relays: [RelayEndpoint] = []
+        var servers: [OwnServer] = []
+        var relayVPNs: [RelayVPN] = []
         for item in comps.percentEncodedQueryItems ?? [] {
             let raw = (item.value ?? "").replacingOccurrences(of: "+", with: " ")
             let value = raw.removingPercentEncoding ?? raw
-            if item.name == "relay" {
+            if item.name == "srv" {
+                if let server = OwnServer(parameter: raw) { servers.append(server) }
+            } else if item.name == "vpn" {
+                if let vpn = RelayVPN(parameter: raw) { relayVPNs.append(vpn) }
+            } else if item.name == "relay" {
                 relays.append(try Profile.parseRelay(value))
             } else {
                 query[item.name] = value
@@ -82,7 +98,7 @@ public struct Profile: Equatable, Codable {
             alt.append(port)
         }
         self.init(host: host, port: UInt16(comps.port ?? 8444), psk: psk, pin: pin, name: query["name"] ?? "", proto: proto,
-                  altPorts: alt, relays: relays, keyDerivation: query["kd"] == "1")
+                  altPorts: alt, relays: relays, keyDerivation: query["kd"] == "1", servers: servers, relayVPNs: relayVPNs)
     }
 
     /// `host:port~pin`, with `[v6]:port~pin` for IPv6.
@@ -109,8 +125,25 @@ public struct Profile: Equatable, Codable {
         return SatmuxCrypto.hmacSHA256(key: deviceKey, message: Data("satmux/relay-key|".utf8) + Data(name.utf8))
     }
 
-    /// Every relay, the profile's own first.
-    public var endpoints: [RelayEndpoint] { [RelayEndpoint(host: host, port: port, pin: pin)] + relays }
+    /// Every relay, the profile's own first, then the Satmux regions, then the user's other servers.
+    public var endpoints: [RelayEndpoint] {
+        [RelayEndpoint(host: host, port: port, pin: pin)] + relays + servers.map(\.endpoint)
+    }
+
+    /// The home relay and the user's other servers (not Satmux regions), by host.
+    public var ownHosts: Set<String> { Set([host.lowercased()] + servers.map { $0.name.lowercased() }) }
+
+    /// The same profile with only one of its relays (nil when it has no relay with that host).
+    public func only(_ relayHost: String) -> Profile? {
+        guard let endpoint = endpoints.first(where: { $0.host.lowercased() == relayHost.lowercased() }) else { return nil }
+        var single = self
+        single.host = endpoint.host
+        single.port = endpoint.port
+        single.pin = endpoint.pin
+        single.relays = []
+        single.servers = []
+        return single
+    }
 
     /// A single-relay profile for one endpoint, with the key for that relay.
     public func forRelay(_ endpoint: RelayEndpoint) -> Profile {
@@ -122,7 +155,7 @@ public struct Profile: Equatable, Codable {
     /// The profile port first, then the fallbacks.
     public var ports: [UInt16] { [port] + altPorts }
 
-    enum CodingKeys: String, CodingKey { case host, port, psk, pin, name, proto, altPorts, relays, keyDerivation }
+    enum CodingKeys: String, CodingKey { case host, port, psk, pin, name, proto, altPorts, relays, keyDerivation, servers, relayVPNs }
 
     public init(from decoder: Decoder) throws {
         let kc = try decoder.container(keyedBy: CodingKeys.self)
@@ -132,7 +165,9 @@ public struct Profile: Equatable, Codable {
                   proto: try kc.decodeIfPresent(UInt8.self, forKey: .proto) ?? 4,
                   altPorts: try kc.decodeIfPresent([UInt16].self, forKey: .altPorts) ?? [],
                   relays: try kc.decodeIfPresent([RelayEndpoint].self, forKey: .relays) ?? [],
-                  keyDerivation: try kc.decodeIfPresent(Bool.self, forKey: .keyDerivation) ?? false)
+                  keyDerivation: try kc.decodeIfPresent(Bool.self, forKey: .keyDerivation) ?? false,
+                  servers: try kc.decodeIfPresent([OwnServer].self, forKey: .servers) ?? [],
+                  relayVPNs: try kc.decodeIfPresent([RelayVPN].self, forKey: .relayVPNs) ?? [])
     }
 
     /// TLS ALPN the carrier offers: v5 looks like an ordinary HTTPS client.

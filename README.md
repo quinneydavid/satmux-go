@@ -85,11 +85,11 @@ QUIC, measurements), [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) (diagrams),
 | Region relays | the same relay on Vultr VMs, started on request, stopped 15 min after the last device | near satellite Wi-Fi exits; started automatically |
 | Apps | iOS / iPadOS / macOS Network Extension: carriers, Local HTTPS Proxy (streams), packet tunnel, AmneziaWG (amneziawg-go 2.0) | `apple/` |
 | Laptop client | `satmux.py client`: SOCKS5 / HTTP CONNECT, ground fetch, several uplinks | any OS with Python 3.9+ |
-| Router | OpenWrt package: transparent streams for every device, two-seat bonding, captive-portal login, Stealth Mode switch | `router/` |
+| Router | OpenWrt package: transparent streams for every device, two-seat bonding, captive-portal login, Airplane Mode on the side switch | `router/` |
 
-App features: Location (Automatic, Home, or a region with measured or estimated latency), Home
-Network (LAN over AmneziaWG, carried inside satmux when UDP is blocked), Stealth Mode (AmneziaWG
-only), Statistics (live and last hour). There are no accounts. Data is stored on your servers only
+App features: Exit (Automatic, a region, one of your servers, or one of your VPNs), Your VPNs
+(WireGuard and AmneziaWG next to satmux, routed by address, carried inside satmux when UDP is
+blocked), Can't Connect (on networks that block satmux), Statistics (live and last hour). There are no accounts. Data is stored on your servers only
 ([docs/PRIVACY.md](docs/PRIVACY.md)).
 
 ## Get started
@@ -115,7 +115,7 @@ tests/                pytest suite, protocol vectors
 satmux go is a fork of [satmux](https://github.com/Th0rgal/satmux) by Thomas Marchand (Th0rgal),
 MIT licensed. The relay, the carrier protocol and the measurements above are his work.
 satmux go adds the iOS, iPadOS and macOS apps, the home relay with satmuxctl (keys, dynamic DNS,
-regions on demand, the page), Home Network and Stealth Mode over AmneziaWG, protocol v4/v5
+regions on demand, the page), your WireGuard and AmneziaWG VPNs, protocol v4/v5
 hardening, and the travel router.
 
 ## License

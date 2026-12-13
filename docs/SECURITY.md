@@ -49,6 +49,49 @@ key never goes to a relay. Each relay gets `HMAC-SHA256(device key, "satmux/rela
 - **The device keys** live in `devices.txt` (mode 600) on the relay that issued them. Keep that
   relay, or wherever `derive-keyring` runs, as the trusted one.
 
+## Pairing a new server
+
+A new server installed with `--pair CODE@HOME` posts `{code, name, addr, port, pin}` to the home
+relay (`/.well-known/satmux/pair` on its carrier port). satmuxctl gets it with its next push and
+shows it on the page; the server is added only when you click Approve.
+
+- **No secret in the request.** The code is 4 characters, good for 15 minutes and for one server
+  (Approve or Decline uses it up). Guessing one gets an attacker no keys, only a request you would
+  decline.
+- **The home relay keeps only codes satmuxctl has open** (sent with each push, from an admin network
+  only). Anything else gets the usual 404 and counts towards a ban. Requests are limited in size
+  (1 KB), rate (a burst of 10, then one a second) and number (32, 4 per code), and kept in memory
+  for 15 minutes.
+- **The new server trusts only the key in its install command.** It accepts keyrings signed by that
+  key, from the home relay's address (or `--admin-from`).
+- **satmuxctl pins the server's certificate from the request** and checks it on the first push: a
+  server presenting another certificate gets no keys.
+- **The home relay's certificate.** The install command carries its pin when satmuxctl knows it
+  (`--pair-pin`). Without it the new server trusts the first certificate it sees (trust on first
+  use): an attacker on that path could swap in their own address and pin. You would then see a
+  wrong address on the page; decline it.
+
+## VPN keys
+
+A VPN's private and preshared keys live in two places: satmuxctl's data directory (`vpns.json`, mode
+0600, next to the device keys) and the memory of the one server it runs on.
+
+- **Only that server gets them,** in the signed push (Ed25519 by satmuxctl's key, over TLS to the
+  pinned certificate, from `--admin-from` only). Pushes to other servers and to regions never carry
+  them; VPNs never run on regions.
+- **Never on the server's disk.** The relay passes the key to wireguard-go or amneziawg-go over the
+  process's control socket (`/run/wireguard`, mode 0700) and does not log it. Turning a VPN off or
+  removing it drops it from the next push and the server forgets it; a restart forgets everything
+  until the next push.
+- **Devices never see a key.** Profiles and `/vpn.json` carry names, ranges and DNS only.
+- **Only the devices you tick may use a VPN.** The server checks the device's key name on every
+  choice.
+- **A stolen device key** reaches the VPNs shared with that device, through your server. Remove the
+  device on the page: the next push revokes both.
+- **Private ranges.** A VPN's ranges widen the egress policy for the devices that turned it on, and
+  only once its routes are in place, so those packets go into the VPN and never onto the server's
+  own network.
+
 ## Remaining limits of v4 and v5
 
 * **The PSK is the identity.** Anyone holding a profile can use the relay. Give each device its

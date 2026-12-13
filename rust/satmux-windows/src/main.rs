@@ -1,5 +1,6 @@
-//! satmux.exe: the tray app. A menu with the state, Connect / Disconnect and Paste Link; the link
-//! is kept in %APPDATA%\Satmux\link.
+//! satmux.exe: the tray app. Its menu ([`satmux_windows::menu`]) is built fresh each time it
+//! opens: the status, Connect, Exit, VPNs, Allow Local Network Access, Paste Link, Diagnostics.
+//! The link is kept in %APPDATA%\Satmux\link, the settings next to it.
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
 #[cfg(not(windows))]
@@ -17,44 +18,811 @@ fn main() {
 
 #[cfg(windows)]
 mod app {
+    use std::cell::{Cell, RefCell};
+    use std::collections::{HashMap, VecDeque};
+    use std::net::Ipv4Addr;
     use std::path::PathBuf;
     use std::sync::mpsc;
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
-    use satmux_windows::win::{State, Tunnel};
-    use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
-    use tray_icon::{Icon, TrayIconBuilder};
-    use windows_sys::Win32::UI::WindowsAndMessaging::{
-        DispatchMessageW, MessageBoxW, PeekMessageW, TranslateMessage, MB_ICONWARNING, MB_OK, MSG,
-        PM_REMOVE,
+    use satmux_windows::exits::{self, ExitChoice, Region};
+    use satmux_windows::menu::{self, Action, Item, Mark, Status, View};
+    use satmux_windows::relay_vpns::{self, Doc};
+    use satmux_windows::settings::{DeviceVpn, Settings};
+    use satmux_windows::win::{self, Hold, Outcome, Tunnel};
+    use satmux_windows::{http, parse_link, plan, Link};
+    use serde_json::Value;
+    use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
+    use windows_sys::Win32::System::LibraryLoader::{
+        GetModuleHandleW, GetProcAddress, LoadLibraryW,
     };
+    use windows_sys::Win32::UI::Shell::{
+        Shell_NotifyIconW, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_NONE, NIM_ADD,
+        NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
-    fn link_path() -> PathBuf {
-        let base = std::env::var_os("APPDATA")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from("."));
-        base.join("Satmux").join("link")
-    }
-
-    fn saved_link() -> Option<String> {
-        std::fs::read_to_string(link_path())
-            .ok()
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-    }
+    const WM_TRAY: u32 = WM_APP + 1;
+    const TIMER: usize = 1;
+    /// How long the network gets before a held connection is tried again.
+    const HOLD_RETRY: Duration = Duration::from_secs(20);
 
     fn wide(s: &str) -> Vec<u16> {
         s.encode_utf16().chain(Some(0)).collect()
     }
 
-    fn alert(text: &str) {
+    fn app_dir() -> PathBuf {
+        std::env::var_os("APPDATA")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("."))
+            .join("Satmux")
+    }
+
+    fn read(name: &str) -> Option<String> {
+        std::fs::read_to_string(app_dir().join(name))
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+    }
+
+    fn write(name: &str, data: &[u8]) {
+        let p = app_dir().join(name);
+        if let Some(d) = p.parent() {
+            let _ = std::fs::create_dir_all(d);
+        }
+        let _ = std::fs::write(p, data);
+    }
+
+    // MARK: Things only the outer message loop does (they run modal loops of their own)
+
+    enum Ui {
+        Menu,
+        Alert(String),
+        Toast(String),
+        CantConnect(Vec<(String, String)>),
+        PickVpnFile,
+        Open(PathBuf),
+    }
+
+    #[derive(Debug)]
+    enum Choice {
+        UseVpn(String),
+        TryAgain,
+        UseWithoutSatmux,
+    }
+
+    /// What background work hands back.
+    enum Done {
+        Latencies(HashMap<String, f64>),
+        Connected(Outcome),
+        Regions(HashMap<String, Region>),
+        Vpns {
+            server: String,
+            status: Option<u16>,
+            body: String,
+        },
+        HoldProbe {
+            manual: bool,
+            answered: bool,
+        },
+    }
+
+    struct App {
+        hwnd: HWND,
+        link_text: Option<String>,
+        link: Option<Link>,
+        settings: Settings,
+        status: Status,
+        tunnel: Option<Tunnel>,
+        hold: Option<Hold>,
+        connecting: bool,
+        cancelled: bool,
+        latencies: HashMap<String, f64>,
+        measured: Option<Instant>,
+        measuring: bool,
+        regions: HashMap<String, Region>,
+        regions_for: Option<String>,
+        rtt: Option<f64>,
+        vpn_support: HashMap<String, bool>,
+        vpn_states: HashMap<String, String>,
+        vpn_session: String,
+        vpn_checked: Instant,
+        dns_rules: Vec<(Vec<String>, Vec<String>)>,
+        hold_since: Instant,
+        probing: bool,
+        tx: mpsc::Sender<Done>,
+        rx: mpsc::Receiver<Done>,
+        ticks: u64,
+        tip: String,
+        started: Instant,
+        log: VecDeque<String>,
+    }
+
+    thread_local! {
+        static APP: RefCell<Option<App>> = const { RefCell::new(None) };
+        static UI: RefCell<VecDeque<Ui>> = const { RefCell::new(VecDeque::new()) };
+        static DIALOG: Cell<HWND> = const { Cell::new(std::ptr::null_mut()) };
+        static TASKBAR_CREATED: Cell<u32> = const { Cell::new(0) };
+    }
+
+    /// Runs `f` on the app unless it is busy (a nested message loop while the app is borrowed).
+    fn with_app<R>(f: impl FnOnce(&mut App) -> R) -> Option<R> {
+        APP.with(|a| a.try_borrow_mut().ok()?.as_mut().map(f))
+    }
+
+    fn post(ui: Ui) {
+        UI.with(|q| q.borrow_mut().push_back(ui));
+    }
+
+    impl App {
+        fn new(hwnd: HWND) -> Self {
+            let (tx, rx) = mpsc::channel();
+            let link_text = read("link");
+            let link = link_text.as_deref().and_then(|l| parse_link(l).ok());
+            let settings = Settings::parse(&read("settings.json").unwrap_or_default());
+            Self {
+                hwnd,
+                link_text,
+                link,
+                settings,
+                status: Status::Disconnected,
+                tunnel: None,
+                hold: None,
+                connecting: false,
+                cancelled: false,
+                latencies: HashMap::new(),
+                measured: None,
+                measuring: false,
+                regions: HashMap::new(),
+                regions_for: None,
+                rtt: None,
+                vpn_support: HashMap::new(),
+                vpn_states: HashMap::new(),
+                vpn_session: String::new(),
+                vpn_checked: Instant::now(),
+                dns_rules: vec![],
+                hold_since: Instant::now(),
+                probing: false,
+                tx,
+                rx,
+                ticks: 0,
+                tip: String::new(),
+                started: Instant::now(),
+                log: VecDeque::new(),
+            }
+        }
+
+        fn note(&mut self, line: impl Into<String>) {
+            let t = self.started.elapsed().as_secs_f64();
+            self.log.push_back(format!("{t:8.1}s  {}", line.into()));
+            while self.log.len() > 200 {
+                self.log.pop_front();
+            }
+        }
+
+        fn save(&self) {
+            write("settings.json", self.settings.to_text().as_bytes());
+        }
+
+        fn view(&self) -> View<'_> {
+            View {
+                profile: self.link.as_ref().map(|l| &l.profile),
+                status: self.status,
+                settings: &self.settings,
+                latencies: &self.latencies,
+                regions: &self.regions,
+                relay: self.tunnel.as_ref().map(|t| t.relay()),
+                rtt_ms: self.rtt,
+                vpn_support: &self.vpn_support,
+                vpn_states: &self.vpn_states,
+            }
+        }
+
+        // MARK: Connecting
+
+        fn connect(&mut self) {
+            let (Some(text), false) = (self.link_text.clone(), self.connecting) else {
+                return;
+            };
+            self.connecting = true;
+            self.cancelled = false;
+            self.status = Status::Connecting;
+            let (exit, allow_local) = (
+                self.settings.exit.clone(),
+                self.settings.allow_local_network,
+            );
+            let regions = self.regions.clone();
+            self.note(format!("connect, exit {}", exit.raw()));
+            let tx = self.tx.clone();
+            std::thread::spawn(move || {
+                let out = match parse_link(&text) {
+                    Ok(link) => {
+                        let lat = satmux_windows::measure(&link.relays, Duration::from_secs(3));
+                        let _ = tx.send(Done::Latencies(lat.clone()));
+                        match plan(&link, &exit, &lat, &regions) {
+                            Ok(order) => win::connect(&order, &link.relays, allow_local),
+                            Err(e) => Outcome::Failed(e),
+                        }
+                    }
+                    Err(e) => Outcome::Failed(e),
+                };
+                let _ = tx.send(Done::Connected(out));
+            });
+        }
+
+        fn disconnect(&mut self) {
+            if self.connecting {
+                self.cancelled = true;
+            }
+            if let Some(mut t) = self.tunnel.take() {
+                t.stop();
+                self.note("disconnected");
+            }
+            if let Some(mut h) = self.hold.take() {
+                h.stop();
+                close_cant_connect();
+            }
+            if !self.dns_rules.is_empty() {
+                self.dns_rules.clear();
+                std::thread::spawn(|| win::apply_dns_rules(relay_vpns::nrpt_commands(&[])));
+            }
+            self.status = Status::Disconnected;
+            self.rtt = None;
+            self.vpn_session.clear();
+            self.vpn_states.clear();
+        }
+
+        fn reconnect(&mut self) {
+            self.disconnect();
+            self.connect();
+        }
+
+        /// Full-tunnel VPNs on this PC: Can't Connect offers each one.
+        fn standby_vpns(&self) -> Vec<(String, String)> {
+            if !menu::DEVICE_VPNS_SUPPORTED {
+                return vec![];
+            }
+            self.settings
+                .device_vpns
+                .iter()
+                .filter(|v| v.full_tunnel)
+                .map(|v| (v.id.clone(), v.name.clone()))
+                .collect()
+        }
+
+        fn done(&mut self, d: Done) {
+            match d {
+                Done::Latencies(l) => {
+                    self.measuring = false;
+                    self.measured = Some(Instant::now());
+                    self.latencies = l;
+                }
+                Done::Connected(out) => {
+                    self.connecting = false;
+                    if self.cancelled {
+                        drop(out); // stops whatever came up
+                        self.status = Status::Disconnected;
+                        return;
+                    }
+                    match out {
+                        Outcome::Up(t) => {
+                            self.note(format!("connected through {}", t.relay()));
+                            self.tunnel = Some(t);
+                            self.status = Status::Connected;
+                            self.vpn_session.clear();
+                        }
+                        Outcome::CantConnect(h) => {
+                            self.note("can't connect: the internet works, no relay answers; holding traffic");
+                            self.hold = Some(h);
+                            self.hold_since = Instant::now();
+                            self.status = Status::CantConnect;
+                            post(Ui::Toast("Can’t connect on this network.".into()));
+                            post(Ui::CantConnect(self.standby_vpns()));
+                        }
+                        Outcome::Failed(e) => {
+                            self.note(format!("didn't connect: {e}"));
+                            self.status = Status::Disconnected;
+                            post(Ui::Alert(e));
+                        }
+                    }
+                }
+                Done::Regions(r) => {
+                    if !r.is_empty() {
+                        self.regions = r;
+                    }
+                }
+                Done::Vpns {
+                    server,
+                    status,
+                    body,
+                } => self.vpn_answer(&server, status, &body),
+                Done::HoldProbe { manual, answered } => {
+                    self.probing = false;
+                    self.hold_since = Instant::now();
+                    if self.hold.is_none() {
+                        return;
+                    }
+                    if answered {
+                        self.note("a relay answers again");
+                        if let Some(mut h) = self.hold.take() {
+                            h.stop();
+                        }
+                        close_cant_connect();
+                        self.status = Status::Disconnected;
+                        self.connect();
+                    } else if manual {
+                        post(Ui::CantConnect(self.standby_vpns()));
+                    }
+                }
+            }
+        }
+
+        fn choose(&mut self, c: Choice) {
+            self.note(format!("can't connect: {c:?}"));
+            match c {
+                Choice::TryAgain => self.probe_hold(true),
+                Choice::UseWithoutSatmux => {
+                    if let Some(mut h) = self.hold.take() {
+                        h.stop();
+                    }
+                    self.status = Status::Disconnected;
+                }
+                // TODO: with VPNs on this PC, run that VPN alone until the network changes.
+                Choice::UseVpn(id) => {
+                    self.note(format!("{id} alone isn't available yet"));
+                    self.probe_hold(true);
+                }
+            }
+        }
+
+        fn probe_hold(&mut self, manual: bool) {
+            let Some(h) = &self.hold else {
+                return;
+            };
+            if self.probing {
+                return;
+            }
+            self.probing = true;
+            let (addrs, ports) = h.targets();
+            let tx = self.tx.clone();
+            std::thread::spawn(move || {
+                let answered = satmux_windows::any_answers(&addrs, &ports, Duration::from_secs(3));
+                let _ = tx.send(Done::HoldProbe { manual, answered });
+            });
+        }
+
+        // MARK: Server-run VPNs
+
+        /// On each check: a new session (another relay, address or reconnect) gets the choice again;
+        /// otherwise the state is read every 30 s.
+        fn follow_vpns(&mut self, stats: &Value) {
+            let (Some(t), Some(link)) = (&self.tunnel, &self.link) else {
+                return;
+            };
+            let server = t.relay().to_lowercase();
+            if !link
+                .profile
+                .vpns
+                .iter()
+                .any(|v| v.server.eq_ignore_ascii_case(&server))
+            {
+                return;
+            }
+            let Some(base) = t.stats_url() else {
+                return;
+            };
+            let session = format!(
+                "{server}|{}|{}|{}",
+                stats["address"], stats["reconnects"], stats["connectedSince"]
+            );
+            let tx = self.tx.clone();
+            if session != self.vpn_session {
+                self.vpn_session = session;
+                let exit_key = match &self.settings.exit {
+                    ExitChoice::RelayVpn(k) => Some(k.as_str()),
+                    _ => None,
+                };
+                let Some((exit, on)) =
+                    relay_vpns::selection(&link.profile.vpns, &server, exit_key, |v| {
+                        self.settings.relay_vpn_on(&v.key())
+                    })
+                else {
+                    return;
+                };
+                let body = relay_vpns::selection_body(exit, &on);
+                self.note(format!("vpn/select {body}"));
+                self.vpn_checked = Instant::now();
+                std::thread::spawn(move || {
+                    let url = http::with_path(&base, "/vpn/select").unwrap_or_default();
+                    let r = http::request("POST", &url, Some(&body), Duration::from_secs(8));
+                    send_vpns(&tx, server, r)
+                });
+            } else if self.vpn_checked.elapsed() > Duration::from_secs(30) {
+                self.vpn_checked = Instant::now();
+                std::thread::spawn(move || {
+                    let url = http::with_path(&base, "/vpn.json").unwrap_or_default();
+                    let r = http::request("GET", &url, None, Duration::from_secs(8));
+                    send_vpns(&tx, server, r)
+                });
+            }
+        }
+
+        fn vpn_answer(&mut self, server: &str, status: Option<u16>, body: &str) {
+            if let Some(s) = relay_vpns::supported(status) {
+                self.vpn_support.insert(server.to_string(), s);
+            }
+            let rules = if status == Some(404) {
+                vec![]
+            } else {
+                let (Some(200), Some(doc)) = (status, Doc::parse(body)) else {
+                    return;
+                };
+                if let Some(link) = &self.link {
+                    for v in link
+                        .profile
+                        .vpns
+                        .iter()
+                        .filter(|v| v.server.eq_ignore_ascii_case(server))
+                    {
+                        match doc.vpns.iter().find(|d| d.id == v.id) {
+                            Some(d) => self.vpn_states.insert(v.key(), d.state.clone()),
+                            None => self.vpn_states.remove(&v.key()),
+                        };
+                    }
+                }
+                if let Some(m) = doc.overlap_message() {
+                    if !self.log.iter().any(|l| l.ends_with(&m)) {
+                        post(Ui::Toast(m.clone()));
+                    }
+                    self.note(m);
+                }
+                let dns: Vec<Ipv4Addr> = doc
+                    .exit_dns()
+                    .iter()
+                    .filter_map(|d| d.parse().ok())
+                    .collect();
+                if let Some(t) = &self.tunnel {
+                    t.set_dns(&dns);
+                }
+                doc.dns_rules()
+            };
+            if rules != self.dns_rules {
+                self.dns_rules = rules.clone();
+                std::thread::spawn(move || win::apply_dns_rules(relay_vpns::nrpt_commands(&rules)));
+            }
+        }
+
+        // MARK: Every 250 ms
+
+        fn tick(&mut self) {
+            while let Ok(d) = self.rx.try_recv() {
+                self.done(d);
+            }
+            self.ticks += 1;
+            if self.ticks % 4 == 0 {
+                self.every_second();
+            }
+            let tip = self.view().status_line();
+            if tip != self.tip {
+                self.tip = tip.clone();
+                tray(self.hwnd, NIM_MODIFY, &tip, self.status);
+            }
+        }
+
+        fn every_second(&mut self) {
+            if let Some(link) = &self.link {
+                let stale = self
+                    .measured
+                    .is_none_or(|t| t.elapsed() > Duration::from_secs(60));
+                if stale && !self.measuring && !self.connecting && self.hold.is_none() {
+                    self.measuring = true;
+                    let (relays, tx) = (link.relays.clone(), self.tx.clone());
+                    std::thread::spawn(move || {
+                        let l = satmux_windows::measure(&relays, Duration::from_secs(3));
+                        let _ = tx.send(Done::Latencies(l));
+                    });
+                }
+            }
+            if let Some(t) = &self.tunnel {
+                let stats = t.stats();
+                self.rtt = stats["rttMs"].as_f64();
+                let ready = stats["carriersReady"].as_u64().unwrap_or(0);
+                self.status = if ready > 0 {
+                    Status::Connected
+                } else {
+                    Status::Reconnecting
+                };
+                let relay = t.relay().to_lowercase();
+                if self.regions_for.as_deref() != Some(relay.as_str()) {
+                    if let Some(base) = t.stats_url() {
+                        self.regions_for = Some(relay);
+                        let tx = self.tx.clone();
+                        std::thread::spawn(move || {
+                            let url = http::with_path(&base, "/regions.json").unwrap_or_default();
+                            if let Ok(r) = http::request("GET", &url, None, Duration::from_secs(10))
+                            {
+                                if let (200, Ok(v)) =
+                                    (r.status, serde_json::from_str::<Value>(&r.body))
+                                {
+                                    let _ = tx.send(Done::Regions(exits::parse_regions(&v)));
+                                }
+                            }
+                        });
+                    }
+                }
+                self.follow_vpns(&stats);
+            }
+            if self.hold.is_some() && self.hold_since.elapsed() > HOLD_RETRY {
+                self.probe_hold(false);
+            }
+        }
+
+        // MARK: The menu
+
+        fn act(&mut self, a: Action) {
+            match a {
+                Action::Connect => self.connect(),
+                Action::Disconnect => self.disconnect(),
+                Action::Exit(choice) => {
+                    if self.settings.exit == choice {
+                        return;
+                    }
+                    self.settings.exit = choice.clone();
+                    self.save();
+                    let (Some(t), Some(link)) = (&self.tunnel, &self.link) else {
+                        return;
+                    };
+                    match plan(link, &choice, &self.latencies, &self.regions) {
+                        // the same relay: only its VPN choice changes
+                        Ok(order)
+                            if order
+                                .first()
+                                .is_some_and(|r| r.host.eq_ignore_ascii_case(t.relay())) =>
+                        {
+                            self.vpn_session.clear();
+                        }
+                        Ok(_) => self.reconnect(),
+                        Err(e) => post(Ui::Alert(e)),
+                    }
+                }
+                Action::AllowLocalNetwork(on) => {
+                    self.settings.allow_local_network = on;
+                    self.save();
+                    if self.tunnel.is_some() {
+                        self.reconnect();
+                    }
+                }
+                Action::RelayVpn(key, on) => {
+                    self.settings.set_relay_vpn(&key, on);
+                    self.save();
+                    self.vpn_session.clear();
+                }
+                Action::DeviceVpn(id, on) => {
+                    if let Some(v) = self.settings.device_vpns.iter_mut().find(|v| v.id == id) {
+                        v.on = on;
+                    }
+                    self.save();
+                }
+                Action::AddVpn => post(Ui::PickVpnFile),
+                Action::PasteLink => match clipboard().map(|c| c.trim().to_string()) {
+                    Some(c) if parse_link(&c).is_ok() => {
+                        write("link", c.as_bytes());
+                        self.link = parse_link(&c).ok();
+                        self.link_text = Some(c);
+                        self.regions.clear();
+                        self.regions_for = None;
+                        self.vpn_support.clear();
+                        self.measured = None;
+                        self.note("new link");
+                        if self.tunnel.is_some() {
+                            self.reconnect();
+                        }
+                    }
+                    _ => post(Ui::Alert("No Satmux link to paste.".into())),
+                },
+                Action::Diagnostics => {
+                    write("diagnostics.txt", self.diagnostics().as_bytes());
+                    post(Ui::Open(app_dir().join("diagnostics.txt")));
+                }
+                Action::Quit => {
+                    self.disconnect();
+                    tray(self.hwnd, NIM_DELETE, "", self.status);
+                    unsafe { PostQuitMessage(0) };
+                }
+            }
+        }
+
+        fn add_vpn(&mut self, path: PathBuf) {
+            let text = match std::fs::read_to_string(&path) {
+                Ok(t) => t,
+                Err(_) => return post(Ui::Alert("Can’t open this file.".into())),
+            };
+            let taken: Vec<String> = self
+                .settings
+                .device_vpns
+                .iter()
+                .map(|v| v.id.clone())
+                .collect();
+            let name = path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            match DeviceVpn::from_config(&name, &text, &taken) {
+                Ok(v) => {
+                    // the private key stays readable only by this Windows user
+                    match protect(text.as_bytes()) {
+                        Some(sealed) => write(&format!("vpns\\{}.conf.dpapi", v.id), &sealed),
+                        None => return post(Ui::Alert("Can’t save this VPN.".into())),
+                    }
+                    self.note(format!("added VPN {} ({})", v.name, v.kind));
+                    let msg = if menu::DEVICE_VPNS_SUPPORTED {
+                        format!("Added {}.", v.name)
+                    } else {
+                        format!(
+                            "Added {}. VPNs on this PC aren’t available on Windows yet.",
+                            v.name
+                        )
+                    };
+                    self.settings.device_vpns.push(v);
+                    self.save();
+                    post(Ui::Alert(msg));
+                }
+                Err(e) => post(Ui::Alert(e)),
+            }
+        }
+
+        fn diagnostics(&self) -> String {
+            let mut out = format!(
+                "Satmux {} for Windows\n{}\nExit: {}\nAllow Local Network Access: {}\n\n",
+                satmux_windows::VERSION,
+                self.view().status_line(),
+                self.view().exit_line(),
+                if self.settings.allow_local_network {
+                    "On"
+                } else {
+                    "Off"
+                },
+            );
+            if let Some(l) = &self.link {
+                out += &format!("Link: {}\n", l.name);
+                for r in &l.relays {
+                    let ms = self.latencies.get(&r.host.to_lowercase());
+                    out += &format!(
+                        "  {} ports {:?}: {}\n",
+                        r.host,
+                        r.ports,
+                        ms.map(|m| exits::format_ms(*m))
+                            .unwrap_or_else(|| "no answer".into())
+                    );
+                }
+                for v in &l.profile.vpns {
+                    out += &format!(
+                        "  VPN {} on {}: {}\n",
+                        v.label,
+                        v.server,
+                        self.vpn_states
+                            .get(&v.key())
+                            .map(String::as_str)
+                            .unwrap_or("-")
+                    );
+                }
+            }
+            if let Some(t) = &self.tunnel {
+                out += &format!(
+                    "\nTunnel:\n{}\n",
+                    serde_json::to_string_pretty(&t.stats()).unwrap_or_default()
+                );
+            }
+            out += "\nEvents:\n";
+            for l in &self.log {
+                out += l;
+                out.push('\n');
+            }
+            out
+        }
+    }
+
+    fn send_vpns(tx: &mpsc::Sender<Done>, server: String, r: Result<http::Response, String>) {
+        let (status, body) = match r {
+            Ok(r) => (Some(r.status), r.body),
+            Err(_) => (None, String::new()),
+        };
+        let _ = tx.send(Done::Vpns {
+            server,
+            status,
+            body,
+        });
+    }
+
+    // MARK: Windows
+
+    thread_local! {
+        static ICONS: RefCell<HashMap<u8, HICON>> = RefCell::new(HashMap::new());
+    }
+
+    /// The icon for a state, made once and kept (the notification area holds on to it).
+    fn icon(status: Status) -> HICON {
+        let key = status as u8;
+        ICONS.with(|c| {
+            *c.borrow_mut()
+                .entry(key)
+                .or_insert_with(|| draw_icon(status))
+        })
+    }
+
+    /// A round icon: blue when connected, orange at Can't Connect, grey otherwise.
+    fn draw_icon(status: Status) -> HICON {
+        let (r, g, b) = match status {
+            Status::Connected => (10u8, 132u8, 255u8),
+            Status::CantConnect => (255, 159, 10),
+            Status::Connecting | Status::Reconnecting => (100, 160, 230),
+            Status::Disconnected => (142, 142, 147),
+        };
+        const N: i32 = 32;
+        let mut bgra = Vec::with_capacity((N * N * 4) as usize);
+        for y in 0..N {
+            for x in 0..N {
+                let (dx, dy) = (x as f32 - 15.5, y as f32 - 15.5);
+                let d = (dx * dx + dy * dy).sqrt();
+                let a = (14.5 - d).clamp(0.0, 1.0);
+                let pm = |c: u8| (c as f32 * a) as u8;
+                bgra.extend_from_slice(&[pm(b), pm(g), pm(r), (a * 255.0) as u8]);
+            }
+        }
+        let and_mask = vec![0u8; (N * N / 8) as usize];
+        unsafe {
+            CreateIcon(
+                GetModuleHandleW(std::ptr::null()),
+                N,
+                N,
+                1,
+                32,
+                and_mask.as_ptr(),
+                bgra.as_ptr(),
+            )
+        }
+    }
+
+    fn copy_into(dst: &mut [u16], s: &str) {
+        let w: Vec<u16> = s.encode_utf16().take(dst.len() - 1).collect();
+        dst[..w.len()].copy_from_slice(&w);
+        dst[w.len()] = 0;
+    }
+
+    fn tray(hwnd: HWND, msg: u32, tip: &str, status: Status) {
+        let mut d: NOTIFYICONDATAW = unsafe { std::mem::zeroed() };
+        d.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
+        d.hWnd = hwnd;
+        d.uID = 1;
+        d.uFlags = NIF_ICON | NIF_TIP | NIF_MESSAGE;
+        d.uCallbackMessage = WM_TRAY;
+        d.hIcon = icon(status);
+        copy_into(&mut d.szTip, if tip.is_empty() { "Satmux" } else { tip });
+        unsafe { Shell_NotifyIconW(msg, &d) };
+    }
+
+    /// A notification: Windows shows it as a toast.
+    fn toast(hwnd: HWND, text: &str) {
+        let mut d: NOTIFYICONDATAW = unsafe { std::mem::zeroed() };
+        d.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
+        d.hWnd = hwnd;
+        d.uID = 1;
+        d.uFlags = NIF_INFO;
+        d.dwInfoFlags = NIIF_NONE;
+        copy_into(&mut d.szInfo, text);
+        copy_into(&mut d.szInfoTitle, "Satmux");
+        unsafe { Shell_NotifyIconW(NIM_MODIFY, &d) };
+    }
+
+    fn alert(hwnd: HWND, text: &str) {
         let (t, c) = (wide(text), wide("Satmux"));
         unsafe {
+            SetForegroundWindow(hwnd);
             MessageBoxW(
-                std::ptr::null_mut(),
+                hwnd,
                 t.as_ptr(),
                 c.as_ptr(),
-                MB_OK | MB_ICONWARNING,
+                MB_OK | MB_ICONWARNING | MB_SETFOREGROUND,
             )
         };
     }
@@ -88,121 +856,369 @@ mod app {
         }
     }
 
-    /// A plain blue square, until the app has its real icon.
-    fn icon(on: bool) -> Icon {
-        let (r, g, b) = if on { (10, 132, 255) } else { (142, 142, 147) };
-        let rgba: Vec<u8> = (0..32 * 32).flat_map(|_| [r, g, b, 255]).collect();
-        Icon::from_rgba(rgba, 32, 32).expect("icon")
+    /// Encrypted for this Windows user (DPAPI).
+    fn protect(data: &[u8]) -> Option<Vec<u8>> {
+        use windows_sys::Win32::Foundation::LocalFree;
+        use windows_sys::Win32::Security::Cryptography::{CryptProtectData, CRYPT_INTEGER_BLOB};
+        let input = CRYPT_INTEGER_BLOB {
+            cbData: data.len() as u32,
+            pbData: data.as_ptr() as *mut u8,
+        };
+        let mut out = CRYPT_INTEGER_BLOB {
+            cbData: 0,
+            pbData: std::ptr::null_mut(),
+        };
+        let ok = unsafe {
+            CryptProtectData(
+                &input,
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null(),
+                0,
+                &mut out,
+            )
+        };
+        if ok == 0 || out.pbData.is_null() {
+            return None;
+        }
+        let v = unsafe { std::slice::from_raw_parts(out.pbData, out.cbData as usize).to_vec() };
+        unsafe { LocalFree(out.pbData as _) };
+        Some(v)
     }
 
-    enum Done {
-        Up(Result<Tunnel, String>),
+    fn pick_vpn_file(hwnd: HWND) -> Option<PathBuf> {
+        use windows_sys::Win32::UI::Controls::Dialogs::{
+            GetOpenFileNameW, OFN_FILEMUSTEXIST, OFN_NOCHANGEDIR, OFN_PATHMUSTEXIST, OPENFILENAMEW,
+        };
+        let filter: Vec<u16> = "VPN Configuration (*.conf)\0*.conf\0\0"
+            .encode_utf16()
+            .collect();
+        let title = wide("Add VPN");
+        let mut file = vec![0u16; 1024];
+        let mut o: OPENFILENAMEW = unsafe { std::mem::zeroed() };
+        o.lStructSize = std::mem::size_of::<OPENFILENAMEW>() as u32;
+        o.hwndOwner = hwnd;
+        o.lpstrFilter = filter.as_ptr();
+        o.lpstrFile = file.as_mut_ptr();
+        o.nMaxFile = file.len() as u32;
+        o.lpstrTitle = title.as_ptr();
+        o.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
+        unsafe { SetForegroundWindow(hwnd) };
+        if unsafe { GetOpenFileNameW(&mut o) } == 0 {
+            return None;
+        }
+        let n = file.iter().position(|c| *c == 0).unwrap_or(0);
+        Some(PathBuf::from(String::from_utf16_lossy(&file[..n])))
+    }
+
+    // MARK: Can't Connect
+
+    const ID_TRY_AGAIN: i32 = 200;
+    const ID_WITHOUT: i32 = 201;
+    const ID_VPN: i32 = 100;
+
+    unsafe extern "system" fn dialog_events(
+        hwnd: HWND,
+        msg: i32,
+        _w: WPARAM,
+        _l: LPARAM,
+        _data: isize,
+    ) -> i32 {
+        use windows_sys::Win32::UI::Controls::{TDN_CREATED, TDN_DESTROYED};
+        if msg == TDN_CREATED {
+            DIALOG.with(|d| d.set(hwnd));
+        } else if msg == TDN_DESTROYED {
+            DIALOG.with(|d| d.set(std::ptr::null_mut()));
+        }
+        0
+    }
+
+    /// "Satmux Can't Connect": Use <VPN> / Try Again / Use Without Satmux. Nothing is sent until
+    /// one is chosen; it can't be dismissed otherwise. None when it was closed because a relay
+    /// answered.
+    fn cant_connect(hwnd: HWND, vpns: &[(String, String)]) -> Option<Choice> {
+        use windows_sys::Win32::UI::Controls::{
+            TASKDIALOGCONFIG, TASKDIALOG_BUTTON, TDF_USE_COMMAND_LINKS, TD_WARNING_ICON,
+        };
+        type TaskDialogIndirect =
+            unsafe extern "system" fn(*const TASKDIALOGCONFIG, *mut i32, *mut i32, *mut i32) -> i32;
+        let texts: Vec<Vec<u16>> = vpns
+            .iter()
+            .map(|(_, name)| wide(&format!("Use {name}")))
+            .chain([
+                wide("Try Again"),
+                wide("Use Without Satmux\nTraffic won’t be protected."),
+            ])
+            .collect();
+        let ids: Vec<i32> = (0..vpns.len() as i32)
+            .map(|i| ID_VPN + i)
+            .chain([ID_TRY_AGAIN, ID_WITHOUT])
+            .collect();
+        let buttons: Vec<TASKDIALOG_BUTTON> = ids
+            .iter()
+            .zip(&texts)
+            .map(|(id, t)| TASKDIALOG_BUTTON {
+                nButtonID: *id,
+                pszButtonText: t.as_ptr(),
+            })
+            .collect();
+        let (title, main, content) = (
+            wide("Satmux"),
+            wide("Satmux Can’t Connect"),
+            wide("This network blocks Satmux."),
+        );
+        // comctl32 v6 (the manifest asks for it); without it, a plain message box
+        let f: Option<TaskDialogIndirect> = unsafe {
+            let lib = LoadLibraryW(wide("comctl32.dll").as_ptr());
+            if lib.is_null() {
+                None
+            } else {
+                GetProcAddress(lib, c"TaskDialogIndirect".as_ptr() as *const u8)
+                    .map(|p| std::mem::transmute::<_, TaskDialogIndirect>(p))
+            }
+        };
+        let mut pressed = 0i32;
+        match f {
+            Some(f) => {
+                let mut c: TASKDIALOGCONFIG = unsafe { std::mem::zeroed() };
+                c.cbSize = std::mem::size_of::<TASKDIALOGCONFIG>() as u32;
+                c.hwndParent = hwnd;
+                c.dwFlags = TDF_USE_COMMAND_LINKS;
+                c.pszWindowTitle = title.as_ptr();
+                c.Anonymous1.pszMainIcon = TD_WARNING_ICON;
+                c.pszMainInstruction = main.as_ptr();
+                c.pszContent = content.as_ptr();
+                c.cButtons = buttons.len() as u32;
+                c.pButtons = buttons.as_ptr();
+                c.nDefaultButton = ids[0];
+                c.pfCallback = Some(dialog_events);
+                unsafe {
+                    SetForegroundWindow(hwnd);
+                    f(&c, &mut pressed, std::ptr::null_mut(), std::ptr::null_mut());
+                }
+            }
+            None => {
+                let text = wide("This network blocks Satmux.\n\nUse Without Satmux? Traffic won’t be protected.");
+                let r = unsafe {
+                    SetForegroundWindow(hwnd);
+                    MessageBoxW(
+                        hwnd,
+                        text.as_ptr(),
+                        main.as_ptr(),
+                        MB_YESNO | MB_ICONWARNING | MB_SETFOREGROUND,
+                    )
+                };
+                pressed = if r == IDYES { ID_WITHOUT } else { ID_TRY_AGAIN };
+            }
+        }
+        match pressed {
+            ID_TRY_AGAIN => Some(Choice::TryAgain),
+            ID_WITHOUT => Some(Choice::UseWithoutSatmux),
+            i if (ID_VPN..ID_VPN + vpns.len() as i32).contains(&i) => {
+                Some(Choice::UseVpn(vpns[(i - ID_VPN) as usize].0.clone()))
+            }
+            _ => None,
+        }
+    }
+
+    /// A relay answered (or the user disconnected) while Can't Connect was up: it closes by itself,
+    /// as Try Again, which finds nothing left to try. Not through the UI queue: that waits for the
+    /// dialog.
+    fn close_cant_connect() {
+        use windows_sys::Win32::UI::Controls::TDM_CLICK_BUTTON;
+        let h = DIALOG.with(|d| d.get());
+        if !h.is_null() {
+            unsafe { PostMessageW(h, TDM_CLICK_BUTTON as u32, ID_TRY_AGAIN as usize, 0) };
+        }
+    }
+
+    // MARK: The menu
+
+    fn escape(label: &str) -> String {
+        label.replace('&', "&&")
+    }
+
+    fn add_items(m: HMENU, items: &[Item], actions: &mut Vec<Action>) {
+        for it in items {
+            match it {
+                Item::Separator => unsafe {
+                    AppendMenuW(m, MF_SEPARATOR, 0, std::ptr::null());
+                },
+                Item::Label(text) => unsafe {
+                    AppendMenuW(m, MF_STRING | MF_GRAYED, 0, wide(&escape(text)).as_ptr());
+                },
+                Item::Submenu { label, items } => unsafe {
+                    let sub = CreatePopupMenu();
+                    add_items(sub, items, actions);
+                    AppendMenuW(
+                        m,
+                        MF_STRING | MF_POPUP,
+                        sub as usize,
+                        wide(&escape(label)).as_ptr(),
+                    );
+                },
+                Item::Action {
+                    label,
+                    action,
+                    enabled,
+                    mark,
+                    checked,
+                } => {
+                    actions.push(action.clone());
+                    let id = actions.len() as u32;
+                    let mut flags = MF_STRING;
+                    if !enabled {
+                        flags |= MF_GRAYED;
+                    }
+                    if *checked {
+                        flags |= MF_CHECKED;
+                    }
+                    unsafe {
+                        AppendMenuW(m, flags, id as usize, wide(&escape(label)).as_ptr());
+                        if *mark == Mark::Radio {
+                            let mut info: MENUITEMINFOW = std::mem::zeroed();
+                            info.cbSize = std::mem::size_of::<MENUITEMINFOW>() as u32;
+                            info.fMask = MIIM_FTYPE;
+                            info.fType = MFT_STRING | MFT_RADIOCHECK;
+                            SetMenuItemInfoW(m, id, 0, &info);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn show_menu(hwnd: HWND) -> Option<Action> {
+        let items = with_app(|a| a.view().build())?;
+        let mut actions = Vec::new();
+        unsafe {
+            let m = CreatePopupMenu();
+            add_items(m, &items, &mut actions);
+            let mut pt = POINT { x: 0, y: 0 };
+            GetCursorPos(&mut pt);
+            // so the menu closes when the user clicks elsewhere
+            SetForegroundWindow(hwnd);
+            let id = TrackPopupMenu(
+                m,
+                TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_NONOTIFY | TPM_BOTTOMALIGN,
+                pt.x,
+                pt.y,
+                0,
+                hwnd,
+                std::ptr::null(),
+            );
+            PostMessageW(hwnd, WM_NULL, 0, 0);
+            DestroyMenu(m);
+            (id > 0)
+                .then(|| actions.get(id as usize - 1).cloned())
+                .flatten()
+        }
+    }
+
+    /// Runs what the window procedure asked for, from the outer message loop only.
+    fn run_ui(hwnd: HWND) {
+        while let Some(ui) = UI.with(|q| q.borrow_mut().pop_front()) {
+            match ui {
+                Ui::Menu => {
+                    if let Some(a) = show_menu(hwnd) {
+                        with_app(|app| app.act(a));
+                    }
+                }
+                Ui::Alert(t) => alert(hwnd, &t),
+                Ui::Toast(t) => toast(hwnd, &t),
+                Ui::CantConnect(vpns) => {
+                    // still held? (a relay may have answered meanwhile)
+                    if with_app(|a| a.hold.is_some()) == Some(true) {
+                        if let Some(c) = cant_connect(hwnd, &vpns) {
+                            with_app(|a| a.choose(c));
+                        }
+                    }
+                }
+                Ui::PickVpnFile => {
+                    if let Some(p) = pick_vpn_file(hwnd) {
+                        with_app(|a| a.add_vpn(p));
+                    }
+                }
+                Ui::Open(p) => {
+                    let _ = std::process::Command::new("notepad.exe").arg(p).spawn();
+                }
+            }
+        }
+    }
+
+    unsafe extern "system" fn window(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+        match msg {
+            WM_TRAY => {
+                let event = (l as u32) & 0xffff;
+                if event == WM_RBUTTONUP || event == WM_LBUTTONUP {
+                    post(Ui::Menu);
+                }
+                0
+            }
+            WM_TIMER => {
+                with_app(|a| a.tick());
+                0
+            }
+            WM_QUERYENDSESSION => 1,
+            WM_ENDSESSION => {
+                if w != 0 {
+                    with_app(|a| a.disconnect());
+                }
+                0
+            }
+            _ if msg != 0 && msg == TASKBAR_CREATED.with(|t| t.get()) => {
+                // Explorer restarted: the icon comes back
+                with_app(|a| {
+                    a.tip.clear();
+                    tray(hwnd, NIM_ADD, "Satmux", a.status);
+                });
+                0
+            }
+            _ => DefWindowProcW(hwnd, msg, w, l),
+        }
     }
 
     pub fn run() {
-        let status = MenuItem::new("Not Connected", false, None);
-        let relay = MenuItem::new("", false, None);
-        let toggle = MenuItem::new("Connect", saved_link().is_some(), None);
-        let paste = MenuItem::new("Paste Link", true, None);
-        let quit = MenuItem::new("Quit Satmux", true, None);
-        let menu = Menu::new();
-        let _ = menu.append_items(&[
-            &status,
-            &relay,
-            &PredefinedMenuItem::separator(),
-            &toggle,
-            &paste,
-            &PredefinedMenuItem::separator(),
-            &quit,
-        ]);
-        relay.set_text(
-            saved_link()
-                .and_then(|l| satmux_windows::parse_link(&l).ok())
-                .map(|l| l.name)
-                .unwrap_or_default(),
-        );
-        let tray = TrayIconBuilder::new()
-            .with_menu(Box::new(menu))
-            .with_tooltip("Satmux")
-            .with_icon(icon(false))
-            .build()
-            .expect("tray icon");
-
-        let mut tunnel: Option<Tunnel> = None;
-        let (tx, rx) = mpsc::channel::<Done>();
-        let mut connecting = false;
-        let events = MenuEvent::receiver();
-        loop {
-            unsafe {
-                let mut msg: MSG = std::mem::zeroed();
-                while PeekMessageW(&mut msg, std::ptr::null_mut(), 0, 0, PM_REMOVE) != 0 {
-                    TranslateMessage(&msg);
-                    DispatchMessageW(&msg);
-                }
+        unsafe {
+            let inst = GetModuleHandleW(std::ptr::null());
+            let class = wide("SatmuxTray");
+            let mut wc: WNDCLASSW = std::mem::zeroed();
+            wc.lpfnWndProc = Some(window);
+            wc.hInstance = inst;
+            wc.lpszClassName = class.as_ptr();
+            RegisterClassW(&wc);
+            let hwnd = CreateWindowExW(
+                WS_EX_TOOLWINDOW,
+                class.as_ptr(),
+                wide("Satmux").as_ptr(),
+                WS_OVERLAPPED,
+                0,
+                0,
+                0,
+                0,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                inst,
+                std::ptr::null(),
+            );
+            if hwnd.is_null() {
+                return;
             }
-            while let Ok(ev) = events.try_recv() {
-                if ev.id == quit.id() {
-                    if let Some(mut t) = tunnel.take() {
-                        t.stop();
-                    }
-                    return;
-                } else if ev.id == paste.id() {
-                    match clipboard().map(|c| c.trim().to_string()) {
-                        Some(c) if satmux_windows::parse_link(&c).is_ok() => {
-                            let p = link_path();
-                            let _ = std::fs::create_dir_all(p.parent().unwrap());
-                            let _ = std::fs::write(&p, &c);
-                            relay.set_text(
-                                satmux_windows::parse_link(&c)
-                                    .map(|l| l.name)
-                                    .unwrap_or_default(),
-                            );
-                            toggle.set_enabled(true);
-                        }
-                        _ => alert("Not a satmux link."),
-                    }
-                } else if ev.id == toggle.id() {
-                    if let Some(mut t) = tunnel.take() {
-                        t.stop();
-                        status.set_text("Not Connected");
-                        toggle.set_text("Connect");
-                        let _ = tray.set_icon(Some(icon(false)));
-                    } else if !connecting {
-                        if let Some(link) = saved_link() {
-                            connecting = true;
-                            status.set_text("Connecting…");
-                            toggle.set_enabled(false);
-                            let tx = tx.clone();
-                            std::thread::spawn(move || {
-                                let _ = tx.send(Done::Up(Tunnel::start(&link)));
-                            });
-                        }
-                    }
-                }
+            TASKBAR_CREATED
+                .with(|t| t.set(RegisterWindowMessageW(wide("TaskbarCreated").as_ptr())));
+            APP.with(|a| *a.borrow_mut() = Some(App::new(hwnd)));
+            tray(hwnd, NIM_ADD, "Satmux", Status::Disconnected);
+            SetTimer(hwnd, TIMER, 250, None);
+            let mut msg: MSG = std::mem::zeroed();
+            while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+                run_ui(hwnd);
             }
-            while let Ok(Done::Up(r)) = rx.try_recv() {
-                connecting = false;
-                toggle.set_enabled(true);
-                match r {
-                    Ok(t) => {
-                        status.set_text("Connected");
-                        relay.set_text(t.relay());
-                        toggle.set_text("Disconnect");
-                        let _ = tray.set_icon(Some(icon(true)));
-                        tunnel = Some(t);
-                    }
-                    Err(e) => {
-                        status.set_text("Not Connected");
-                        alert(&e);
-                    }
-                }
-            }
-            if let Some(t) = &tunnel {
-                if let State::Failed(_) | State::Off = t.state() {
-                    status.set_text("Not Connected");
-                }
-            }
-            std::thread::sleep(Duration::from_millis(50));
+            // Quit already took the tunnel down; this covers a WM_QUIT from elsewhere
+            with_app(|a| a.disconnect());
+            tray(hwnd, NIM_DELETE, "", Status::Disconnected);
         }
     }
 }

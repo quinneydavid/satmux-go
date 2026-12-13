@@ -71,6 +71,9 @@ class CoreTest {
         val h = SatmuxCore.create("""{"host":"127.0.0.1","ports":[1],"psk":"$psk","pin":"$pin"}""", "") { }
         assertNotEquals(0L, h)
         assertEquals(0, JSONObject(SatmuxCore.stats(h)).getInt("carriersReady"))
+        // no tunnel yet: the gateway answers at once with an error, not a status
+        val answer = JSONObject(SatmuxCore.gateway(h, "GET", "vpn.json", "", 2000))
+        assertTrue(answer.toString(), answer.has("error") && !answer.has("status"))
         SatmuxCore.free(h)
     }
 

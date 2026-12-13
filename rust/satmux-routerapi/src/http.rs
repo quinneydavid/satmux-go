@@ -26,7 +26,7 @@ pub fn cookie(env: &Env, name: &str) -> Option<String> {
     None
 }
 
-fn unquote_plus(s: &str) -> String {
+pub fn unquote_plus(s: &str) -> String {
     let b = s.as_bytes();
     let mut out = Vec::with_capacity(b.len());
     let mut i = 0;
@@ -129,16 +129,25 @@ fn handle_inner(
         h.push(session_cookie(&tok));
         return Ok((200, ok()));
     }
-    if let Err(e) = r.authorize(
-        remote,
-        session.as_deref(),
-        env_get(env, "HTTP_X_SATMUX_TOKEN"),
-        method,
-    ) {
+    let token = env_get(env, "HTTP_X_SATMUX_TOKEN");
+    if let Err(e) = r.authorize(remote, session.as_deref(), token, method) {
+        // Can't Connect: any device on the main network sees it and may choose, signed in or not
+        let blocked = e.status == 401 && r.client_network(remote)? == "home" && r.blocked();
         if e.status == 401 && path == "state" {
-            return Ok((200, json::dumps(&Value::Obj(obj! {"signin" => true}))));
+            let mut doc = obj! {"signin" => true};
+            if blocked {
+                doc.set("blocked", true);
+                doc.set("token", r.csrf(None)?);
+            }
+            return Ok((200, json::dumps(&Value::Obj(doc))));
         }
-        return Err(e);
+        let open = blocked
+            && method == "POST"
+            && (path == "try_again" || path == "use_direct")
+            && crate::crypto::same(token.unwrap_or("").as_bytes(), r.csrf(None)?.as_bytes());
+        if !open {
+            return Err(e);
+        }
     }
     if method == "GET" && path == "state" {
         let mut doc = r.state()?;

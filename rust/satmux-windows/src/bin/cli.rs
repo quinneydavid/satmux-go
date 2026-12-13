@@ -19,6 +19,10 @@ fn main() {
                 for r in satmux_windows::rank(&l.relays, Duration::from_secs(3)) {
                     println!("  {} ports {:?}", r.host, r.ports);
                 }
+                for v in &l.profile.vpns {
+                    let kind = if v.exit { "exit" } else { "split" };
+                    println!("  VPN {} ({kind}) on {}", v.label, v.server);
+                }
                 0
             }
             Err(e) => {

@@ -41,7 +41,9 @@ public final class RelayChooser {
                 self.probe(single, endpoint: endpoint, ports: single.ports) { result in
                     tally.results[index] = result
                     tally.remaining -= 1
-                    if tally.remaining == 0 { completion(RelayChooser.rank(tally.results.compactMap { $0 })) }
+                    if tally.remaining == 0 {
+                        completion(RelayChooser.rank(tally.results.compactMap { $0 }, ownHosts: profile.ownHosts))
+                    }
                 }
             }
         }
@@ -61,6 +63,19 @@ public final class RelayChooser {
     public static func rank(_ probes: [RelayProbe]) -> [RelayProbe] {
         let answered = probes.filter(\.answered).sorted { ($0.handshakeMs ?? 0) < ($1.handshakeMs ?? 0) }
         return answered + probes.filter { !$0.answered }
+    }
+
+    /// As `rank`, except that one of the user's own servers (`ownHosts`, lower-cased) goes first when
+    /// it answered within `ExitChooser.ownMargin` of a faster Satmux region.
+    public static func rank(_ probes: [RelayProbe], ownHosts: Set<String>) -> [RelayProbe] {
+        var ranked = rank(probes)
+        let candidates = ranked.map {
+            ExitCandidate(host: $0.endpoint.host, kind: ownHosts.contains($0.endpoint.host.lowercased()) ? .own : .satmux,
+                          ms: $0.handshakeMs)
+        }
+        guard let best = ExitChooser.best(candidates), let index = candidates.firstIndex(of: best), index > 0 else { return ranked }
+        ranked.insert(ranked.remove(at: index), at: 0)
+        return ranked
     }
 
     /// Switch only for a clear win: at least 30% and 40 ms faster than the relay in use.

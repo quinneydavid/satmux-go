@@ -22,8 +22,8 @@ No site names, URLs or destination addresses are recorded anywhere.
 
 ## The apps (iPhone, iPad, Mac)
 
-- **On the device:** your Satmux profile and your AmneziaWG profile, in the keychain; your settings
-  (Location, Home Network, Stealth Mode, Local HTTPS Proxy); the last region list from your server;
+- **On the device:** your Satmux link and your VPNs' profiles, in the keychain; your settings
+  (Exit, VPNs, Allow Local Network Access, Local HTTPS Proxy); the last region list from your server;
   and the last 40 lines of the connection's activity log. None of it leaves the device except to
   your own servers.
 - **Camera and Photos:** used only when you scan or choose a QR code to add a profile. Images are

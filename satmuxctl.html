@@ -47,7 +47,7 @@ input[type=number]{width:80px}select{width:auto;text-align:left}
 code{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px;color:var(--muted);word-break:break-all}
 .keyrow{display:flex;align-items:center;gap:12px;padding:10px 16px}.keyrow code{flex:1;min-width:0}
 .sheet{position:fixed;inset:0;background:rgba(0,0,0,.35);display:flex;align-items:flex-start;justify-content:center;padding:56px 16px;overflow:auto;z-index:5}
-.sheet[hidden]{display:none}
+.sheet[hidden],button[hidden]{display:none}
 .panel{background:var(--bg);width:100%;max-width:620px;border-radius:14px;box-shadow:0 20px 60px rgba(0,0,0,.25);padding:4px 24px 26px}
 .bar{display:grid;grid-template-columns:1fr auto 1fr;align-items:center;height:52px}.bar b{font-size:17px}.bar .r{justify-self:end}
 .bar .plain{background:none;padding:0;font-weight:400;font-size:16px;color:var(--accent);justify-self:start}.bar .plain.r{justify-self:end}
@@ -63,20 +63,50 @@ ol.steps li:last-child{border-bottom:0}
 .sr{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0)}
 .center{text-align:center}.mt{margin-top:16px}.full{width:100%;padding:12px;font-size:16px}
 .btns{display:flex;gap:12px;margin-top:20px}.btns>*{flex:1}
+.servers{display:grid;grid-template-columns:repeat(auto-fill,minmax(400px,1fr));gap:16px}
+.srv{padding:16px 18px}
+.srvhead{display:flex;align-items:center;gap:12px}
+.srvicon{flex:none;width:40px;height:40px;border-radius:10px;background:var(--tint);display:flex;align-items:center;justify-content:center}.srvicon svg{stroke:var(--accent)}
+.srvhead b{display:block;font-size:16px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.srvhead .sub{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.srvstate{flex:none;font-size:13px;color:var(--ink2);white-space:nowrap}
+.srvbtns{display:flex;gap:12px;margin-top:14px}.srvbtns>*{flex:1}
+#pairing:not(:empty){margin-bottom:16px}
+.srverr{font-size:13px;color:var(--bad);margin:10px 0 0;word-break:break-word}
+.stats{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px;margin-top:14px}
+.stat{background:var(--field);border-radius:10px;padding:8px 12px}.stat .sub{font-size:12px}.stat b{display:block;font-size:15px;font-weight:600;color:var(--ink)}
+.drop{border:2px dashed var(--line);border-radius:12px;padding:22px 16px;display:flex;flex-direction:column;align-items:center;gap:12px;background:var(--card)}
+.drop.over{border-color:var(--accent);background:var(--tint)}.drop .btns{margin-top:0;width:100%;max-width:320px}
+textarea{display:block;font:12px/1.45 ui-monospace,SFMono-Regular,Menlo,monospace;color:var(--ink);background:var(--card);border:0;border-radius:12px;padding:12px 14px;width:100%;min-height:150px;margin-top:12px;resize:vertical}
+textarea[hidden],.row[hidden],.btns[hidden]{display:none}
+.val{color:var(--muted);text-align:right;min-width:0;overflow-wrap:anywhere}
+input[type=checkbox].tick{width:20px;height:20px;margin:0;accent-color:var(--accent);flex:none}
+.warn{font-size:13px;color:var(--warn);margin:10px 0 0}.warn:empty{display:none}
 @media (max-width:760px){.app{flex-direction:column}nav{width:auto;flex-direction:row;align-items:center;border-right:0;border-bottom:1px solid var(--line);padding:10px 12px;overflow-x:auto}
- nav .brand{padding:0 12px 0 4px}main{padding:20px 16px 48px}.kinds{grid-template-columns:repeat(3,minmax(0,1fr))}.cols{grid-template-columns:1fr}}
+ nav .brand{padding:0 12px 0 4px}main{padding:20px 16px 48px}.kinds{grid-template-columns:repeat(3,minmax(0,1fr))}.cols{grid-template-columns:1fr}.servers{grid-template-columns:1fr}}
 </style></head><body>
 <div class="app">
 <nav aria-label="Sections"><div class="brand">Satmux</div>
-<a href="#devices" id="nav-devices">Devices</a><a href="#regions" id="nav-regions">Regions</a><a href="#settings" id="nav-settings">Settings</a></nav>
+<a href="#devices" id="nav-devices">Devices</a><a href="#servers" id="nav-servers">Your Servers</a><a href="#vpns" id="nav-vpns">VPNs</a><a href="#regions" id="nav-regions">Regions</a><a href="#settings" id="nav-settings">Settings</a></nav>
 <main><div class="wrap">
 <div class="err" id="err" role="alert"></div>
 
 <section id="v-devices" hidden>
 <div class="top"><h1>Devices</h1><button class="primary" id="add">Add Device</button></div>
 <div class="card status"><span id="statusicon"></span><div><b id="statustitle">Loading…</b><div class="sub" id="statusdetail"></div></div></div>
-<div class="card tablebox"><table><thead><tr><th>Name</th><th>Type</th><th>Exit</th><th>Added</th><th><span class="sr">Actions</span></th></tr></thead>
+<div class="card tablebox"><table><thead><tr><th>Name</th><th>Status</th><th>Type</th><th>Exit</th><th>Added</th><th><span class="sr">Actions</span></th></tr></thead>
 <tbody id="devices"></tbody></table></div>
+</section>
+
+<section id="v-servers" hidden>
+<div class="top"><h1>Your Servers</h1><button class="primary" id="addsrv">Add Server</button></div>
+<div class="servers" id="pairing"></div>
+<div class="servers" id="servers"></div>
+</section>
+
+<section id="v-vpns" hidden>
+<div class="top"><h1>VPNs</h1><button class="primary" id="addvpn">Add VPN</button></div>
+<div class="servers" id="vpns"></div>
 </section>
 
 <section id="v-regions" hidden>
@@ -121,7 +151,7 @@ ol.steps li:last-child{border-bottom:0}
 <div class="sheet" id="addsheet" hidden role="dialog" aria-modal="true" aria-labelledby="addtitle"><div class="panel">
 <div class="bar"><button class="plain" id="addcancel">Cancel</button><b id="addtitle">Add Device</b><span></span></div>
 <div id="addform">
-<div class="card"><div class="row"><label for="newdev">Name</label><input type="text" id="newdev" placeholder="iphone" maxlength="40"></div></div>
+<div class="card"><div class="row"><label for="newdev">Name</label><input type="text" id="newdev" placeholder="Work Laptop" maxlength="40"></div></div>
 <h2>Type</h2>
 <div class="kinds" id="kinds" role="radiogroup" aria-label="Type"></div>
 <button class="primary full mt" id="addgo">Add</button>
@@ -132,9 +162,75 @@ ol.steps li:last-child{border-bottom:0}
 <div class="sheet" id="devsheet" hidden role="dialog" aria-modal="true" aria-labelledby="devtitle"><div class="panel">
 <div class="bar"><span></span><b id="devtitle"></b><button class="plain r" id="devdone">Done</button></div>
 <div id="devsetup"></div>
-<h2>Exit</h2>
-<div class="card"><div class="row"><label for="devdefault">Exit</label><select id="devdefault"><option value="auto">Automatic</option><option value="home">Home</option></select></div></div>
+<h2>Device</h2>
+<div class="card"><div class="row"><label for="devlabel">Name</label><input type="text" id="devlabel" maxlength="40"></div>
+<div class="row"><label for="devdefault">Exit</label><select id="devdefault"><option value="auto">Automatic</option><option value="home">Home</option></select></div></div>
 <div class="btns"><button class="danger" id="devremove">Remove Device</button><button class="primary" id="devsave">Save</button></div>
+</div></div>
+
+<div class="sheet" id="srvsheet" hidden role="dialog" aria-modal="true" aria-labelledby="srvtitle"><div class="panel">
+<div class="bar"><button class="plain" id="srvcancel">Cancel</button><b id="srvtitle">Add Server</b><span></span></div>
+<div id="pairform">
+<div class="card"><div class="row"><label for="pairname">Name</label><input type="text" id="pairname" placeholder="Parents’ House" maxlength="40"></div></div>
+<button class="primary full mt" id="pairgo">Continue</button>
+</div>
+<div id="pairwait" hidden>
+<h2>Install</h2>
+<div class="card">
+<div class="row"><span>Run on the server:</span><a class="btn link" href="https://github.com/quinneydavid/satmux-go/blob/main/docs/SETUP.md#more-servers" target="_blank" rel="noopener noreferrer">Setup Guide</a></div>
+<div class="keyrow"><code id="paircmd"></code><button id="paircopy">Copy</button></div>
+</div>
+<div class="card status mt"><span class="dot starting"></span><div><b>Waiting for Server…</b><div class="sub" id="pairsub"></div></div></div>
+</div>
+<div id="manualform" hidden>
+<h2>1 · Install</h2>
+<div class="card">
+<div class="row"><span>Run on any Linux server:</span><a class="btn link" href="https://github.com/quinneydavid/satmux-go/blob/main/docs/SETUP.md#more-servers" target="_blank" rel="noopener noreferrer">Setup Guide</a></div>
+<div class="keyrow"><code id="srvpub"></code><button id="srvcopy">Copy</button></div>
+</div>
+<h2>2 · Connect</h2>
+<div class="card">
+<div class="row"><label for="newsrv">Name</label><input type="text" id="newsrv" placeholder="Parents’ House" maxlength="40"></div>
+<div class="row"><label for="newaddr">Address</label><input type="text" id="newaddr" placeholder="203.0.113.7:8444"></div>
+</div>
+<button class="primary full mt" id="srvgo">Add Server</button>
+</div>
+<button class="link full mt" id="srvmode">Enter Address Instead</button>
+</div></div>
+
+<div class="sheet" id="editsheet" hidden role="dialog" aria-modal="true" aria-labelledby="edittitle"><div class="panel">
+<div class="bar"><button class="plain" id="editcancel">Cancel</button><b id="edittitle"></b><span></span></div>
+<div class="card"><div class="row"><label for="editlabel">Name</label><input type="text" id="editlabel" maxlength="40"></div></div>
+<div class="btns"><button class="danger" id="editremove">Remove Server</button><button class="primary" id="editsave">Save</button></div>
+</div></div>
+
+<div class="sheet" id="vpnsheet" hidden role="dialog" aria-modal="true" aria-labelledby="vpntitle"><div class="panel">
+<div class="bar"><button class="plain" id="vpncancel">Cancel</button><b id="vpntitle">Add VPN</b><span></span></div>
+<div id="vpnfile">
+<div class="drop" id="vpndrop"><span class="sub">WireGuard or AmneziaWG Profile</span>
+<div class="btns"><button id="vpnchoose">Choose File</button><button id="vpnpaste">Paste</button></div>
+<input type="file" id="vpnfileinput" accept=".conf,text/plain" hidden></div>
+<textarea id="vpntext" hidden placeholder="[Interface]" spellcheck="false" autocomplete="off" aria-label="Profile"></textarea>
+</div>
+<div id="vpnform" hidden>
+<div class="card">
+<div class="row"><label for="vpnlabel">Name</label><input type="text" id="vpnlabel" maxlength="40" placeholder="Office"></div>
+<div class="row"><span>Type</span><span class="val" id="vpntype"></span></div>
+<div class="row"><span>Server</span><span class="val" id="vpnendpoint"></span></div>
+<div class="row" id="vpnonrow"><label for="vpnon">On</label><input type="checkbox" class="switch" id="vpnon"></div>
+</div>
+<h2>Reaches</h2>
+<div class="card">
+<div class="row"><span>Addresses</span><span class="val" id="vpnaddrs"></span></div>
+<div class="row"><span>DNS</span><span class="val" id="vpndns"></span></div>
+</div>
+<div class="card mt"><div class="row"><label for="vpnserver">Runs On</label><select id="vpnserver"></select></div></div>
+<h2>Devices</h2>
+<div class="card" id="vpndevices"></div>
+<p class="warn" id="vpnwarn"></p>
+<button class="primary full mt" id="vpngo">Add VPN</button>
+<div class="btns" id="vpneditbtns"><button class="danger" id="vpnremove">Remove VPN</button><button class="primary" id="vpnsave">Save</button></div>
+</div>
 </div></div>
 
 <script nonce="__NONCE__">
@@ -146,7 +242,10 @@ const KINDS=[["iphone","iPhone or iPad","M8 2.5h8a1.5 1.5 0 0 1 1.5 1.5v16a1.5 1
  ["windows","Windows PC","M3 4.5h18v12H3zM8 20.5h8M12 16.5v4"],
  ["router","Router","M3 13h18v6H3zM7 16h.01M11 16h.01M8 13l-2-6M16 13l2-6"]];
 const KIND_NAME=Object.fromEntries(KINDS.map(k=>[k[0],k[1]]));
-let state=null,device=null,kind="iphone";
+const HOUSE="M3.5 11L12 4l8.5 7M5.5 9.5V20h13V9.5M10 20v-5.5h4V20",SERVER="M4 4.5h16v6H4zM4 13.5h16v6H4zM7.5 7.5h.01M7.5 16.5h.01";
+const LOCK="M7.5 10.5V8a4.5 4.5 0 0 1 9 0v2.5M5.5 10.5h13v10h-13zM12 14.5v2.5";
+const VIEWS=["devices","servers","vpns","regions","settings"],SHEETS=["devsheet","addsheet","srvsheet","editsheet","vpnsheet"];
+let state=null,device=null,server=null,kind="iphone",pairing=null,pairTimer=null,vpn=null,vpnConf="",vpnTimer=null;
 async function api(path,body){const r=await fetch(path,{method:body?"POST":"GET",headers:{"X-Satmux":"1","Content-Type":"application/json"},body:body?JSON.stringify(body):undefined});
  const j=await r.json();if(!r.ok)throw new Error(j.error||r.statusText);return j}
 function fail(e){$("err").textContent=e.message||String(e)}
@@ -155,6 +254,7 @@ function svg(path,size){const ns="http://www.w3.org/2000/svg",s=document.createE
  [["width",size],["height",size],["viewBox","0 0 24 24"],["fill","none"],["stroke-width","1.6"],["stroke-linecap","round"],["stroke-linejoin","round"],["aria-hidden","true"]].forEach(([k,v])=>s.setAttribute(k,v));
  const p=document.createElementNS(ns,"path");p.setAttribute("d",path);s.append(p);return s}
 function ago(t){if(!t)return"";const s=Math.round(Date.now()/1000-t);return s<90?"just now":s<5400?`${Math.round(s/60)} min ago`:`${Math.round(s/3600)} h ago`}
+function seen(t){return Date.now()/1000-t<172800?ago(t):day(t)}
 function day(t){return t?new Date(t*1000).toLocaleDateString(undefined,{month:"short",day:"numeric"}):""}
 function shield(ok){const css=getComputedStyle(document.documentElement),c=css.getPropertyValue(ok?"--good":"--warn").trim();
  return `<svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="${c}" stroke-width="1.8" stroke-linejoin="round" aria-hidden="true"><path d="M12 3l7 3v5c0 4.6-3 8.3-7 10-4-1.7-7-5.4-7-10V6l7-3z"/>${ok?'<path d="M8.8 12.2l2.3 2.3 4.2-4.6" stroke-linecap="round"/>':''}</svg>`}
@@ -163,9 +263,12 @@ function city(k){return(state.regions.find(r=>r.region===k)||{}).city||k}
 function locName(k){return k==="home"?"Home":"Automatic"}
 
 // ---- views
-function show(){let v=(location.hash||"#devices").slice(1);if(!state&&v!=="settings")v="settings";if(!["devices","regions","settings"].includes(v))v="devices";
- ["devices","regions","settings"].forEach(n=>{$("v-"+n).hidden=n!==v;$("nav-"+n).classList.toggle("on",n===v);$("nav-"+n).toggleAttribute("aria-current",n===v)})}
-window.addEventListener("hashchange",()=>{if(!$("devsheet").hidden)$("devdone").onclick();if(!$("addsheet").hidden)$("addcancel").onclick();show()});
+function show(){let v=(location.hash||"#devices").slice(1);if(!state&&v!=="settings")v="settings";if(!VIEWS.includes(v))v="devices";
+ VIEWS.forEach(n=>{$("v-"+n).hidden=n!==v;$("nav-"+n).classList.toggle("on",n===v);$("nav-"+n).toggleAttribute("aria-current",n===v)})}
+function closeSheets(){if(!$("devsheet").hidden)$("devdone").onclick();if(!$("addsheet").hidden)$("addcancel").onclick();
+ if(!$("srvsheet").hidden)$("srvcancel").onclick();if(!$("editsheet").hidden)$("editcancel").onclick();
+ if(!$("vpnsheet").hidden)$("vpncancel").onclick()}
+window.addEventListener("hashchange",()=>{closeSheets();show()});
 
 async function load(){$("err").textContent="";
  const st=await api("/api/state"),cfg=await api("/api/settings");
@@ -179,9 +282,9 @@ async function load(){$("err").textContent="";
  else if(st.home.last_push)setStatus(true,"Running",`Home relay ${st.home.name} · updated ${ago(st.home.last_push)}`+(h?` · ${h.tun_sessions} connected`:""));
  else setStatus(false,"Waiting for Home Relay","No contact yet. Check Address on Your Network in Settings.");
  const tb=$("devices");tb.replaceChildren();
- if(!st.devices.length)tb.append(el("tr",{},el("td",{class:"empty",colspan:"5"},"No Devices")));
+ if(!st.devices.length)tb.append(el("tr",{},el("td",{class:"empty",colspan:"6"},"No Devices")));
  st.devices.forEach(x=>tb.append(el("tr",{},
-  el("td",{class:"name"},x.name),el("td",{},KIND_NAME[x.kind]||"—"),el("td",{},locName(x.default)),el("td",{},day(x.created)),
+  el("td",{class:"name"},x.label||x.name),el("td",{},devStatus(x)),el("td",{},KIND_NAME[x.kind]||"—"),el("td",{},locName(x.default)),el("td",{},day(x.created)),
   el("td",{class:"acts"},el("button",{class:"link",onclick:e=>copyLink(x,e.target)},"Copy Link"),el("span",{class:"sep","aria-hidden":"true"},"|"),
    el("button",{class:"link",onclick:()=>openDevice(x,true)},"QR Code"),el("span",{class:"sep","aria-hidden":"true"},"|"),
    el("button",{class:"link",onclick:()=>openDevice(x,false)},"Edit")))));
@@ -193,8 +296,113 @@ async function load(){$("err").textContent="";
   r.append(el("div",{class:"row"},el("div",{},el("div",{},x.city||x.region),el("div",{class:"sub"},el("span",{class:`dot ${x.state}`}),label)),b))});
  const idle=(cfg.SATMUX_IDLE_MINUTES||{}).value||"15",ev=(st.region_events||[])[0];
  $("regionsfoot").textContent=`Regions turn off ${idle} minutes after the last device disconnects.`+(ev?` ${city(ev.region)} ${ev.what} ${ago(ev.t)}.`:"");
+ drawServers(st.servers||[]);drawPairing(st.pairing||[]);drawVpns(st.vpns||[]);
  if(device){const fresh=st.devices.find(x=>x.name===device.name);if(fresh)device=fresh}
  show()}
+
+// ---- your servers
+const SRV_STATE={running:["on","Running"],waiting:["off","Waiting"],failing:["failing","Not Reached"]};
+function devStatus(x){if(x.connected)return el("span",{},el("span",{class:"dot on"}),`Connected · ${x.via}`);
+ return x.last_seen?el("span",{},el("span",{class:"dot off"}),`Last seen ${seen(x.last_seen)}`):"—"}
+function stat(label,value){return el("div",{class:"stat"},el("div",{class:"sub"},label),el("b",{},value))}
+function drawServers(list){const box=$("servers");box.replaceChildren();
+ list.forEach(x=>{const [dot,word]=SRV_STATE[x.state]||SRV_STATE.waiting;
+  const card=el("div",{class:"card srv"},
+   el("div",{class:"srvhead"},el("span",{class:"srvicon"},svg(x.home?HOUSE:SERVER,22)),
+    el("div",{class:"grow"},el("b",{},x.label),el("div",{class:"sub"},x.addr?`${x.name} · ${x.addr}`:x.name)),
+    el("span",{class:"srvstate"},el("span",{class:`dot ${dot}`}),word),
+    el("button",{class:"link",onclick:()=>openServer(x)},"Edit")),
+   el("div",{class:"stats"},stat("Connected",x.connected==null?"—":String(x.connected)),stat("Version",x.version||"—"),stat("Last Update",x.last_push?ago(x.last_push):"—")));
+  if(x.error)card.append(el("p",{class:"srverr"},x.error));
+  box.append(card)})}
+function drawPairing(list){const box=$("pairing");box.replaceChildren();
+ list.forEach(x=>{const act=(what)=>async(e)=>{e.target.disabled=true;
+   try{await api(`/api/pairing/${encodeURIComponent(x.id)}/${what}`,{});await load()}catch(err){fail(err);e.target.disabled=false}};
+  box.append(el("div",{class:"card srv"},
+   el("div",{class:"srvhead"},el("span",{class:"srvicon"},svg(SERVER,22)),
+    el("div",{class:"grow"},el("b",{},x.label),el("div",{class:"sub"},`New Server · ${x.addr}`)),
+    el("span",{class:"srvstate"},el("span",{class:"dot starting"}),"Waiting for Approval")),
+   el("div",{class:"srvbtns"},el("button",{class:"danger",onclick:act("decline")},"Decline"),el("button",{class:"primary",onclick:act("approve")},"Approve"))))})}
+function srvMode(manual){$("pairform").hidden=manual||!!pairing;$("pairwait").hidden=manual||!pairing;$("manualform").hidden=!manual;
+ $("srvmode").textContent=manual?"Use Install Command":"Enter Address Instead";$("srvmode").dataset.manual=manual?"1":"";(manual?$("newsrv"):$("pairname")).focus()}
+$("addsrv").onclick=()=>{pairing=null;$("srvtitle").textContent="Add Server";$("pairname").value="";$("newsrv").value="";$("newaddr").value="";$("srvpub").textContent=state.home.admin_pubkey;$("srvsheet").hidden=false;srvMode(false)};
+$("srvcancel").onclick=()=>{$("srvsheet").hidden=true;clearInterval(pairTimer);pairing=null;load().catch(fail)};
+$("srvmode").onclick=()=>srvMode(!$("srvmode").dataset.manual);
+$("srvcopy").onclick=()=>copyText(Promise.resolve($("srvpub").textContent),$("srvcopy"),"Copy");
+$("paircopy").onclick=()=>copyText(Promise.resolve($("paircmd").textContent),$("paircopy"),"Copy");
+$("pairgo").onclick=async()=>{const label=$("pairname").value.trim();if(!label)return;
+ try{$("pairgo").disabled=true;pairing=await api("/api/servers/pair",{label});$("err").textContent="";
+  $("paircmd").textContent=pairing.command;$("srvtitle").textContent=pairing.label;
+  $("pairsub").textContent=`Code ${pairing.code} · Expires at ${new Date(pairing.expires*1000).toLocaleTimeString(undefined,{hour:"numeric",minute:"2-digit"})}`;
+  srvMode(false);clearInterval(pairTimer);
+  pairTimer=setInterval(async()=>{try{const st=await api("/api/state");
+   if((st.pairing||[]).some(p=>p.code===pairing.code)){$("srvcancel").onclick();location.hash="#servers"}}catch(e){}},5000)}
+ catch(e){fail(e)}finally{$("pairgo").disabled=false}};
+$("srvgo").onclick=async()=>{const label=$("newsrv").value.trim(),addr=$("newaddr").value.trim();if(!label||!addr)return;
+ try{$("srvgo").disabled=true;await api("/api/servers",{label,addr});$("srvcancel").onclick();await load()}catch(e){fail(e)}finally{$("srvgo").disabled=false}};
+function openServer(x){server=x;$("edittitle").textContent=x.label;$("editlabel").value=x.label;$("editremove").hidden=x.home;$("editsheet").hidden=false;$("editlabel").focus()}
+$("editcancel").onclick=()=>{$("editsheet").hidden=true;server=null};
+$("editsave").onclick=async()=>{const label=$("editlabel").value.trim();
+ try{if(label!==server.label)await api(`/api/servers/${encodeURIComponent(server.name)}/rename`,{label});$("editcancel").onclick();await load()}catch(e){fail(e)}};
+$("editremove").onclick=async()=>{if(!confirm(`Remove ${server.label}? Devices can no longer connect to it.`))return;
+ try{await api(`/api/servers/${encodeURIComponent(server.name)}/remove`,{});$("editcancel").onclick();await load()}catch(e){fail(e)}};
+
+// ---- VPNs on your servers
+const VPN_STATE={connected:["on","Connected"],connecting:["starting","Connecting…"],waiting:["starting","Waiting"],off:["off","Off"],
+ failing:["failing","Not Connected"],unreachable:["failing","Server Not Reached"],unsupported:["failing","Server Needs Update"]};
+function reaches(x){return x.exit?"Everything":x.addresses.length>1?`${x.addresses[0]} +${x.addresses.length-1}`:x.addresses[0]||"—"}
+function devNames(ids){const all=state.devices.length,n=ids.length;if(!n)return"None";if(n===all)return"All";
+ if(n===1){const d=state.devices.find(d=>d.name===ids[0]);return d?d.label:ids[0]}return`${n} Devices`}
+function drawVpns(list){const box=$("vpns");box.replaceChildren();
+ if(!list.length){box.append(el("div",{class:"card empty"},"No VPNs"));return}
+ list.forEach(x=>{const [dot,word]=VPN_STATE[x.state]||VPN_STATE.waiting;
+  const card=el("div",{class:"card srv"},
+   el("div",{class:"srvhead"},el("span",{class:"srvicon"},svg(LOCK,22)),
+    el("div",{class:"grow"},el("b",{},x.label),el("div",{class:"sub"},`${x.type_name} · ${x.endpoint}`)),
+    el("span",{class:"srvstate"},el("span",{class:`dot ${dot}`}),word),
+    el("button",{class:"link",onclick:()=>openVpn(x)},"Edit")),
+   el("div",{class:"stats"},stat("Reaches",reaches(x)),stat("Runs On",x.server_label),stat("Devices",devNames(x.devices))));
+  if(x.error)card.append(el("p",{class:"srverr"},x.error));
+  if(x.overlaps.length)card.append(el("p",{class:"warn"},`Overlaps with ${x.overlaps.join(", ")}.`));
+  box.append(card)})}
+function vpnFields(p,x){$("vpntype").textContent=p.type_name;$("vpnendpoint").textContent=p.endpoint;
+ $("vpnaddrs").textContent=p.exit?"Everything":p.addresses.join(", ");$("vpndns").textContent=[...p.dns,...p.domains].join(", ")||"—";
+ const sel=$("vpnserver");sel.replaceChildren(...state.servers.map(s=>el("option",{value:s.name},s.label)));sel.value=x?x.server:state.servers[0].name;
+ const box=$("vpndevices");box.replaceChildren();
+ if(!state.devices.length)box.append(el("div",{class:"row"},el("span",{class:"sub"},"No Devices")));
+ state.devices.forEach((d,i)=>{const id="vpndev"+i,c=el("input",{type:"checkbox",class:"tick",id});c.dataset.name=d.name;c.checked=x?x.devices.includes(d.name):true;
+  box.append(el("div",{class:"row"},el("label",{for:id},d.label||d.name),c))})}
+function vpnDevices(){return[...$("vpndevices").querySelectorAll("input")].filter(c=>c.checked).map(c=>c.dataset.name)}
+function vpnMode(edit){$("vpnfile").hidden=edit;$("vpnform").hidden=!edit;$("vpnonrow").hidden=!edit;$("vpngo").hidden=edit;$("vpneditbtns").hidden=!edit}
+async function vpnLoad(text,file){if(!text.trim())return;
+ try{const p=await api("/api/vpns/parse",{conf:text});vpnConf=text;$("err").textContent="";
+  if(!$("vpnlabel").value&&file)$("vpnlabel").value=file.replace(/\.conf$/i,"").replace(/[-_]+/g," ").trim().slice(0,40);
+  vpnFields(p,null);$("vpnfile").hidden=true;$("vpnform").hidden=false;$("vpnlabel").focus()}catch(e){fail(e)}}
+async function vpnFile(f){if(f)await vpnLoad(await f.text(),f.name)}
+$("addvpn").onclick=()=>{vpn=null;vpnConf="";$("vpntitle").textContent="Add VPN";$("vpnlabel").value="";$("vpntext").value="";$("vpntext").hidden=true;
+ $("vpnwarn").textContent="";$("vpnfileinput").value="";vpnMode(false);$("vpnform").hidden=true;$("vpnsheet").hidden=false;$("vpnchoose").focus()};
+$("vpncancel").onclick=()=>{$("vpnsheet").hidden=true;vpn=null;vpnConf="";$("vpntext").value=""};
+$("vpnchoose").onclick=()=>$("vpnfileinput").click();
+$("vpnfileinput").onchange=e=>vpnFile(e.target.files[0]).catch(fail);
+$("vpndrop").ondragover=e=>{e.preventDefault();$("vpndrop").classList.add("over")};
+$("vpndrop").ondragleave=()=>$("vpndrop").classList.remove("over");
+$("vpndrop").ondrop=e=>{e.preventDefault();$("vpndrop").classList.remove("over");vpnFile(e.dataTransfer.files[0]).catch(fail)};
+$("vpnpaste").onclick=async()=>{$("vpntext").hidden=false;$("vpntext").focus();
+ try{const t=await navigator.clipboard.readText();if(t.includes("[Interface]")){$("vpntext").value=t;await vpnLoad(t,"")}}catch(e){}};
+$("vpntext").oninput=()=>{clearTimeout(vpnTimer);vpnTimer=setTimeout(()=>{if($("vpntext").value.includes("[Peer]"))vpnLoad($("vpntext").value,"")},400)};
+$("vpngo").onclick=async()=>{const label=$("vpnlabel").value.trim();if(!label||!vpnConf)return;
+ try{$("vpngo").disabled=true;await api("/api/vpns",{label,conf:vpnConf,server:$("vpnserver").value,devices:vpnDevices()});
+  $("vpncancel").onclick();await load()}catch(e){fail(e)}finally{$("vpngo").disabled=false}};
+function openVpn(x){vpn=x;$("vpntitle").textContent=x.label;$("vpnlabel").value=x.label;$("vpnon").checked=x.on;vpnFields(x,x);
+ $("vpnwarn").textContent=x.overlaps.length?`Overlaps with ${x.overlaps.join(", ")}.`:"";vpnMode(true);$("vpnsheet").hidden=false;$("vpnlabel").focus()}
+$("vpnsave").onclick=async()=>{const id=encodeURIComponent(vpn.id),label=$("vpnlabel").value.trim(),devices=vpnDevices(),srv=$("vpnserver").value,on=$("vpnon").checked;
+ try{if(label!==vpn.label)await api(`/api/vpns/${id}/rename`,{label});
+  if(srv!==vpn.server)await api(`/api/vpns/${id}/server`,{server:srv});
+  if(devices.join()!==[...vpn.devices].sort().join())await api(`/api/vpns/${id}/devices`,{devices});
+  if(on!==vpn.on)await api(`/api/vpns/${id}/on`,{on});
+  $("vpncancel").onclick();await load()}catch(e){fail(e)}};
+$("vpnremove").onclick=async()=>{if(!confirm(`Remove ${vpn.label}?`))return;
+ try{await api(`/api/vpns/${encodeURIComponent(vpn.id)}/remove`,{});$("vpncancel").onclick();await load()}catch(e){fail(e)}};
 
 // ---- links: the device's key. The router reads its key from the part after #, which the browser never sends.
 const profile=x=>api(`/api/devices/${encodeURIComponent(x.name)}/profile`);
@@ -232,17 +440,19 @@ function drawKinds(){const box=$("kinds");box.replaceChildren();
 $("add").onclick=()=>{kind="iphone";$("newdev").value="";$("addform").hidden=false;$("addsetup").hidden=true;$("addtitle").textContent="Add Device";$("addcancel").textContent="Cancel";drawKinds();$("addsheet").hidden=false;$("newdev").focus()};
 $("addcancel").onclick=()=>{$("addsheet").hidden=true;$("addsetup").replaceChildren();load().catch(fail)};
 $("addgo").onclick=async()=>{const n=$("newdev").value.trim();if(!n)return;
- try{await api("/api/devices",{name:n,kind});await load();const x=state.devices.find(d=>d.name===n);
-  $("addform").hidden=true;$("addsetup").hidden=false;$("addtitle").textContent=n;$("addcancel").textContent="Done";
+ try{const r=await api("/api/devices",{label:n,kind});await load();const x=state.devices.find(d=>d.name===r.name);
+  $("addform").hidden=true;$("addsetup").hidden=false;$("addtitle").textContent=x.label;$("addcancel").textContent="Done";
   await setup(x,$("addsetup"),false)}catch(e){fail(e)}};
 
 // ---- a device
-function openDevice(x,qrFirst){device=x;$("devtitle").textContent=x.name;$("devdefault").value=x.default==="home"?"home":"auto";$("devsheet").hidden=false;setup(x,$("devsetup"),qrFirst).catch(fail)}
+function openDevice(x,qrFirst){device=x;$("devtitle").textContent=x.label||x.name;$("devlabel").value=x.label||x.name;$("devdefault").value=x.default==="home"?"home":"auto";$("devsheet").hidden=false;setup(x,$("devsetup"),qrFirst).catch(fail)}
 $("devdone").onclick=()=>{$("devsheet").hidden=true;$("devsetup").replaceChildren();device=null};
-$("devsave").onclick=async()=>{try{await api(`/api/devices/${encodeURIComponent(device.name)}/default`,{location:$("devdefault").value});$("devdone").onclick();await load()}catch(e){fail(e)}};
-$("devremove").onclick=async()=>{if(!confirm(`Remove ${device.name}? Its link stops working.`))return;
+$("devsave").onclick=async()=>{const label=$("devlabel").value.trim();
+ try{if(label!==(device.label||device.name))await api(`/api/devices/${encodeURIComponent(device.name)}/rename`,{label});
+  await api(`/api/devices/${encodeURIComponent(device.name)}/default`,{location:$("devdefault").value});$("devdone").onclick();await load()}catch(e){fail(e)}};
+$("devremove").onclick=async()=>{if(!confirm(`Remove ${device.label||device.name}? Its link stops working.`))return;
  try{await api(`/api/devices/${encodeURIComponent(device.name)}/remove`,{});$("devdone").onclick();await load()}catch(e){fail(e)}};
-document.addEventListener("keydown",e=>{if(e.key!=="Escape")return;if(!$("devsheet").hidden)$("devdone").onclick();else if(!$("addsheet").hidden)$("addcancel").onclick()});
+document.addEventListener("keydown",e=>{if(e.key==="Escape")closeSheets()});
 
 // ---- settings
 $("save").onclick=async()=>{const body={};SETTINGS.forEach(k=>{const f=$(k);body[k]=f.type==="checkbox"?(f.checked?"on":"off"):f.value});
@@ -250,5 +460,5 @@ $("save").onclick=async()=>{const body={};SETTINGS.forEach(k=>{const f=$(k);body
   if(r.restarting){$("savenote").textContent="Saved. Restarting…";setTimeout(()=>location.reload(),6000)}else{$("savenote").textContent="No changes.";$("save").disabled=false}}
  catch(e){fail(e);$("save").disabled=false}};
 $("copy").onclick=()=>copyText(Promise.resolve($("pub").textContent),$("copy"),"Copy");
-load().catch(fail);setInterval(()=>{if($("devsheet").hidden&&$("addsheet").hidden)load().catch(()=>{})},15000);
+load().catch(fail);setInterval(()=>{if(SHEETS.every(id=>$(id).hidden))load().catch(()=>{})},15000);
 </script></body></html>

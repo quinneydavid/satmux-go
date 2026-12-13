@@ -6,7 +6,10 @@ client first, then the relay, Windows, Android and the Apple apps.
 
 `satmux-relay`: the relay, a drop-in for `satmux.py server` (same flags, wire protocol, keyring
 pushes, stats file and pages). The relay suites run against it too (`make test-rust-relay`). The
-legacy v3 carrier stays in `satmux.py`. On one machine against the Python relay: half the CPU per
+legacy v3 carrier stays in `satmux.py`. It answers pairing requests from new servers like
+`satmux.py` does; sending one (`--pair`) is a one-time step at install that `satmux.py pair` does
+next to either relay (`deploy/ground-relay.sh install --pair`), so the Rust relay refuses `--pair`
+with a pointer to it. On one machine against the Python relay: half the CPU per
 GB, 9 MB of memory instead of 44, 2.5 Gbit/s with four downloads instead of 1.45. Relay VMs run it
 when `/opt/satmux/satmux-relay` is installed (`deploy/relay-start`), else `satmux.py`.
 

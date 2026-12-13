@@ -25,7 +25,7 @@ install -m644 "$F/etc/nginx/gl-conf.d/satmux.conf" "$D/etc/nginx/gl-conf.d/"
 install -m600 "$F/etc/config/satmux" "$D/etc/config/"
 install -m755 "$F/etc/gl-switch.d/satmux.sh" "$D/etc/gl-switch.d/"
 install -m755 "$F/usr/libexec/satmux/uplinks.sh" "$F/usr/libexec/satmux/login.sh" "$F/usr/libexec/satmux/usb-wifi.sh" "$F/usr/libexec/satmux/wifi-reload.sh" \
-	"$F/usr/libexec/satmux/routerapi" "$D/usr/libexec/satmux/"
+	"$F/usr/libexec/satmux/airplane.sh" "$F/usr/libexec/satmux/guard.sh" "$F/usr/libexec/satmux/routerapi" "$D/usr/libexec/satmux/"
 install -m755 "$F/www/cgi-bin/satmux" "$F/www/cgi-bin/satmux-api" "$D/www/cgi-bin/"
 install -m644 "$F/www/satmux/index.html" "$F/www/satmux/app.js" "$D/www/satmux/"
 install -m755 "$F/etc/hotplug.d/net/30-satmux-tether" "$D/etc/hotplug.d/net/"
@@ -65,6 +65,7 @@ cat > "$C/prerm" <<'PR'
 /etc/init.d/satmux disable 2>/dev/null
 /etc/init.d/satmux-api stop 2>/dev/null
 /etc/init.d/satmux-api disable 2>/dev/null
+/usr/libexec/satmux/guard.sh off 2>/dev/null
 /usr/libexec/satmux/usb-wifi.sh off   # USB radios off: no adapter left as an access point
 exit 0
 PR

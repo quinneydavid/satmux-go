@@ -1,4 +1,8 @@
 //! `satmux://<psk hex>@<host>:<port>?pin=<hex>&name=&proto=5&alt=993,443&kd=1&relay=<host:port~pin>`
+//!
+//! `srv=<name>:<port>~<pin>~<label>` (repeatable): a server the user runs besides the home relay.
+//! `vpn=<server>~<id>~<label>~<exit 0|1>~<cidrs>` (repeatable): a VPN one of the user's servers runs.
+//! Their parts are percent-encoded; malformed `srv` and `vpn` values are skipped.
 
 use std::fmt;
 
@@ -23,6 +27,117 @@ pub struct Profile {
     /// `psk` is a device key; each relay's key is `relay_key(psk, relay host)`.
     pub kd: bool,
     pub relays: Vec<RelayEntry>,
+    /// Servers the user runs besides the home relay (`srv=`).
+    pub servers: Vec<OwnServer>,
+    /// VPNs the user's servers run (`vpn=`).
+    pub vpns: Vec<RelayVpn>,
+}
+
+/// A server the user runs besides the home relay. Its key is derived for its name like a region's.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OwnServer {
+    pub name: String,
+    pub port: u16,
+    pub pin: [u8; 32],
+    /// What people call it ("Parents' House"); the name when the profile gives none.
+    pub label: String,
+}
+
+impl OwnServer {
+    /// From the raw (still percent-encoded) value; None when malformed.
+    pub fn parse(raw: &str) -> Option<Self> {
+        let mut parts = raw.splitn(3, '~');
+        let (where_, pin_hex) = (parts.next()?, parts.next()?);
+        let label = parts.next().map(percent_decode).unwrap_or_default();
+        let (hostpart, port_s) = where_.rsplit_once(':')?;
+        let name = hostpart
+            .strip_prefix('[')
+            .and_then(|h| h.strip_suffix(']'))
+            .unwrap_or(hostpart);
+        let (port, pin) = (port_of(port_s)?, pin32(pin_hex)?);
+        if name.is_empty() {
+            return None;
+        }
+        let label = label.trim();
+        Some(Self {
+            name: name.to_string(),
+            port,
+            pin,
+            label: if label.is_empty() { name } else { label }.to_string(),
+        })
+    }
+}
+
+/// A VPN one of the user's servers runs, chosen through that server's tunnel gateway.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RelayVpn {
+    /// The server that runs it (its name, as in `srv=`, or the home relay's host).
+    pub server: String,
+    pub id: String,
+    pub label: String,
+    /// It carries everything: it can be the exit.
+    pub exit: bool,
+    pub cidrs: Vec<String>,
+}
+
+impl RelayVpn {
+    /// From the raw (still percent-encoded) value; None when malformed. A label may hold "~", so
+    /// the server and id come from the front, the exit flag and CIDRs from the back.
+    pub fn parse(raw: &str) -> Option<Self> {
+        let parts: Vec<String> = raw.split('~').map(percent_decode).collect();
+        let n = parts.len();
+        if n < 5 || parts[0].is_empty() || parts[1].is_empty() {
+            return None;
+        }
+        let flag = parts[n - 2].as_str();
+        if flag != "0" && flag != "1" {
+            return None;
+        }
+        let cidrs: Vec<String> = parts[n - 1]
+            .split(',')
+            .map(str::trim)
+            .filter(|c| !c.is_empty())
+            .map(String::from)
+            .collect();
+        let label = parts[2..n - 2].join("~");
+        let everything = cidrs.iter().any(|c| c == "0.0.0.0/0" || c == "::/0");
+        Some(Self {
+            server: parts[0].clone(),
+            id: parts[1].clone(),
+            label: if label.is_empty() {
+                parts[1].clone()
+            } else {
+                label
+            },
+            exit: flag == "1" || everything,
+            cidrs,
+        })
+    }
+
+    /// "<server>~<id>": how the apps refer to it.
+    pub fn key(&self) -> String {
+        format!("{}~{}", self.server, self.id)
+    }
+}
+
+/// `%XX` and `+` decoded; an invalid escape stays as it is.
+fn percent_decode(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        let hex = || std::str::from_utf8(b.get(i + 1..i + 3)?).ok();
+        match (b[i], hex().and_then(|h| u8::from_str_radix(h, 16).ok())) {
+            (b'%', Some(v)) => {
+                out.push(v);
+                i += 2;
+            }
+            (b'+', _) => out.push(b' '),
+            (c, _) => out.push(c),
+        }
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 /// One relay to try, with the key to use there.
@@ -127,6 +242,24 @@ impl Profile {
             .filter(|(k, _)| k == "relay")
             .map(|(_, v)| parse_relay(v))
             .collect::<Result<Vec<_>, _>>()?;
+        // srv= and vpn= split their raw value before decoding (a label may hold an encoded "~")
+        let raw = |k: &str| -> Vec<String> {
+            u.query()
+                .unwrap_or("")
+                .split('&')
+                .filter_map(|kv| kv.split_once('='))
+                .filter(|(key, _)| *key == k)
+                .map(|(_, v)| v.to_string())
+                .collect()
+        };
+        let servers = raw("srv")
+            .iter()
+            .filter_map(|v| OwnServer::parse(v))
+            .collect();
+        let vpns = raw("vpn")
+            .iter()
+            .filter_map(|v| RelayVpn::parse(v))
+            .collect();
         Ok(Self {
             host,
             port: u.port().unwrap_or(8444),
@@ -137,10 +270,20 @@ impl Profile {
             alt_ports,
             kd: get("kd") == Some("1"),
             relays,
+            servers,
+            vpns,
         })
     }
 
-    /// Every relay of the profile, its own relay first, each with the key to use there.
+    /// The home relay and the user's other servers (not Satmux regions), lower-cased.
+    pub fn own_hosts(&self) -> Vec<String> {
+        std::iter::once(self.host.to_lowercase())
+            .chain(self.servers.iter().map(|s| s.name.to_lowercase()))
+            .collect()
+    }
+
+    /// Every relay of the profile, each with the key to use there: its own relay first, then the
+    /// Satmux regions, then the user's other servers.
     pub fn endpoints(&self) -> Vec<Endpoint> {
         std::iter::once(RelayEntry {
             host: self.host.clone(),
@@ -148,6 +291,11 @@ impl Profile {
             pin: self.pin,
         })
         .chain(self.relays.iter().cloned())
+        .chain(self.servers.iter().map(|s| RelayEntry {
+            host: s.name.clone(),
+            port: s.port,
+            pin: s.pin,
+        }))
         .map(|r| {
             let psk = if self.kd {
                 relay_key(&self.psk, &r.host).to_vec()
@@ -194,6 +342,48 @@ mod tests {
         assert_eq!(eps[0].psk, relay_key(&p.psk, "relay.example.com").to_vec());
         assert_ne!(eps[0].psk, eps[2].psk);
         assert_eq!(p.ports(443), vec![443, 993]);
+    }
+
+    #[test]
+    fn own_servers_and_their_vpns() {
+        let uri = format!(
+            "satmux://{PSK}@home.example.com?pin={PIN}&kd=1\
+             &srv=parents.example.net:8444~{PIN}~Parents%E2%80%99%20House\
+             &srv=[2001:db8::2]:443~{PIN}\
+             &srv=bad.example.net~{PIN}\
+             &vpn=home.example.com~office~Office%7EHQ~0~198.51.100.0/24,%20192.0.2.0/24\
+             &vpn=parents.example.net~pvpn~~0~0.0.0.0/0\
+             &vpn=home.example.com~x~Bad~2~203.0.113.0/24\
+             &vpn=home.example.com~short~1~"
+        );
+        let p = Profile::parse(&uri).unwrap();
+        assert_eq!(p.servers.len(), 2);
+        assert_eq!(p.servers[0].name, "parents.example.net");
+        assert_eq!(p.servers[0].label, "Parents\u{2019} House");
+        assert_eq!(p.servers[1].name, "2001:db8::2");
+        assert_eq!(p.servers[1].label, "2001:db8::2");
+        assert_eq!(p.vpns.len(), 2);
+        let office = &p.vpns[0];
+        assert_eq!(office.label, "Office~HQ");
+        assert_eq!(office.cidrs, vec!["198.51.100.0/24", "192.0.2.0/24"]);
+        assert!(!office.exit);
+        assert_eq!(office.key(), "home.example.com~office");
+        // an empty label is the id; 0.0.0.0/0 makes it an exit whatever the flag says
+        assert_eq!((p.vpns[1].label.as_str(), p.vpns[1].exit), ("pvpn", true));
+        // servers come last, with their own derived key
+        let eps = p.endpoints();
+        assert_eq!(eps.len(), 3);
+        assert_eq!(eps[1].host, "parents.example.net");
+        assert_eq!(
+            eps[1].psk,
+            relay_key(&p.psk, "parents.example.net").to_vec()
+        );
+        assert_eq!(
+            p.own_hosts(),
+            vec!["home.example.com", "parents.example.net", "2001:db8::2"]
+        );
+        assert_eq!(percent_decode("a%2"), "a%2");
+        assert_eq!(percent_decode("a+b%7e"), "a b~");
     }
 
     #[test]

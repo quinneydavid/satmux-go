@@ -1,8 +1,8 @@
 # Set up satmux go
 
 Required: a Cloudflare-managed domain, a relay VM at home, satmuxctl on your network, and the app on
-each device. Optional: a Vultr API key (cloud regions) and an AmneziaWG server (Home Network, Stealth
-Mode).
+each device. Optional: a Vultr API key (cloud regions) and a WireGuard or AmneziaWG server (Your
+VPNs).
 
 ## What you need
 
@@ -15,8 +15,8 @@ Mode).
 - **Port forwards** on your router: TCP 8444, 993 and 443 from the internet to the relay's port 8444.
 - **Somewhere to run satmuxctl** on the same internet connection, but not on the relay. A Docker
   host or a Kubernetes cluster works. It needs a login proxy in front of its page.
-- **Optional:** a [Vultr](https://www.vultr.com) API key for regions, and an AmneziaWG server at home
-  (many routers and firewalls have one) for Home Network and Stealth Mode.
+- **Optional:** a [Vultr](https://www.vultr.com) API key for regions, and a WireGuard or AmneziaWG
+  server at home (many routers and firewalls have one) for Your VPNs.
 
 ## Network
 
@@ -27,7 +27,7 @@ Mode).
 | satmuxctl → internet | TCP 443; TCP 8444 to region VMs | Cloudflare API, Vultr API, IP check; signed pushes to regions |
 | Relay → internet | any | the relay's host firewall drops private ranges |
 | Relay → your network | DNS/NTP to the addresses in `--dns` / `--ntp` only | nothing else on your LAN |
-| Device → AmneziaWG server | UDP (your server's port) | only for Home Network and Stealth Mode |
+| Device → WireGuard/AmneziaWG server | UDP (your server's port) | only for Your VPNs |
 
 Sizing: 1 vCPU and 512 MB are enough for a household. A region VM is Vultr's
 smallest plan (1 vCPU, 1 GB, $0.007/h). satmuxctl needs ~60 MB of memory.
@@ -105,8 +105,8 @@ keep working.
 
 ## 3. Add a device
 
-On the page, type a name under **Devices** (letters, numbers, dots, dashes, underscores) and tap
-**Add**. The device's QR code opens.
+On the page, click **Add Device**, type a name (for example `Work Laptop`), choose the type and
+click **Add**. The device's set-up steps open.
 
 - **On the phone itself:** tap **Open in Satmux**.
 - **From another screen:** scan the QR code with the phone's camera.
@@ -131,15 +131,116 @@ device on the page to set its **Exit**: Automatic (the nearest relay) or Home.
 A region turns off 15 minutes after its last device disconnects. It costs about $0.007 an hour while
 it runs.
 
-## 6. Home Network and Stealth Mode
+## 6. Your VPNs
 
-On your AmneziaWG server, create a peer for each device and export it as a file or QR code. In the
-app, add it with **+** (the same menu as the Satmux profile).
+The apps run your WireGuard and AmneziaWG VPNs next to satmux. On the VPN server, create a peer for
+each device and export it as a file or QR code. In the app: **Settings** › **Add VPN…**.
 
-- **Home Network:** LAN traffic through AmneziaWG, other traffic through satmux. On a plane where UDP
-  is blocked, AmneziaWG rides inside satmux.
-- **Stealth Mode:** all traffic through your AmneziaWG server, none through satmux. For networks
-  that block VPNs.
+- **Reaches:** the addresses that go to the VPN, filled in from its AllowedIPs and editable. The rest
+  goes through satmux. Two VPNs that use the same range can't be on together.
+- A VPN whose AllowedIPs carry everything is also listed under **Exit**: pick it there to send all
+  traffic through it.
+- Where UDP is blocked (common on planes), the VPN rides inside satmux.
+- On a network that blocks satmux, the app offers to use one of these VPNs instead.
+
+The Home Network profile of earlier versions becomes a VPN named Home; Stealth Mode becomes that VPN
+as the exit.
+
+## More servers
+
+Any Linux server you run can be a second relay: a machine at a friend's or family's home, or a cloud
+server. Devices get a key for each server, derived for its name, like the home relay's.
+
+1. On the page, open **Your Servers** › **Add Server**, enter a Name and click **Continue**. The
+   server's name comes from it: `Parents’ House` becomes `parents-house.vpn.example.com`.
+
+2. Copy the install command and run it on the server (Debian or Ubuntu with systemd). It looks like
+   this:
+
+   ```bash
+   curl -fsSL https://github.com/quinneydavid/satmux-go/releases/download/v0.8.9/relay.sh | sudo sh -s -- \
+     --pair K7XQ@vpn.example.com --relay-name parents-house.vpn.example.com --admin-key MCowBQYDK2VwAyEA... \
+     --pair-pin 3f9a...
+   ```
+
+   `relay.sh` is from satmuxctl's own release. It checks that release's relay bundle against the
+   SHA-256 it carries, then installs to `/opt/satmux`.
+
+   - `--pair`: the one-time code (15 minutes, one server) and your home relay's name.
+   - `--admin-key`: satmuxctl's key. The server accepts keyrings signed by it, sent from your home's
+     public address (what `vpn.example.com` resolves to at install). Pass `--admin-from CIDR` for
+     another address; if your home's address changes, update `--admin-from` in `/etc/default/satmux`.
+   - `--pair-pin`: your home relay's certificate pin, when satmuxctl knows it. Without it the server
+     trusts the first certificate it sees.
+   - `--host ADDR`: the address satmuxctl should reach the server on. Without it, the address the
+     home relay sees the request come from.
+
+   The command ends once the home relay has the request, usually within a minute.
+
+3. Back on the page, the server shows under **Your Servers** with **Approve** and **Decline**.
+   Check the address, then click **Approve**. Within 15 seconds the server reads **Running**.
+
+4. Let TCP 8444, 993 and 443 reach the relay's port 8444. At home: port forwards on the router. On a
+   server with its own public address: open the three ports in its firewall and redirect 993 and 443:
+
+   ```bash
+   sudo iptables -t nat -A PREROUTING -p tcp -m multiport --dports 993,443 -j REDIRECT --to-ports 8444
+   ```
+
+Pairing needs at least one device and a home relay that devices can reach by its name.
+
+From a git checkout instead (same arguments):
+
+```bash
+git clone https://github.com/quinneydavid/satmux-go && cd satmux-go
+sudo deploy/ground-relay.sh install --pair K7XQ@vpn.example.com --relay-name parents-house.vpn.example.com \
+  --admin-key MCowBQYDK2VwAyEA... --pair-pin 3f9a...
+```
+
+### Without a code
+
+In the Add Server sheet, **Enter Address Instead** keeps the manual way:
+
+1. Copy the **Relay Key** and install the relay:
+
+   ```bash
+   git clone https://github.com/quinneydavid/satmux-go && cd satmux-go
+   sudo deploy/ground-relay.sh install --host parents-house.vpn.example.com
+   sudo tee /var/lib/satmux/admin.pub    # paste the Relay Key, then Ctrl-D
+   echo 'SATMUX_ARGS="--host 0.0.0.0 --tun --relay-name parents-house.vpn.example.com --admin-pubkey /var/lib/satmux/admin.pub --admin-from 198.51.100.10/32"' \
+     | sudo tee /etc/default/satmux
+   sudo systemctl restart satmux
+   ```
+
+   - `--relay-name`: the server's name, exactly as on the page.
+   - `--admin-from`: the address satmuxctl connects from. For a server outside your network, that is
+     your home's public IP.
+
+2. Enter the Name and the **Address** satmuxctl pushes to (`203.0.113.7`, port 8444 unless you give
+   another) and click **Add Server**.
+
+As it does for regions, satmuxctl keeps the server's name on its address when the address is a public
+IPv4 and the name is under your Server Name. Otherwise, point the name at the server yourself.
+
+How pairing stays safe: [SECURITY.md](SECURITY.md#pairing-a-new-server).
+
+## VPNs
+
+A WireGuard or AmneziaWG profile can run on one of your servers. Devices then choose it as their exit
+(a profile that reaches everything), or reach its ranges whenever it is on.
+
+1. The server needs `wireguard-go` (WireGuard) or `amneziawg-go` (AmneziaWG, also WireGuard) in its
+   PATH. `ground-relay.sh install` tries to install `wireguard-go`; for AmneziaWG, install
+   [amneziawg-go](https://github.com/amnezia-vpn/amneziawg-go) yourself.
+2. On the page, open **VPNs** › **Add VPN** and choose, drop or paste the `.conf` file. Reaches fills
+   in from the profile.
+3. Pick **Runs On** and the **Devices** that may use it, then click **Add VPN**. Within 15 seconds the
+   VPN reads **Connected**.
+4. Devices get the VPN in their link (`vpn=` parameter): send the link again after adding one.
+
+**Server Needs Update** means the server runs the Rust relay or an older one: VPNs need `satmux.py`
+0.9 or later (remove `/opt/satmux/satmux-relay` and restart). Profiles with more than one peer are not
+supported. How the keys are kept: [SECURITY.md](SECURITY.md#vpn-keys).
 
 ## Travel router
 

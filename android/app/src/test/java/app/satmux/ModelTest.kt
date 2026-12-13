@@ -25,16 +25,6 @@ class ModelTest {
         assertEquals("Home", p.name)
         assertEquals(2, p.relays.size)
         assertEquals("far.example", JSONObject(p.relays[1]).getString("host"))
-        assertEquals(1, Location.HOME.relays(p).size)
-        assertEquals(2, Location.AUTOMATIC.relays(p).size)
-    }
-
-    @Test
-    fun locationIsAutomaticOrHome() {
-        assertEquals(listOf("Automatic", "Home"), Location.entries.map { it.title })
-        assertEquals(Location.AUTOMATIC, Location.of(null))
-        assertEquals(Location.AUTOMATIC, Location.of("frankfurt"))
-        assertEquals(Location.HOME, Location.of("home"))
     }
 
     @Test
@@ -48,7 +38,14 @@ class ModelTest {
 
     @Test
     fun readsStats() {
-        val s = Stats.parse("""{"carriersReady":3,"carriersWanted":6,"bytesUp":1500,"bytesDown":2500000,"rttMs":null}""")
+        val s = Stats.parse(
+            """{"carriersReady":3,"carriersWanted":6,"bytesUp":1500,"bytesDown":2500000,"rttMs":null,
+            "relay":"sg.relay.example","address":"192.0.2.5","statsURL":"http://192.0.2.1:8445/","reconnects":2,"lastError":null}""",
+        )
+        assertEquals("sg.relay.example", s.relay)
+        assertEquals("http://192.0.2.1:8445/", s.statsURL)
+        assertEquals(2L, s.reconnects)
+        assertNull(s.lastError)
         assertEquals(3, s.carriersReady)
         assertEquals(6, s.carriersWanted)
         assertNull(s.rttMs)
@@ -56,5 +53,9 @@ class ModelTest {
         assertEquals("2.5 MB", Format.bytes(s.bytesDown))
         assertEquals("12 bytes", Format.bytes(12))
         assertEquals("120 MB", Format.bytes(120_000_000))
+        assertEquals("35 ms", Format.ms(34.6))
+        assertEquals("850 kbps", Format.mbps(850_000.0))
+        assertEquals("4.2 Mbps", Format.mbps(4_200_000.0))
+        assertEquals("12 Mbps", Format.mbps(12_000_000.0))
     }
 }

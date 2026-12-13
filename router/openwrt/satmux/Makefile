@@ -21,8 +21,7 @@ endef
 define Package/satmux/description
   Runs the satmux client on the router: TCP from the home and shared networks is redirected into
   satmux (0-RTT streams to the relay), QUIC is refused so browsers use TCP. The router web app at
-  /satmux/ sets it up and shows devices, latency and a speed test. Mode "stealth" (the side switch)
-  leaves everything to an AmneziaWG interface.
+  /satmux/ sets it up and shows devices, latency and a speed test. The side switch is Airplane Mode.
 endef
 
 define Package/satmux/conffiles
@@ -45,6 +44,8 @@ define Package/satmux/install
 	$(INSTALL_BIN) ./files/usr/libexec/satmux/login.sh $(1)/usr/libexec/satmux/login.sh
 	$(INSTALL_BIN) ./files/usr/libexec/satmux/usb-wifi.sh $(1)/usr/libexec/satmux/usb-wifi.sh
 	$(INSTALL_BIN) ./files/usr/libexec/satmux/wifi-reload.sh $(1)/usr/libexec/satmux/wifi-reload.sh
+	$(INSTALL_BIN) ./files/usr/libexec/satmux/airplane.sh $(1)/usr/libexec/satmux/airplane.sh
+	$(INSTALL_BIN) ./files/usr/libexec/satmux/guard.sh $(1)/usr/libexec/satmux/guard.sh
 	$(INSTALL_BIN) ./files/usr/libexec/satmux/routerapi $(1)/usr/libexec/satmux/routerapi
 	$(INSTALL_DIR) $(1)/www/cgi-bin
 	$(INSTALL_BIN) ./files/www/cgi-bin/satmux $(1)/www/cgi-bin/satmux
@@ -78,6 +79,7 @@ define Package/satmux/prerm
 /etc/init.d/satmux stop 2>/dev/null
 /etc/init.d/satmux-api stop 2>/dev/null
 /etc/init.d/satmux-api disable 2>/dev/null
+/usr/libexec/satmux/guard.sh off 2>/dev/null
 /usr/libexec/satmux/usb-wifi.sh off   # USB radios off: no adapter left as an access point
 exit 0
 endef

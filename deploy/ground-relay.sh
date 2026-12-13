@@ -5,6 +5,10 @@
 #       copy satmux to that VM over ssh, install it as a systemd service, print a client profile
 #   sudo deploy/ground-relay.sh install [--name laptop] [--host 203.0.113.7] [--public-port 443] [--no-tun] [--bind 127.0.0.1]
 #       the same, on the machine you are on
+#   sudo deploy/ground-relay.sh install --pair CODE@HOME --relay-name NAME --admin-key KEY [--pair-pin PIN] [--admin-from CIDR]
+#       one of your servers: trusts satmuxctl's key (KEY, from the page) and asks the home relay HOME
+#       to add it; approve it on the page (Your Servers). Pushes are accepted from HOME's address
+#       unless --admin-from says otherwise
 #   sudo /opt/satmux/ground-relay.sh add-key <name> [--host ADDR] [--public-port 8444] [--alt-port 443] [--relay H:P~PIN]
 #       another device / rotation (keeps old keys). The device key stays in devices.txt; this relay's
 #       keyring holds only the key derived for its name (--relay adds more relays to the profile)
@@ -38,9 +42,15 @@ public_addr() {
 
 cmd_install() {
   local name=default host="" tun=1 bind=0.0.0.0 pport=8444 alt=""
+  local pair="" ppin="" rname="" akey="" afrom=""
   while [ $# -gt 0 ]; do
     case "$1" in
       --name) name="$2"; shift ;;
+      --pair) pair="$2"; shift ;;
+      --pair-pin) ppin="$2"; shift ;;
+      --relay-name) rname="$2"; shift ;;
+      --admin-key) akey="$2"; shift ;;
+      --admin-from) afrom="$2"; shift ;;
       --host) host="$2"; shift ;;
       --public-port) pport="$2"; shift ;;
       --alt-port) alt="$alt --alt-port $2"; shift ;;
@@ -52,11 +62,19 @@ cmd_install() {
     shift
   done
   [ "$(id -u)" = 0 ] || die "install needs root"
+  if [ -n "$pair" ] || [ -n "$akey" ]; then
+    [ -n "$rname" ] && [ -n "$akey" ] || die "--pair needs --relay-name and --admin-key (copy the command from the page)"
+    case "$akey" in *[!A-Za-z0-9+/=]*) die "--admin-key: not a key" ;; esac
+  fi
   if ! command -v python3 >/dev/null || ! command -v openssl >/dev/null || ! command -v iptables >/dev/null; then
     apt-get -o DPkg::Lock::Timeout=900 update -qq \
       && DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=900 install -y -qq python3 openssl iptables iproute2 >/dev/null
   fi
   python3 -c 'import sys; sys.exit(sys.version_info < (3, 9))' || die "python 3.9+ needed"
+  # Userspace WireGuard for VPNs added on the page (Runs On this server); optional.
+  if ! command -v wireguard-go >/dev/null && ! command -v amneziawg-go >/dev/null; then
+    DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=900 install -y -qq wireguard-go >/dev/null 2>&1 || true
+  fi
   install -d -m 0755 /opt/satmux
   install -m 0755 "$ROOT/satmux.py" /opt/satmux/satmux.py
   install -m 0644 "$ROOT/VERSION" /opt/satmux/VERSION
@@ -66,7 +84,24 @@ cmd_install() {
   if [ -f "$ROOT/satmux-relay" ]; then install -m 0755 "$ROOT/satmux-relay" /opt/satmux/satmux-relay
   else rm -f /opt/satmux/satmux-relay; fi
   install -m 0644 "$HERE/satmux.service" /etc/systemd/system/satmux.service
-  if [ ! -f /etc/default/satmux ]; then
+  install -d -m 0700 "$STATE"
+  if [ -n "$akey" ]; then
+    # satmuxctl's key: only keyrings it signed are accepted; from its address only (default: the
+    # home relay's current address, where satmuxctl runs).
+    printf -- '-----BEGIN PUBLIC KEY-----\n%s\n-----END PUBLIC KEY-----\n' "$akey" > "$STATE/admin.pub"
+    openssl pkey -pubin -in "$STATE/admin.pub" -noout 2>/dev/null || die "--admin-key: not a key"
+    if [ -z "$afrom" ]; then
+      local home="${pair#*@}"
+      home="${home%:*}"; home="${home#[}"; home="${home%]}"
+      afrom="$(getent ahostsv4 "$home" 2>/dev/null | awk 'NR==1{print $1}')"
+      [ -n "$afrom" ] || die "cannot resolve $home; pass --admin-from (your home's public address)"
+      afrom="$afrom/32"
+    fi
+    args="--host $bind"
+    [ "$tun" = 1 ] && args="$args --tun"
+    args="$args --relay-name $rname --admin-pubkey $STATE/admin.pub --admin-from $afrom"
+    printf '# Extra arguments for satmux.py server\nSATMUX_ARGS="%s"\n' "$args" > /etc/default/satmux
+  elif [ ! -f /etc/default/satmux ]; then
     args="--host $bind"
     [ "$tun" = 1 ] && args="$args --tun"
     printf '# Extra arguments for satmux.py server\nSATMUX_ARGS="%s"\n' "$args" > /etc/default/satmux
@@ -83,12 +118,11 @@ net.ipv4.tcp_slow_start_after_idle = 0
 SYSCTL
   modprobe tcp_bbr 2>/dev/null || true
   sysctl -q --system || true
-  install -d -m 0700 "$STATE"
   # A key is known when the keyring or devices.txt names it: once satmuxctl pushes keyrings, a key
   # made at first boot (e.g. "bootstrap") is gone from the keyring but still in devices.txt, and
   # making it again would fail and stop a rebuild.
   if ! grep -qs "^$name " "$STATE/keyring.txt" "$STATE/devices.txt"; then
-    keygen_profile "$name" "${host:-$(public_addr)}" "$pport" "$alt"
+    keygen_profile "$name" "${host:-${rname:-$(public_addr)}}" "$pport" "$alt"
   fi
   systemctl daemon-reload
   systemctl enable --now satmux >/dev/null
@@ -98,6 +132,20 @@ SYSCTL
     sleep 0.5
   done
   echo "satmux relay $(cat /opt/satmux/VERSION): $(curl -fsS http://127.0.0.1:8445/healthz 2>/dev/null || echo 'NOT HEALTHY: journalctl -u satmux')"
+  if [ -n "$pair" ]; then
+    # Once, not on every start: the code is good for one server. Retries until satmuxctl has told
+    # the home relay about the code (within a minute or so), for up to 15 minutes.
+    local paddr=()
+    [ -n "$host" ] && paddr=(--addr "$host")
+    [ -n "$ppin" ] && paddr+=(--home-pin "$ppin")
+    if python3 /opt/satmux/satmux.py pair "$pair" --cert "$STATE/cert.pem" --relay-name "$rname" \
+         --port "$pport" "${paddr[@]}"; then
+      echo "Approve the server on the page: Your Servers."
+    else
+      die "the home relay did not take the pairing code; make a new one on the page and run this again"
+    fi
+    return 0
+  fi
   if grep -qs '^profile:' "$STATE/profile-$name.txt"; then
     echo "client profile (secret: share only with your own devices):"
     grep '^profile:' "$STATE/profile-$name.txt" | cut -d' ' -f2-
@@ -205,6 +253,7 @@ cmd_remote() {
   local target="${1:-}"; shift || true
   [ -n "$target" ] || die "remote <user@host> [install options]"
   local tmp="/tmp/satmux-deploy-$$"
+  # shellcheck disable=SC2029  # $tmp expands here on purpose
   ssh "$target" "mkdir -p $tmp/deploy"
   scp -q "$ROOT/satmux.py" "$ROOT/VERSION" "$target:$tmp/"
   scp -q "$HERE/ground-relay.sh" "$HERE/satmux.service" "$HERE/relay-start" "$target:$tmp/deploy/"
@@ -222,5 +271,5 @@ case "${1:-}" in
   revoke-key) shift; cmd_revoke_key "$@" ;;
   uninstall) shift; cmd_uninstall ;;
   remote) shift; cmd_remote "$@" ;;
-  *) sed -n '2,24p' "$0"; exit 2 ;;
+  *) sed -n '2,28p' "$0"; exit 2 ;;
 esac

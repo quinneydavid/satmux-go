@@ -8,23 +8,56 @@ import UIKit
 #endif
 
 /// DEBUG builds only: `-satmuxDemo <screen>` fills the app with made-up data (no profile, no
-/// keys, no VPN) so every screen can be screenshotted in the simulator. iOS screens: main,
-/// location, profiles, diagnostics, statistics, speedtest, welcome. macOS: panel, or a Settings page
-/// (general, profiles, statistics, speedtest, diagnostics, advanced).
+/// keys, no VPN) so every screen can be screenshotted in the simulator. iOS screens: main, exit,
+/// regions, settings, vpn, relayvpn, controlpage, diagnostics, statistics, ondemand, speedtest,
+/// cantconnect, welcome. macOS: panel, or a Settings page (general, vpns, exit, statistics,
+/// speedtest, diagnostics, controlpage, advanced).
 enum DemoMode {
     /// The launch argument `-satmuxDemo x` lands in UserDefaults as "satmuxDemo" = "x".
     static var screen: String? { UserDefaults.standard.string(forKey: "satmuxDemo") }
     static var isOn: Bool { screen != nil && screen != "welcome" }
 
     static let host = "vpn.example.com"
+    static let homeVPNID = "demo-home"
+    static let relayVPNKey = "parents.vpn.example.com~office"
+
+    /// Everything a connected app shows.
+    @MainActor
+    static func fill(_ controller: TunnelController) {
+        controller.profile = profile
+        controller.stats = stats
+        controller.live = live
+        controller.homePlace = "Singapore"
+        controller.regions = regions
+        controller.speedTests = speedTests
+        controller.vpns = vpns
+        controller.latencies = ["sg.\(host)": 35, "jp.\(host)": 82, "au.\(host)": 118, "usw.\(host)": 171,
+                                "de.\(host)": 196, "us.\(host)": 224, host: 61, "parents.\(host)": 54]
+        controller.relayVPNSupport = ["parents.\(host)": true]
+        controller.loginPageNeeded = screen == "login"
+        controller.cantConnect = screen == "cantconnect"
+        controller.demoConnected()
+        // every demo screen starts from the same state: Connect On Demand on, two networks
+        UserDefaults.standard.set(true, forKey: "satmux.auto.on")
+        UserDefaults.standard.set(["Home", "Office-5G"], forKey: "satmux.auto.trusted")
+    }
+
+    static var vpns: [VPNProfile] {
+        [VPNProfile(id: homeVPNID, name: "Home", type: "WireGuard", server: "home.example.com", reaches: ["198.51.100.0/24"],
+                    dns: ["198.51.100.1"], on: true, fullTunnel: true),
+         VPNProfile(id: "demo-work", name: "Work", type: "AmneziaWG", server: "203.0.113.20", reaches: ["203.0.113.128/25"],
+                    dns: [], on: false, fullTunnel: false)]
+    }
 
     static var profile: Profile {
         let relays = ["us", "de", "usw", "sg", "jp", "au"].map {
             RelayEndpoint(host: "\($0).\(host)", port: 8444, pin: Data(repeating: 0x5A, count: 32))
         }
         // Not a real key: 32 bytes of 0x01, and a pin no server has.
+        let servers = [OwnServer(name: "parents.\(host)", port: 8444, pin: Data(repeating: 0x3C, count: 32), label: "Parents’ House")]
+        let relayVPNs = [RelayVPN(server: "parents.\(host)", id: "office", label: "Office", exit: true, cidrs: ["0.0.0.0/0"])]
         return Profile(host: host, psk: Data(repeating: 0x01, count: 32), pin: Data(repeating: 0xA7, count: 32),
-                       name: deviceName, altPorts: [993, 443], relays: relays)
+                       name: deviceName, altPorts: [993, 443], relays: relays, servers: servers, relayVPNs: relayVPNs)
     }
 
     static var deviceName: String {
@@ -46,8 +79,9 @@ enum DemoMode {
         stats.reconnects = 1
         stats.rttMs = 121
         stats.address = "192.0.2.6"
-        stats.relay = host
+        stats.relay = "sg.\(host)"
         stats.homeNetwork = "connected"
+        stats.vpns = [homeVPNID: "connected"]
         stats.packetsDiverted = 1_906
         stats.streamsActive = 3
         stats.streamsOpened = 412
@@ -60,7 +94,7 @@ enum DemoMode {
             .init(port: 8444, ready: true, rttMs: 124), .init(port: 8444, ready: false, rttMs: nil),
         ]
         stats.events = ["06:54:12  connected to \(host) (6 carriers)",
-                        "06:54:12  home network: connected",
+                        "06:54:12  vpn Home: to 203.0.113.9",
                         "06:54:12  local HTTPS proxy on 127.0.0.1:51342",
                         "06:54:10  started"]
         return stats
@@ -124,7 +158,7 @@ enum DemoMode {
         let now = Date().timeIntervalSince1970
         let minutes = 0..<60
         let json: [String: Any] = [
-            "minutes": 60, "server": "satmux 0.8.7", "uptime": 1_036_800, "now": now,
+            "minutes": 60, "server": "satmux 0.9.0", "uptime": 1_036_800, "now": now,
             "window": ["wire_up": 52_000_000, "wire_down": 244_000_000, "payload_up": 70_000_000,
                        "payload_down": 342_000_000, "dwire_up": 52_000_000, "dwire_down": 244_000_000,
                        "rtt_saved": 1_284, "tun_packets_up": 12_880, "tun_packets_down": 18_402, "drops": 3,

@@ -45,6 +45,7 @@ regexTarget = "line"
 paths = [
   '''^router/openwrt/satmux/files/etc/init\.d/satmux$''',
   '''^router/openwrt/satmux/files/usr/libexec/satmux/login\.sh$''',
+  '''^router/openwrt/satmux/files/usr/libexec/satmux/guard\.sh$''',
   '''^router/openwrt/satmux/files/etc/uci-defaults/90-satmux$''',
 ]
 regexes = [
@@ -75,12 +76,15 @@ regexes = [
 description = "private ranges kept off the relay, the proxy and the home tunnel"
 condition = "AND"
 regexTarget = "line"
-paths = ['''^deploy/relay-vm\.sh$''', '''^bin/satmux-macos$''', '''^apple/App/Tunnel/HomeNetwork\.swift$''', '''^rust/satmux-relay/src/policy\.rs$''']
+paths = ['''^deploy/relay-vm\.sh$''', '''^bin/satmux-macos$''', '''^apple/App/Tunnel/HomeNetwork\.swift$''', '''^rust/satmux-relay/src/policy\.rs$''',
+         '''^apple/SatmuxKit/Sources/SatmuxProtocol/VPNs\.swift$''', '''^android/app/src/main/java/app/satmux/VPNs\.kt$''']
 regexes = [
   '''^PRIVATE="10\.0\.0\.0/8, 172\.16\.0\.0/12, 192\.168\.0\.0/16, ''',
+  '''^    public static let privateRanges = \["10\.0\.0\.0/8", "172\.16\.0\.0/12", "192\.168\.0\.0/16"\]$''',
   '''bypass=\(127\.0\.0\.1 localhost "\*\.local" 169\.254/16 10\.0\.0\.0/8 172\.16\.0\.0/12 192\.168\.0\.0/16\)''',
   '''privateRanges = RouteSet\(parsing: \["10\.0\.0\.0/8", "172\.16\.0\.0/12", "192\.168\.0\.0/16"\]\)''',
   '''^\s+\("(10\.0\.0\.0|172\.16\.0\.0|192\.168\.0\.0)", (8|12|16)\),$''',
+  '''^        val privateRanges = listOf\("10\.0\.0\.0/8", "172\.16\.0\.0/12", "192\.168\.0\.0/16"\)$''',
 ]
 
 # The home tunnel's address when its config gives none (AmneziaWG needs one).
@@ -88,16 +92,21 @@ regexes = [
 description = "home tunnel fallback address"
 condition = "AND"
 regexTarget = "line"
-paths = ['''^apple/App/Tunnel/HomeNetwork\.swift$''']
-regexes = ['''\[IPv4Prefix\("10\.255\.255\.2/32"\)\]''']
+paths = ['''^apple/App/Tunnel/HomeNetwork\.swift$''', '''^apple/App/Tunnel/DeviceVPNs\.swift$''',
+         '''^apple/App/Tunnel/PacketTunnelProvider\+Exits\.swift$''', '''^android/app/src/main/java/app/satmux/TunnelService\.kt$''']
+regexes = ['''\[IPv4Prefix\("10\.255\.255\.2/32"\)\]''', '''NEIPv4Settings\(addresses: \["10\.255\.255\.2"\], subnetMasks: ''',
+           '''val builder = base\("Satmux"\)\.addAddress\("10\.255\.255\.2", 32\)''']
 
 # Tests of the private-range logic itself: these must be real private addresses.
 [[allowlists]]
 description = "tests of private-address refusal and the default tunnel network"
 condition = "AND"
 regexTarget = "line"
-paths = ['''^rust/satmux-relay/src/policy\.rs$''', '''^tests/test_units\.py$''', '''^tests/test_protocol\.py$''', '''^tests/test_satmuxctl\.py$''']
+paths = ['''^rust/satmux-relay/src/policy\.rs$''', '''^tests/test_units\.py$''', '''^tests/test_protocol\.py$''', '''^tests/test_satmuxctl\.py$''',
+         '''^android/app/src/test/java/app/satmux/VPNTest\.kt$''']
 regexes = [
+  '''^        assert(True|False|NotNull)\((routed\("|routes\.find \{ it\.toString\(\) == ")(10|172|192|169)\.''',
+  '''^        val routes = Routes\.ipv4\(true, keep = listOf\("192\.168\.1\.0/24"\)\)$''',
   '''^\s+\("(10\.1\.2\.3|172\.20\.0\.1|192\.168\.1\.1)", false\),$''',
   '''for ip in \("127\.0\.0\.1", "10\.1\.2\.3", "192\.168\.0\.1", ''',
   '''enumerate\(\["127\.0\.0\.1", "169\.254\.169\.254", "10\.0\.0\.1", "localhost"\], 1\)''',

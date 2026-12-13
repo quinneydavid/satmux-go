@@ -4,7 +4,7 @@
 (() => {
 	const now = () => Math.floor(Date.now() / 1000);
 	const MB = 1e6, GB = 1e9;
-	const scenarios = {setup: 'First Setup', plane: 'On a Plane', wired: 'Work Laptop', login: 'Logging In', phone: 'On Phone'};
+	const scenarios = {setup: 'First Setup', plane: 'On a Plane', wired: 'Work Laptop', login: 'Logging In', blocked: 'Blocked', airplane: 'Airplane Mode', phone: 'On Phone'};
 	let scenario = 'plane';
 	let S;
 
@@ -45,13 +45,14 @@
 	function base() {
 		return {
 			setup: {step: 4, default_home: 'satmux-7Q3D', default_home_pass: 'h4Kp9xRt2w'},
-			mode: 'satmux', exit: 'Singapore', login: null, has_profile: true, wifi: true,
+			mode: 'satmux', exit: 'Singapore', login: null, has_profile: true, wifi: true, airplane: false, reach: 'ok',
 			uplinks: [
 				{id: 'wifi', kind: 'wifi', ssid: 'Cabin-WiFi', secure: false, state: 'online', connections: 6, latency_ms: 640},
 				{id: 'phone', kind: 'phone', name: 'iPhone', plugged: true, state: 'standby', carrier: '5G', today: 0},
 				{id: 'ethernet', kind: 'ethernet', state: 'down'},
 			],
-			networks: {home: {ssid: 'satmux-7Q3D', enabled: true}, shared: {ssid: 'satmux-7Q3D-home', enabled: true, available: true}},
+			networks: {home: {ssid: 'satmux-7Q3D', enabled: true}, shared: {ssid: 'satmux-7Q3D-home', enabled: true, available: true, exit: 'home', custom_name: false}},
+			exits: [{id: 'home', name: 'Home'}, {id: 'parents-house.vpn.example.com', name: 'Parents’ House'}, {id: 'office.vpn.example.com', name: 'Office'}],
 			speedtest: {running: false, phase: '', progress: 0, results: [
 				{t: now() - 3600 * 2, network: 'Cabin-WiFi', ...plane()},
 				{t: now() - 86400 * 2, network: 'Hotel-Guest', ...ground()},
@@ -69,13 +70,15 @@
 		scenario = name;
 		S = base();
 		const w = S.uplinks[0], p = S.uplinks[1];
-		if (name === 'setup') { S.setup.step = 1; S.has_profile = false; S.networks.shared = {ssid: 'satmux-7Q3D-home', enabled: false, available: false}; S.devices = S.devices.slice(0, 1); w.ssid = ''; w.state = 'down'; S.uplinks[2].state = 'online'; }
+		if (name === 'setup') { S.setup.step = 1; S.has_profile = false; S.networks.shared = {ssid: 'satmux-7Q3D-home', enabled: false, available: false, exit: 'home', custom_name: false}; S.devices = S.devices.slice(0, 1); w.ssid = ''; w.state = 'down'; S.uplinks[2].state = 'online'; }
 		if (name === 'wired') {
 			const t = now();
 			S.wifi = false;
 			S.devices = [{mac: '18:65:90:c3:7d:44', name: 'Work Laptop', kind: 'laptop', network: 'home', ip: '192.0.2.20', online: true, rx: 3.3e6, tx: 4.4e5, today_rx: 1.6 * GB, today_tx: 120 * MB, since: t - 6100, reserved: false, paused: false}];
 		}
 		if (name === 'login') { S.latency.now_ms = null; w.state = 'login'; w.connections = 0; S.login = {uplink: 'wifi', seconds: 240}; p.plugged = false; p.state = 'down'; }
+		if (name === 'blocked') { S.reach = 'blocked'; S.latency.now_ms = null; S.diag.carriers = 0; w.ssid = 'Plane-WiFi'; }
+		if (name === 'airplane') { S.airplane = true; S.devices = S.devices.filter(d => d.kind === 'laptop' && d.network === 'home').slice(0, 1); }
 		if (name === 'phone') { w.state = 'down'; p.state = 'online'; p.today = 1.2 * GB; p.latency_ms = 58; S.latency = {now_ms: 58, typical_ms: [45, 80], series: latencySeries(60)}; S.devices.forEach(d => { if (d.online) { d.rx *= 0.6; d.tx *= 0.6; } }); }
 	}
 
@@ -90,9 +93,9 @@
 			const wl = S.uplinks.find(u => u.state === 'online'); if (wl) wl.latency_ms = n;
 		}
 		st.latency = JSON.parse(JSON.stringify(S.latency));
-		if (Math.random() < 0.2) S.diag.carriers = Math.random() < 0.8 ? 12 : 11;
+		if (Math.random() < 0.2 && S.reach === 'ok') S.diag.carriers = Math.random() < 0.8 ? 12 : 11;
 		st.diag = {...S.diag};
-		st.stats = {rtt_saved: scenario === 'phone' ? 860 : 1240, today_rx: tot[0], today_tx: tot[1], by_uplink: [{label: 'Wi-Fi', bytes: (tot[0] + tot[1]) * (scenario === 'phone' ? 0.55 : 0.97)}, {label: 'iPhone', bytes: (tot[0] + tot[1]) * (scenario === 'phone' ? 0.45 : 0.03)}, {label: 'Ethernet', bytes: 0}]};
+		st.stats = {rtt_saved: scenario === 'phone' ? 860 : 1240, opens: scenario === 'phone' ? 610 : 930, today_rx: tot[0], today_tx: tot[1], by_uplink: [{label: 'Wi-Fi', bytes: (tot[0] + tot[1]) * (scenario === 'phone' ? 0.55 : 0.97)}, {label: 'iPhone', bytes: (tot[0] + tot[1]) * (scenario === 'phone' ? 0.45 : 0.03)}, {label: 'Ethernet', bytes: 0}]};
 		if (S.login) S.login.seconds = Math.max(30, S.login.seconds - 3);
 		// the satmux page's Set Up Router, simulated a few seconds after step 2 opens
 		if (S.setup.step === 2 && !S._handoff) { S._handoff = setTimeout(() => { S.setup.step = 3; S.has_profile = true; S.networks.shared.available = true; }, 6000); }
@@ -100,6 +103,12 @@
 	}
 
 	const fail = msg => { throw new Error(msg); };
+	// the second network's name while it follows its exit: <main>-<exit>, within 32 bytes
+	const slug = label => label.replace(/[’'`]/g, '').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '') || 'server';
+	const follow = id => {
+		const base = S.networks.home.ssid, e = S.exits.find(x => x.id === id) || {name: 'Home'};
+		return `${base}-${(id === 'home' ? 'home' : slug(e.name)).slice(0, Math.max(0, 31 - base.length)).replace(/-+$/, '')}`;
+	};
 	const wait = ms => new Promise(r => setTimeout(r, ms));
 
 	window.satmuxDemo = {
@@ -146,7 +155,21 @@
 			}
 			case 'forget': S.devices = S.devices.filter(d => d.mac !== b.mac); break;
 			case 'forget_network': S.known_networks = S.known_networks.filter(n => n !== b.ssid); S.uplinks.forEach(u => { if (u.ssid === b.ssid) { u.ssid = ''; u.state = 'down'; } }); break;
-			case 'network': if (b.net === 'home') { S.networks.home.ssid = b.ssid; S.networks.shared.ssid = b.ssid + '-home'; } break;
+			case 'network': {
+				const sh = S.networks.shared;
+				if (b.net === 'home') { S.networks.home.ssid = b.ssid; if (!sh.custom_name) sh.ssid = follow(sh.exit); }
+				else if (b.ssid) { sh.custom_name = b.ssid !== follow(sh.exit); sh.ssid = b.ssid; }
+				break;
+			}
+			case 'shared_exit': {
+				const sh = S.networks.shared;
+				if (!S.exits.some(e => e.id === b.exit)) fail('Unknown exit.');
+				sh.exit = b.exit;
+				if (!sh.custom_name) sh.ssid = follow(b.exit);
+				break;
+			}
+			case 'try_again': S.reach = 'ok'; S.diag.carriers = 12; S.latency.now_ms = 640; S.uplinks[0].state = 'online'; break;
+			case 'use_direct': if (S.reach !== 'blocked') fail('Satmux is connected.'); S.reach = 'direct'; S.uplinks[0].state = 'online'; break;
 			case 'lan': {
 				const oldp = S.lan.router_ip.replace(/\.\d+$/, '.'), newp = b.router_ip.replace(/\.\d+$/, '.');  // gitleaks:allow
 				S.devices.forEach(d => { if (d.network !== 'home') return; if (d.ip) d.ip = d.ip.replace(oldp, newp); if (d.reserved_ip) d.reserved_ip = d.reserved_ip.replace(oldp, newp); });
@@ -157,7 +180,7 @@
 			case 'restart': case 'update': break;
 			case 'erase': load('setup'); break;
 			case 'join': { const w = S.uplinks[0]; w.ssid = b.ssid; w.secure = !!b.pass; w.state = 'portal'; w.connections = 0; if (!S.known_networks.includes(b.ssid)) S.known_networks.push(b.ssid); break; }
-			case 'setup_wifi': S.networks.home.ssid = b.home_ssid; S.networks.shared = {ssid: b.home_ssid + '-home', enabled: false, available: false}; S.setup.step = 2; break;
+			case 'setup_wifi': S.networks.home.ssid = b.home_ssid; S.networks.shared = {ssid: b.home_ssid + '-home', enabled: false, available: false, exit: 'home', custom_name: false}; S.setup.step = 2; break;
 			case 'profile': S.has_profile = true; S.networks.shared.available = true; S.setup.step = Math.max(S.setup.step, 3); break;
 			case 'setup_done': S.setup.step = 4; break;
 			case 'signin': break;

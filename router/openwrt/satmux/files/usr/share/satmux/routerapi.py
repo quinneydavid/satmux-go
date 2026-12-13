@@ -2,7 +2,8 @@
 
 Everything that touches the router goes through `Sys` (uci, nft, ubus, files, commands), so the
 logic runs and is tested off the router with a fake. Paths: GET state, GET scan, GET diagnostics.txt,
-POST <action> with a JSON body. Also run as `routerapi.py sample` (cron, every minute) and
+POST <action> with a JSON body. Also run as `routerapi.py sample` (cron, every minute: latency, saved
+round trips and Can't Connect), `routerapi.py airplane on|off` (the side switch) and
 `routerapi.py speedtest` (started by the speedtest action, detached).
 """
 import hashlib
@@ -45,9 +46,10 @@ DAILY = TMP + "/satmux-daily.json"
 ACCT = TMP + "/satmux-acct.json"
 UPLINK_CACHE = TMP + "/satmux-uplinks.json"
 SPEED_RUN = TMP + "/satmux-speedtest.json"
+REACH = TMP + "/satmux-reach.json"   # Satmux Can't Connect: {"state": ok | blocked | direct, ...}
 LEASES = TMP + "/dhcp.leases"
 NFT_ACCT = "satmux_acct"
-# The -home network (<name>-home: exits through the home connection) keeps the uci name "shared"
+# The second network (<name>-home, or <name>-<server>: exits through its exit) keeps the uci name "shared"
 # (network.shared, br-shared, firewall zone shared, wireless satmux_shared_*, satmux.shared).
 # Product and vendor defaults (not internal addresses): the -home network's fixed subnet, and the LAN
 # address GL.iNet routers ship with.
@@ -63,6 +65,11 @@ SESSION_S = 7 * 86400
 UPLINKS = (("wifi", "wifi", "wwan"), ("wifi2", "wifi", "wwan2"), ("phone", "phone", "tethering"), ("ethernet", "ethernet", "wan"))
 # The Wi-Fi uplinks: the built-in radios, and a USB Wi-Fi adapter's radio (a second uplink at once)
 WIFI_RELOAD = "/usr/libexec/satmux/wifi-reload.sh"   # wifi reload, then our networks checked
+GUARD = "/usr/libexec/satmux/guard.sh"   # Can't Connect: block, direct <iface>, off
+RELAY_PORTS = (8444, 993, 443)   # tried on the relay before Can't Connect
+# uplinks in route-metric order (the one carrying traffic first)
+BY_METRIC = (("ethernet", "wan"), ("wifi", "wwan"), ("wifi2", "wwan2"), ("phone", "tethering"))
+SSID_MAX = 32
 STA = {"wifi": ("satmux_sta", "wwan"), "wifi2": ("satmux_sta2", "wwan2")}
 TETHER_DRIVERS = ("ipheth", "rndis_host", "cdc_ether", "cdc_ncm", "huawei_cdc_ncm", "qmi_wwan", "cdc_mbim")
 
@@ -194,6 +201,61 @@ def guess_kind(name):
     return "other"
 
 
+def query_pairs(link):
+    """The query of a satmux:// link as [(name, value)], percent-decoded, empty values left out."""
+    q = (link or "").strip().partition("?")[2]
+    out = []
+    for nv in q.split("&"):
+        n, eq, v = nv.partition("=")
+        if eq and v:
+            out.append((urllib.parse.unquote_plus(n), urllib.parse.unquote_plus(v)))
+    return out
+
+
+def port_num(v):
+    """A TCP port from text ("8444"), or None."""
+    v = v.strip()
+    return int(v) if re.fullmatch(r"[0-9]{1,5}", v) and 0 < int(v) < 65536 else None
+
+
+def profile_relay(link):
+    """(host, port) of a satmux:// link's own relay, or None."""
+    link = (link or "").strip()
+    if not link.startswith("satmux://"):
+        return None
+    hostport = link[9:].partition("?")[0].rpartition("@")[2]
+    if hostport.startswith("["):
+        host, _, rest = hostport.partition("]")
+        host += "]"
+    else:
+        host, _, rest = hostport.partition(":")
+        rest = ":" + rest
+    if host in ("", "]"):
+        return None
+    return host, port_num(rest[1:]) or 8444
+
+
+def name_slug(label):
+    """A Wi-Fi name part from an exit's name: "Parents’ House" -> "parents-house"."""
+    out, sep = "", False
+    for c in label:
+        if c.isascii() and c.isalnum():
+            if sep and out:
+                out += "-"
+            out += c.lower()
+            sep = False
+        elif c not in "’'`":
+            sep = True
+    return out or "server"
+
+
+def follow_name(base, slug):
+    """<main network>-<exit>, the exit cut to fit 32 bytes."""
+    room = max(0, SSID_MAX - len(base.encode()) - 1)
+    slug = slug[:room].rstrip("-")
+    return f"{base}-{slug}" if slug else base
+
+
 # ---------------------------------------------------------------- the API
 class Router:
     def __init__(self, sysobj=None):
@@ -247,6 +309,46 @@ class Router:
     def has_home(self):
         """A home connection: a profile (its own relay is the home relay), unless this build has none."""
         return bool(self.s.read(PROFILE)) and self.flag("satmux.main.home_exit")
+
+    # ---- the second network (uci "shared"): its exit and its name
+    def exits(self):
+        """Where the second network can exit: Home (the profile's own relay) and the servers you run
+        (the profile's srv=name:port~pin~label)."""
+        out = [{"id": "home", "name": "Home"}]
+        for k, v in query_pairs(self.s.read(PROFILE)):
+            parts = v.split("~", 2)
+            if k != "srv" or len(parts) != 3:
+                continue
+            host, _, port = parts[0].rpartition(":")
+            if not host or port_num(port) is None or any(e["id"] == host for e in out):
+                continue
+            out.append({"id": host, "name": " ".join(parts[2].split()) or host})
+        return out
+
+    def shared_exit(self):
+        """The second network's exit: "home" or a server's name (Home when that server is gone)."""
+        ex = self.opt("satmux.shared.exit", "home")
+        return ex if any(e["id"] == ex for e in self.exits()) else "home"
+
+    def main_ssid(self):
+        return self.ssids()["home"] or f"satmux-{self.suffix()}"
+
+    def follow_ssid(self, base=None, exit_id=None):
+        """The second network's name while it follows its exit: <main network>-<exit>."""
+        exit_id = exit_id or self.shared_exit()
+        label = next((e["name"] for e in self.exits() if e["id"] == exit_id), "Home")
+        return follow_name(base or self.main_ssid(), "home" if exit_id == "home" else name_slug(label))
+
+    def shared_ssid(self):
+        if self.opt("satmux.shared.custom_name") == "1":
+            return self.ssids()["shared"] or self.follow_ssid()
+        return self.follow_ssid()
+
+    def set_shared_ssid(self, ssid):
+        w = self.s.uci_show("wireless")
+        for r in self.radios():
+            if f"wireless.satmux_shared_{r}" in w:
+                self.s.uci("set", f"wireless.satmux_shared_{r}.ssid={ssid}")
 
     # ---- auth: a session cookie plus a per-session token on every change
     def admin(self):
@@ -360,8 +462,9 @@ class Router:
             ap = next(r for r in radios if r != sta)
         else:
             ap = next((r for r in radios if self.radio_band(r) == 5), radios[0])
-        on = self.flag("satmux.main.wifi")
-        shared = self.flag("satmux.main.shared_wifi", self.ssids()["shared_enabled"]) and self.has_home()
+        # Airplane Mode (the side switch) turns them off too; the uplink and Ethernet stay up
+        on = self.flag("satmux.main.wifi") and not self.flag("satmux.main.airplane", False)
+        shared =self.flag("satmux.main.shared_wifi", self.ssids()["shared_enabled"]) and self.has_home()
         for r in radios:
             for net, want in (("home", on), ("shared", on and shared)):
                 if f"wireless.satmux_{net}_{r}" in w:
@@ -438,6 +541,89 @@ class Router:
         if rc == 0 and len(parts) == 2:
             return {"dev": parts[0], "seconds": int(parts[1])}
         return None
+
+    # ---- Satmux Can't Connect: the uplink reaches the internet, no relay does
+    def reach(self):
+        return jload(self.s, REACH, {})
+
+    def blocked(self):
+        return self.reach().get("state") == "blocked"
+
+    def active_uplink(self):
+        """(id, uci interface, device, key) of the uplink carrying traffic, or None. The key changes
+        when the uplink network does (another uplink, or Wi-Fi joined to another network)."""
+        for uid, iface in BY_METRIC:
+            dev, up = self.iface_device(iface)
+            if dev and up:
+                key = uid
+                if uid in STA:
+                    key += ":" + (self.s.uci("get", f"wireless.{STA[uid][0]}.ssid") or "")
+                return uid, iface, dev, key
+        return None
+
+    def relay_reachable(self, dev):
+        """Any of the relay's ports answers a TCP connection over this device."""
+        relay = profile_relay(self.s.read(PROFILE))
+        if not relay:
+            return True
+        host, port = relay
+        ports = [port]
+        for k, v in query_pairs(self.s.read(PROFILE)):
+            if k == "alt":
+                ports += [p for p in map(port_num, v.split(",")) if p]
+        ports += RELAY_PORTS
+        for p in dict.fromkeys(ports):
+            rc, out = self.s.run(["curl", "-s", "-k", "-o", "/dev/null", "--interface", dev, "--connect-timeout", "4",
+                                  "-m", "6", "-w", "%{time_connect}", f"https://{host}:{p}/"], timeout=8)
+            try:
+                if float(out.strip() or 0) > 0:
+                    return True
+            except ValueError:
+                pass
+        return False
+
+    def set_reach(self, doc):
+        self.s.write(REACH, json.dumps(doc))
+
+    def watch(self):
+        """Every minute (cron). No carrier for a minute while the uplink reaches the internet (not a
+        login page) and no relay port answers: Can't Connect. Web pages go to the router page and
+        nothing else leaves, until Try Again, carriers come back, or Use Without Satmux (which lasts
+        until the uplink network changes)."""
+        now = self.s.now()
+        reach = self.reach()
+        state = reach.get("state", "ok")
+        if state == "direct":
+            up = self.active_uplink()
+            if up and up[3] == reach.get("uplink"):
+                return state
+            self.s.spawn([GUARD, "off"])
+            self.set_reach({"state": "ok", "zero_since": now})
+            return "ok"
+        status = jload(self.s, STATUS, {})
+        fresh = status.get("time", 0) > now - 10
+        working = self.opt("satmux.main.mode", "satmux") == "satmux" and bool(self.s.read(PROFILE)) and self.setup_step() >= 4
+        if not working or (fresh and status.get("carriers", 0)):
+            if state == "blocked":
+                self.s.spawn([GUARD, "off"])
+            if state != "ok" or "zero_since" in reach:
+                self.set_reach({"state": "ok"})
+            return "ok"
+        if state == "blocked":
+            return state
+        if not fresh:
+            return "ok"
+        if "zero_since" not in reach:
+            self.set_reach({"state": "ok", "zero_since": now})
+            return "ok"
+        if now - reach["zero_since"] < 50:
+            return "ok"
+        up = self.active_uplink()
+        if not up or self.captive(up[2]) != "online" or self.relay_reachable(up[2]):
+            return "ok"
+        self.set_reach({"state": "blocked", "since": now, "uplink": up[3]})
+        self.s.spawn([GUARD, "block"])
+        return "blocked"
 
     # ---- devices: DHCP leases, neighbours, names, reservations, per-device counters
     def leases(self):
@@ -602,12 +788,17 @@ class Router:
             "exit": self.opt("satmux.main.exit_name", "Home") if self.s.read(PROFILE) else None,
             "has_profile": bool(self.s.read(PROFILE)),
             "wifi": self.flag("satmux.main.wifi"),
+            "airplane": self.flag("satmux.main.airplane", False),
+            "reach": self.reach().get("state", "ok"),
             "login": {"uplink": "wifi", "seconds": login["seconds"]} if login else None,
             "uplinks": uplinks,
             "networks": {"home": {"ssid": w["home"] or f"satmux-{suf}", "enabled": True},
-                         # the -home network: named after the main one, only with a home connection
-                         "shared": {"ssid": f"{w['home'] or f'satmux-{suf}'}-home", "available": self.has_home(),
-                                    "enabled": w["shared_enabled"] and self.has_home()}},
+                         # the second network: only with a home connection; named after the main one and
+                         # its exit until given a name of its own
+                         "shared": {"ssid": self.shared_ssid(), "available": self.has_home(),
+                                    "enabled": w["shared_enabled"] and self.has_home(), "exit": self.shared_exit(),
+                                    "custom_name": self.opt("satmux.shared.custom_name") == "1"}},
+            "exits": self.exits(),
             "devices": self.devices(),
             "lan": self.lan_info(),
             "settings": {"use_phone": self.flag("satmux.main.use_phone"), "join_known": self.flag("satmux.main.join_known"),
@@ -627,7 +818,7 @@ class Router:
         return doc
 
     def stats(self, daily):
-        return {"rtt_saved": daily.get("rtt_saved", 0), **self.traffic_today()}
+        return {"rtt_saved": daily.get("rtt_saved", 0), "opens": daily.get("opens", 0), **self.traffic_today()}
 
     def traffic_today(self):
         st = jload(self.s, ACCT, {})
@@ -786,7 +977,7 @@ class Router:
             self.s.uci("commit", c)
 
     def a_mode(self, b):
-        if b.get("mode") not in ("satmux", "stealth", "off"):
+        if b.get("mode") not in ("satmux", "off"):
             raise ApiError("Unknown mode.")
         self.s.uci("set", f"satmux.main.mode={b['mode']}")
         self.commit("satmux")
@@ -810,7 +1001,7 @@ class Router:
             if k in b:
                 self.s.uci("set", f"satmux.main.{k}={'1' if b[k] else '0'}")
         self.commit("satmux")
-        if "vpn" in b:   # Accelerate VPN: the router's UDP and VPN rules
+        if "vpn" in b:   # the router's UDP and VPN rules (uci only now)
             self.s.spawn(["/etc/init.d/satmux", "restart"])
         if "use_phone" in b:
             self.s.uci("set", f"network.tethering.auto={'1' if b['use_phone'] else '0'}")
@@ -830,7 +1021,8 @@ class Router:
                     self.s.uci("set", f"wireless.satmux_shared_{r}.key={pw}")
             self.s.uci("set", "satmux.shared.keyed=1")
             out = {"ok": True, "password": pw}
-        self.s.uci("set", "satmux.shared.exit=home")
+        if self.opt("satmux.shared.exit") is None:
+            self.s.uci("set", "satmux.shared.exit=home")
         self.s.uci("set", f"satmux.main.shared_wifi={'1' if on else '0'}")
         self.place_aps(self.sta_radio())
         self.commit("satmux", "wireless")
@@ -848,27 +1040,76 @@ class Router:
         self.s.spawn([WIFI_RELOAD])
 
     def a_network(self, b):
-        """The main network's name and password, or the -home network's password (its name follows)."""
+        """The main network's name and password, or the second network's name and password. The second
+        network's name follows the main one and its exit until it is given a name of its own; typing
+        the followed name again makes it follow."""
         net = b.get("net")
         if net not in ("home", "shared"):
             raise ApiError("Unknown network.")
-        if net == "home":
+        named = net == "home" or b.get("ssid") is not None
+        if named:
             check_ssid(b.get("ssid"))
-            if len(b["ssid"].strip().encode()) > 27:   # room for "-home"
-                raise ApiError("Name too long.")
-        check_pass(b.get("pass"), required=net == "shared")
+        if net == "home" and len(b["ssid"].strip().encode()) > 27:   # room for "-home"
+            raise ApiError("Name too long.")
+        check_pass(b.get("pass"), required=not named)
         w = self.s.uci_show("wireless")
+        ssid = b["ssid"].strip() if named else None
+        follow = net == "home" and self.opt("satmux.shared.custom_name") != "1"
+        shared_ssid = self.follow_ssid(base=ssid) if follow else ssid if net == "shared" else None
         for r in self.radios():
             if net == "home":
-                self.s.uci("set", f"wireless.satmux_home_{r}.ssid={b['ssid'].strip()}")
-                if f"wireless.satmux_shared_{r}" in w:
-                    self.s.uci("set", f"wireless.satmux_shared_{r}.ssid={b['ssid'].strip()}-home")
+                self.s.uci("set", f"wireless.satmux_home_{r}.ssid={ssid}")
+            if shared_ssid and f"wireless.satmux_shared_{r}" in w:
+                self.s.uci("set", f"wireless.satmux_shared_{r}.ssid={shared_ssid}")
             if b.get("pass"):
                 self.s.uci("set", f"wireless.satmux_{net}_{r}.key={b['pass']}")
         if net == "shared":
-            self.s.uci("set", "satmux.shared.keyed=1")
+            if named:
+                self.s.uci("set", f"satmux.shared.custom_name={'0' if ssid == self.follow_ssid() else '1'}")
+            if b.get("pass"):
+                self.s.uci("set", "satmux.shared.keyed=1")
             self.commit("satmux")
         self.commit("wireless")
+        self.s.spawn([WIFI_RELOAD])
+
+    def a_shared_exit(self, b):
+        """Where the second network exits. Its name follows unless it has one of its own; the password
+        stays. Its client restarts on the new exit."""
+        ex = b.get("exit")
+        if not isinstance(ex, str) or not any(e["id"] == ex for e in self.exits()):
+            raise ApiError("Unknown exit.")
+        renamed = self.opt("satmux.shared.custom_name") != "1" and self.follow_ssid(exit_id=ex) != self.follow_ssid()
+        self.s.uci("set", f"satmux.shared.exit={ex}")
+        if renamed:
+            self.set_shared_ssid(self.follow_ssid(exit_id=ex))
+        self.commit("satmux", "wireless")
+        if renamed:
+            self.s.spawn([WIFI_RELOAD])
+        self.s.spawn(["/etc/init.d/satmux", "restart"])
+
+    def a_try_again(self, b):
+        """Can't Connect: try the relay again (Use Without Satmux ends too)."""
+        if self.reach().get("state", "ok") != "ok":
+            self.s.spawn([GUARD, "off"])
+        self.set_reach({"state": "ok", "zero_since": self.s.now()})
+        self.s.spawn(["/etc/init.d/satmux", "restart"])
+
+    def a_use_direct(self, b):
+        """Can't Connect: Use Without Satmux, until the uplink network changes."""
+        if not self.blocked():
+            raise ApiError("Satmux is connected.")
+        up = self.active_uplink()
+        if not up:
+            raise ApiError("No internet connection.")
+        self.s.spawn([GUARD, "direct", up[1]])
+        self.set_reach({"state": "direct", "since": self.s.now(), "uplink": up[3]})
+
+    def airplane(self, on):
+        """The side switch (airplane.sh): Airplane Mode turns our networks off; the Wi-Fi uplink and
+        Ethernet stay up."""
+        self.s.uci("set", f"satmux.main.airplane={'1' if on else '0'}")
+        self.place_aps(self.sta_radio())
+        self.commit("satmux", "wireless")
         self.s.spawn([WIFI_RELOAD])
 
     def a_device(self, b):
@@ -1374,12 +1615,20 @@ def handle(env, body, router=None):
             tok = r.new_session()
             headers["Set-Cookie"] = f"satmux_session={tok}; Path=/; HttpOnly; SameSite=Strict; Max-Age={SESSION_S}"
             return 200, headers, json.dumps({"ok": True})
+        token = env.get("HTTP_X_SATMUX_TOKEN")
         try:
-            r.authorize(remote, session, env.get("HTTP_X_SATMUX_TOKEN"), method)
+            r.authorize(remote, session, token, method)
         except ApiError as e:
+            # Can't Connect: any device on the main network sees it and may choose, signed in or not
+            blocked = e.status == 401 and r.client_network(remote) == "home" and r.blocked()
             if e.status == 401 and path == "state":
-                return 200, headers, json.dumps({"signin": True})
-            raise
+                doc = {"signin": True}
+                if blocked:
+                    doc.update(blocked=True, token=r.csrf(None))
+                return 200, headers, json.dumps(doc)
+            if not (blocked and method == "POST" and path in ("try_again", "use_direct")
+                    and hmac.compare_digest(str(token or ""), r.csrf(None))):
+                raise
         if method == "GET" and path == "state":
             doc = r.state()
             doc["token"] = r.csrf(session if session in r.sessions() else None)
@@ -1496,6 +1745,9 @@ if __name__ == "__main__":
     cmd = sys.argv[1] if len(sys.argv) > 1 else ""
     if cmd == "sample":
         Router().sample()
+        Router().watch()
+    elif cmd == "airplane":
+        Router().airplane(sys.argv[2:3] == ["on"])
     elif cmd == "speedtest":
         try:
             SpeedTest(Router()).run()

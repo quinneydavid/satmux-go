@@ -1,9 +1,10 @@
 import AppKit
+import SatmuxProtocol
 import ServiceManagement
 import SwiftUI
 
-/// Menu bar app (no Dock icon: LSUIElement). The panel holds what you change day to day; the
-/// Settings window holds profiles, statistics, diagnostics and the advanced switch.
+/// Menu bar app (no Dock icon: LSUIElement). The panel is Home: status, the exit, Connect, the
+/// tiles. The Settings window holds VPNs, Exit, statistics, diagnostics and the control page.
 @main
 struct SatmuxMacApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
@@ -19,12 +20,12 @@ struct SatmuxMacApp: App {
     }
 }
 
-/// The shield, and where the Mac is connected ("Home", "Tokyo"); nothing when off.
+/// The shield, and where the Mac is connected ("Singapore", "Parents’ House"); nothing when off.
 private struct MenuLabel: View {
     @ObservedObject var controller: TunnelController
 
     var body: some View {
-        if controller.isConnected, let place = controller.currentPlace {
+        if controller.isConnected, let place = controller.currentExit?.title {
             Label(place, systemImage: controller.statusSymbol).labelStyle(.titleAndIcon)
         } else {
             Image(systemName: controller.statusSymbol)
@@ -32,7 +33,7 @@ private struct MenuLabel: View {
     }
 }
 
-/// The menu bar panel: status, Connect, Location, Home Network, Stealth Mode, Settings, Quit.
+/// The menu bar panel: status, the exit, Connect, Download / Upload / Quality, Settings, Quit.
 private struct MenuPanel: View {
     @EnvironmentObject var controller: TunnelController
 
@@ -40,19 +41,21 @@ private struct MenuPanel: View {
         VStack(alignment: .leading, spacing: 0) {
             if controller.profile == nil {
                 VStack(alignment: .leading, spacing: 10) {
-                    Text("Add a profile to get started").font(.headline)
-                    Text("The QR code is on your Satmux server page. Drop a profile file or QR code image on the Settings window.")
+                    Text("Satmux").font(.headline)
+                    Text("Get a link from your Satmux control page.")
                         .font(.caption).foregroundStyle(.secondary)
-                    Button("Add Profile…") { SettingsWindow.show(controller: controller, page: .profiles) }
+                        .fixedSize(horizontal: false, vertical: true)
+                    Button("Paste Link") { pasteLink() }
                         .buttonStyle(.borderedProminent)
                 }
                 .padding(14)
             } else {
                 header
                 Divider()
-                location
-                Divider()
-                homeNetwork
+                StatTiles().padding(.horizontal, 8).padding(.vertical, 10)
+                if let line = controller.homeNetworkLine {
+                    Text(line).font(.caption).foregroundStyle(.secondary).padding(.horizontal, 14).padding(.bottom, 10)
+                }
             }
             if let message = controller.message {
                 Divider()
@@ -60,8 +63,8 @@ private struct MenuPanel: View {
             }
             Divider()
             VStack(spacing: 0) {
-                MenuItem(title: "Speed Test…", shortcut: "") { SettingsWindow.show(controller: controller, page: .speedTest) }
-                MenuItem(title: "Settings…", shortcut: "⌘,") { SettingsWindow.show(controller: controller, page: .general) }
+                MenuItem(title: "Statistics…", shortcut: "") { SettingsWindow.show(controller: controller, page: .statistics) }
+                MenuItem(title: "Settings…", shortcut: "⌘,") { SettingsWindow.show(controller: controller, page: .vpns) }
                     .keyboardShortcut(",")
                 MenuItem(title: "Quit Satmux", shortcut: "⌘Q") { NSApplication.shared.terminate(nil) }
                     .keyboardShortcut("q")
@@ -69,19 +72,31 @@ private struct MenuPanel: View {
             .padding(6)
         }
         .frame(width: 300)
+        .task { await controller.measureLatencies() }
+        .sheet(isPresented: Binding(get: { controller.cantConnect }, set: { if !$0 { controller.cantConnect = false } })) {
+            CantConnectView().environmentObject(controller)
+        }
     }
 
     private var header: some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack(spacing: 10) {
-                Image(systemName: controller.isConnected ? "checkmark.shield" : "shield")
+                Image(systemName: controller.isConnected && !controller.cantConnect ? "checkmark.shield" : "shield")
                     .font(.system(size: 28))
-                    .foregroundStyle(controller.isConnected ? Color.green : Color.secondary)
+                    .foregroundStyle(controller.isConnected && !controller.cantConnect ? Color.green : Color.secondary)
                 VStack(alignment: .leading, spacing: 1) {
                     Text(controller.statusText).font(.headline)
-                    if let detail = controller.statusDetail {
-                        Text(detail).font(.caption).foregroundStyle(.secondary)
+                    Button {
+                        SettingsWindow.show(controller: controller, page: .exit)
+                    } label: {
+                        HStack(spacing: 3) {
+                            Text(controller.exitLine)
+                            Image(systemName: "chevron.right").font(.caption2.weight(.semibold))
+                        }
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
                     }
+                    .buttonStyle(.plain)
                 }
             }
             if controller.isConnected || controller.isBusy {
@@ -96,40 +111,12 @@ private struct MenuPanel: View {
         .padding(14)
     }
 
-    private var location: some View {
-        Picker("Location", selection: Binding(get: { controller.locationKey },
-                                              set: { controller.choose(location: $0) })) {
-            Text("Automatic").tag("auto")
-            Text("Home").tag("home")
+    private func pasteLink() {
+        guard let uri = ProfileImport.profile(in: Clipboard.string() ?? "") else {
+            controller.message = "No Satmux link to paste."
+            return
         }
-        .pickerStyle(.menu)
-        .padding(.horizontal, 14)
-        .padding(.vertical, 10)
-    }
-
-    @ViewBuilder private var homeNetwork: some View {
-        VStack(alignment: .leading, spacing: 4) {
-            if controller.amneziaServer != nil {
-                Toggle("Home Network", isOn: controller.binding(\.homeNetwork))
-                    .toggleStyle(.switch)
-                    .disabled(controller.options.amneziaOnly)
-                Text([controller.homeNetworkStatus, "Access computers and devices on your home network."]
-                    .compactMap { $0 }.joined(separator: " · "))
-                    .font(.caption).foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .padding(.bottom, 8)
-                Toggle("Stealth Mode", isOn: controller.binding(\.amneziaOnly))
-                    .toggleStyle(.switch)
-                Text("Sends all traffic through your home VPN. Use on networks that block VPN connections.")
-                    .font(.caption).foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-            } else {
-                Text("Home Network").font(.body)
-                Button("Add Home Network Profile…") { SettingsWindow.show(controller: controller, page: .profiles) }
-                    .buttonStyle(.link)
-            }
-        }
-        .padding(14)
+        Task { await controller.importProfile(uri) }
     }
 }
 
@@ -161,17 +148,19 @@ private struct MenuItem: View {
 // MARK: - Settings window
 
 enum SettingsPage: String, CaseIterable, Identifiable {
-    case general = "General", profiles = "Profiles", statistics = "Statistics", speedTest = "Speed Test"
-    case diagnostics = "Diagnostics", advanced = "Advanced"
+    case general = "General", vpns = "VPNs", exit = "Exit", statistics = "Statistics", speedTest = "Speed Test"
+    case diagnostics = "Diagnostics", controlPage = "Control Page", advanced = "Advanced"
     var id: String { rawValue }
 
     var symbol: String {
         switch self {
         case .general: return "gearshape"
-        case .profiles: return "shield"
+        case .vpns: return "network"
+        case .exit: return "arrow.up.right.circle"
         case .statistics: return "chart.xyaxis.line"
         case .speedTest: return "speedometer"
         case .diagnostics: return "waveform.path.ecg"
+        case .controlPage: return "shield"
         case .advanced: return "slider.horizontal.3"
         }
     }
@@ -182,7 +171,7 @@ final class SettingsSelection: ObservableObject {
     @Published var page: SettingsPage? = .general
 }
 
-private struct SettingsView: View {
+private struct SettingsWindowView: View {
     @EnvironmentObject var controller: TunnelController
     @ObservedObject var selection: SettingsSelection
 
@@ -199,21 +188,32 @@ private struct SettingsView: View {
             #endif
         } detail: {
             NavigationStack {
-                switch selection.page ?? .general {
-                case .general: GeneralPage()
-                case .profiles: ProfilesView()
-                case .statistics: StatisticsView()
-                case .speedTest: SpeedTestView()
-                case .diagnostics: DiagnosticsView(compact: true)
-                case .advanced:
-                    Form { AdvancedSection() }
-                        .formStyle(.grouped)
-                        .navigationTitle("Advanced")
-                }
+                page(selection.page ?? .general)
+                    .navigationDestination(for: Screen.self) { $0.destination }
             }
+            .id(selection.page)
         }
         .profileImporting()
         .frame(minWidth: 680, minHeight: 480)
+    }
+
+    @ViewBuilder private func page(_ page: SettingsPage) -> some View {
+        switch page {
+        case .general: GeneralPage()
+        case .vpns:
+            Form { VPNsSection() }
+                .formStyle(.grouped)
+                .navigationTitle("VPNs")
+        case .exit: ExitView()
+        case .statistics: StatisticsView()
+        case .speedTest: SpeedTestView()
+        case .diagnostics: DiagnosticsView(compact: true)
+        case .controlPage: ControlPageView()
+        case .advanced:
+            Form { AdvancedSection() }
+                .formStyle(.grouped)
+                .navigationTitle("Advanced")
+        }
     }
 }
 
@@ -241,8 +241,9 @@ private struct GeneralPage: View {
                 if let error = error { Text(error) }
             }
             Section {
-                Toggle("Connect Automatically", isOn: Binding(get: { controller.autoConnect },
-                                                              set: { controller.setAutoConnect($0) }))
+                Toggle("Connect On Demand", isOn: Binding(get: { controller.autoConnect }, set: { controller.setAutoConnect($0) }))
+            }
+            Section {
                 ForEach(controller.trustedNetworks, id: \.self) { name in
                     HStack {
                         Text(name)
@@ -252,7 +253,7 @@ private struct GeneralPage: View {
                     }
                 }
                 HStack {
-                    TextField("Wi-Fi name", text: $newNetwork)
+                    TextField("Wi-Fi Name", text: $newNetwork)
                     Button("Add") {
                         controller.setTrustedNetworks(controller.trustedNetworks + [newNetwork])
                         newNetwork = ""
@@ -265,12 +266,9 @@ private struct GeneralPage: View {
                     }
                 }
             } header: {
-                Text("Connect Automatically")
+                Text("Except on These Networks")
             } footer: {
-                Text(wifiNameMissing
-                     ? "Satmux can’t read the Wi-Fi name. Turn on Location Services for Satmux in System Settings, or type the name."
-                     : "Satmux connects by itself on any network except the Wi-Fi networks listed here. "
-                       + "Reading the Wi-Fi name needs Location Services for Satmux.")
+                if wifiNameMissing { Text("Turn on Location Services for Satmux to read the Wi-Fi name.") }
             }
             Section {
                 LabeledContent("Version", value: Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "–")
@@ -292,7 +290,7 @@ enum SettingsWindow {
     static func show(controller: TunnelController, page: SettingsPage) {
         selection.page = page
         if window == nil {
-            let hosting = NSHostingController(rootView: SettingsView(selection: selection).environmentObject(controller))
+            let hosting = NSHostingController(rootView: SettingsWindowView(selection: selection).environmentObject(controller))
             let newWindow = NSWindow(contentViewController: hosting)
             newWindow.title = "Satmux Settings"
             newWindow.styleMask = [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView]
@@ -312,8 +310,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     #if DEBUG
     private var demoWindow: NSWindow?
 
-    /// `-satmuxDemo panel` shows the menu bar panel in a normal window; `-satmuxDemo profiles`
-    /// (general, statistics, speedtest, diagnostics, advanced) opens that Settings page. Screenshots only.
+    /// `-satmuxDemo panel` shows the menu bar panel in a normal window; `-satmuxDemo vpns`
+    /// (general, exit, statistics, speedtest, diagnostics, controlpage, advanced) opens that Settings
+    /// page. Screenshots only.
     func applicationDidFinishLaunching(_ notification: Notification) {
         guard let screen = DemoMode.screen else { return }
         if UserDefaults.standard.bool(forKey: "satmuxDemoDark") { NSApp.appearance = NSAppearance(named: .darkAqua) }

@@ -158,6 +158,38 @@ pub extern "system" fn Java_app_satmux_core_SatmuxCore_stats(
     out(&mut env, &s)
 }
 
+/// One HTTP request to the relay's tunnel gateway: {"status": n, "body": ".."} or {"error": ".."}.
+/// `body` empty: no body. Blocks up to `timeout_ms`.
+#[no_mangle]
+pub extern "system" fn Java_app_satmux_core_SatmuxCore_gateway(
+    mut env: JNIEnv,
+    _: JObject,
+    h: jlong,
+    method: JString,
+    path: JString,
+    body: JString,
+    timeout_ms: jint,
+) -> jstring {
+    let method = text(&mut env, &method);
+    let path = text(&mut env, &path);
+    let body = text(&mut env, &body);
+    let timeout = Duration::from_millis(timeout_ms.max(1) as u64);
+    let result = match unsafe { tunnel(h) } {
+        Some(t) => t.gateway_request(
+            &method,
+            &path,
+            (!body.is_empty()).then_some(body.as_str()),
+            timeout,
+        ),
+        None => Err("no tunnel".into()),
+    };
+    let v = match result {
+        Ok((status, body)) => serde_json::json!({"status": status, "body": body}),
+        Err(e) => serde_json::json!({"error": e}),
+    };
+    out(&mut env, &v.to_string())
+}
+
 #[no_mangle]
 pub extern "system" fn Java_app_satmux_core_SatmuxCore_reconnect(_: JNIEnv, _: JObject, h: jlong) {
     if let Some(t) = unsafe { tunnel(h) } {

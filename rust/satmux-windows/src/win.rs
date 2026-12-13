@@ -1,5 +1,6 @@
 //! The Windows side: a Wintun adapter, its addresses and routes (netsh/route, run as admin), and
-//! the app core moving packets between them and the relay.
+//! the app core moving packets between them and the relay. Also Can't Connect's hold: the adapter
+//! takes all traffic and drops it until the user chooses.
 
 use std::net::Ipv4Addr;
 use std::os::windows::process::CommandExt;
@@ -12,8 +13,10 @@ use std::time::Duration;
 use satmux_tunnel::{Engine, Options, Relay, Sink};
 use serde_json::Value;
 
+use crate::http::{self, NetworkCheck};
 use crate::{
-    default_gateway, down_commands, rank, relay_ips, up_commands, TunnelConfig, ADAPTER, VERSION,
+    default_route, dns_commands, down_commands, hold_commands, lan_commands, lan_down_commands,
+    local_subnets, measure, relay_ips, up_commands, DefaultRoute, TunnelConfig, ADAPTER, VERSION,
 };
 
 /// No console window flashes up for the helper commands.
@@ -27,7 +30,7 @@ pub enum State {
     Failed(String),
 }
 
-fn run(cmd: &[String]) -> Result<String, String> {
+pub fn run(cmd: &[String]) -> Result<String, String> {
     let out = Command::new(&cmd[0])
         .args(&cmd[1..])
         .creation_flags(CREATE_NO_WINDOW)
@@ -44,12 +47,93 @@ fn run(cmd: &[String]) -> Result<String, String> {
     }
 }
 
+fn run_all(cmds: Vec<Vec<String>>) {
+    for c in cmds {
+        let _ = run(&c); // "already exists" on a config change is fine
+    }
+}
+
+/// `route print -4` and the default route from it, before the tunnel takes over.
+fn network() -> Option<(String, DefaultRoute)> {
+    let out = run(&["route".into(), "print".into(), "-4".into()]).ok()?;
+    let r = default_route(&out)?;
+    Some((out, r))
+}
+
+fn load_wintun() -> Result<wintun::Wintun, String> {
+    unsafe { wintun::load() }.map_err(|_| "wintun.dll is missing.".to_string())
+}
+
+fn open_adapter(w: &wintun::Wintun) -> Result<Arc<wintun::Adapter>, String> {
+    match wintun::Adapter::open(w, ADAPTER) {
+        Ok(a) => Ok(a),
+        Err(_) => wintun::Adapter::create(w, ADAPTER, "Satmux", None)
+            .map_err(|e| format!("Can’t create the network adapter ({e}). Run as administrator.")),
+    }
+}
+
+/// Every relay's IPv4 addresses, looked up before the tunnel: they keep the original route.
+fn addresses(relays: &[Relay]) -> Vec<Ipv4Addr> {
+    let mut out: Vec<Ipv4Addr> = relays.iter().flat_map(relay_ips).collect();
+    out.sort();
+    out.dedup();
+    out
+}
+
+/// What a connect ended with.
+pub enum Outcome {
+    Up(Tunnel),
+    /// The internet works but no relay answers: traffic is held.
+    CantConnect(Hold),
+    Failed(String),
+}
+
+/// Connects through the first of `order` that works. `all` is every relay of the link: their
+/// addresses stay outside the tunnel, so they can be measured and tried while connected.
+pub fn connect(order: &[Relay], all: &[Relay], allow_local_network: bool) -> Outcome {
+    let wintun = match load_wintun() {
+        Ok(w) => w,
+        Err(e) => return Outcome::Failed(e),
+    };
+    let Some((route_print, route)) = network() else {
+        return Outcome::Failed("No internet connection.".into());
+    };
+    let bypass = addresses(all);
+    if measure(order, Duration::from_secs(3)).is_empty() {
+        return match http::check_network() {
+            NetworkCheck::Online => match Hold::start(&wintun, order, route, &bypass) {
+                Ok(h) => Outcome::CantConnect(h),
+                Err(e) => Outcome::Failed(e),
+            },
+            NetworkCheck::Portal => Outcome::Failed("Sign in to this network first.".into()),
+            NetworkCheck::Offline => Outcome::Failed("No internet connection.".into()),
+        };
+    }
+    let lan = if allow_local_network {
+        vec![]
+    } else {
+        local_subnets(&route_print, route.local)
+    };
+    let mut last = String::from("No relay answered.");
+    for relay in order {
+        match Tunnel::try_relay(&wintun, relay, route, &bypass, &lan) {
+            Ok(t) => return Outcome::Up(t),
+            Err(e) => last = e,
+        }
+    }
+    Outcome::Failed(last)
+}
+
 struct Shared {
     session: Arc<wintun::Session>,
     state: Mutex<State>,
     applied: Mutex<Option<TunnelConfig>>,
+    /// Exit VPN resolvers that replace the relay's DNS servers while chosen.
+    dns_override: Mutex<Vec<Ipv4Addr>>,
     relays: Vec<Ipv4Addr>,
-    gateway: Option<Ipv4Addr>,
+    route: DefaultRoute,
+    /// Local subnets to send through the tunnel (Allow Local Network Access off).
+    local_subnets: Vec<(Ipv4Addr, u8)>,
     ifindex: u32,
     failed: AtomicBool,
 }
@@ -71,32 +155,43 @@ impl Sink for ToAdapter {
         let Ok(e) = serde_json::from_str::<Value>(json) else {
             return;
         };
+        let s = &self.0;
         match e["type"].as_str() {
             Some("config") | Some("config_change") => {
                 let Some(cfg) = TunnelConfig::parse(&e["config"]) else {
                     return;
                 };
-                let mut applied = self.0.applied.lock().unwrap();
+                let mut applied = s.applied.lock().unwrap();
                 if applied.as_ref() == Some(&cfg) {
                     return;
                 }
-                for c in up_commands(&cfg, self.0.ifindex, self.0.gateway, &self.0.relays) {
-                    let _ = run(&c); // "already exists" on a config change is fine
+                run_all(up_commands(
+                    &cfg,
+                    s.ifindex,
+                    Some(s.route.gateway),
+                    &s.relays,
+                ));
+                let dns = s.dns_override.lock().unwrap().clone();
+                if !dns.is_empty() {
+                    run_all(dns_commands(s.ifindex, &dns));
+                }
+                if !s.local_subnets.is_empty() {
+                    run_all(lan_commands(&s.local_subnets, s.ifindex, s.route));
                 }
                 *applied = Some(cfg);
             }
             Some("ready") => {
-                let mut s = self.0.state.lock().unwrap();
-                if let State::Connecting = *s {
-                    *s = State::Connected {
+                let mut st = s.state.lock().unwrap();
+                if let State::Connecting = *st {
+                    *st = State::Connected {
                         relay: String::new(),
                     };
                 }
             }
             // a failure before the tunnel came up: try the next relay
-            Some("error") if self.0.applied.lock().unwrap().is_none() => {
-                self.0.failed.store(true, Ordering::SeqCst);
-                *self.0.state.lock().unwrap() =
+            Some("error") if s.applied.lock().unwrap().is_none() => {
+                s.failed.store(true, Ordering::SeqCst);
+                *s.state.lock().unwrap() =
                     State::Failed(e["error"].as_str().unwrap_or("").to_string());
             }
             _ => {}
@@ -115,42 +210,31 @@ pub struct Tunnel {
 }
 
 impl Tunnel {
-    /// Opens the adapter and connects to the best relay of the link: the fastest that answers,
-    /// then the next one if it fails before the tunnel comes up.
+    /// The command line's connect: the link's relays, fastest first, the local network direct.
     pub fn start(link: &str) -> Result<Tunnel, String> {
         let link = crate::parse_link(link)?;
-        let wintun = unsafe { wintun::load() }.map_err(|_| "wintun.dll is missing.".to_string())?;
-        let gateway = run(&["route".into(), "print".into(), "-4".into()])
-            .ok()
-            .and_then(|o| default_gateway(&o));
-        if gateway.is_none() {
-            return Err("No internet connection.".into());
-        }
-        let mut last = String::from("No relay answered.");
-        for relay in rank(&link.relays, Duration::from_secs(3)) {
-            match Self::try_relay(&wintun, &relay, gateway) {
-                Ok(t) => return Ok(t),
-                Err(e) => last = e,
+        let order = crate::rank(&link.relays, Duration::from_secs(3));
+        match connect(&order, &link.relays, true) {
+            Outcome::Up(t) => Ok(t),
+            Outcome::CantConnect(mut h) => {
+                h.stop();
+                Err("Can’t connect on this network.".into())
             }
+            Outcome::Failed(e) => Err(e),
         }
-        Err(last)
     }
 
     fn try_relay(
         wintun: &wintun::Wintun,
         relay: &Relay,
-        gateway: Option<Ipv4Addr>,
+        route: DefaultRoute,
+        bypass: &[Ipv4Addr],
+        lan: &[(Ipv4Addr, u8)],
     ) -> Result<Tunnel, String> {
-        let relays = relay_ips(relay);
-        if relays.is_empty() {
-            return Err(format!("Can't find {}.", relay.host));
+        if relay_ips(relay).is_empty() {
+            return Err(format!("Can’t find {}.", relay.host));
         }
-        let adapter = match wintun::Adapter::open(wintun, ADAPTER) {
-            Ok(a) => a,
-            Err(_) => wintun::Adapter::create(wintun, ADAPTER, "Satmux", None).map_err(|e| {
-                format!("Can't create the network adapter ({e}). Run as administrator.")
-            })?,
-        };
+        let adapter = open_adapter(wintun)?;
         let ifindex = adapter.get_adapter_index().map_err(|e| e.to_string())?;
         let session = Arc::new(
             adapter
@@ -161,8 +245,10 @@ impl Tunnel {
             session: session.clone(),
             state: Mutex::new(State::Connecting),
             applied: Mutex::new(None),
-            relays,
-            gateway,
+            dns_override: Mutex::new(vec![]),
+            relays: bypass.to_vec(),
+            route,
+            local_subnets: lan.to_vec(),
             ifindex,
             failed: AtomicBool::new(false),
         });
@@ -188,7 +274,8 @@ impl Tunnel {
             let mut e = engine;
             e.stop();
             let _ = session.shutdown();
-            return Err(format!("{} didn't connect ({why}).", relay.host));
+            run_all(down_commands(bypass));
+            return Err(format!("{} didn’t connect ({why}).", relay.host));
         }
         *shared.state.lock().unwrap() = State::Connected {
             relay: relay.host.clone(),
@@ -224,6 +311,49 @@ impl Tunnel {
         &self.relay_host
     }
 
+    /// The core's statistics (carriersReady, rttMs, reconnects, address, connectedSince...).
+    pub fn stats(&self) -> Value {
+        self.engine
+            .as_ref()
+            .map(|e| e.stats())
+            .unwrap_or(Value::Null)
+    }
+
+    /// The tunnel gateway's page, once the relay sent its settings.
+    pub fn stats_url(&self) -> Option<String> {
+        self.shared
+            .applied
+            .lock()
+            .unwrap()
+            .as_ref()?
+            .stats_url
+            .clone()
+    }
+
+    /// An exit VPN's resolvers answer every name while it is chosen; empty goes back to the
+    /// relay's.
+    pub fn set_dns(&self, servers: &[Ipv4Addr]) {
+        let mut cur = self.shared.dns_override.lock().unwrap();
+        if cur.as_slice() == servers {
+            return;
+        }
+        *cur = servers.to_vec();
+        let relay_dns = self
+            .shared
+            .applied
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|c| c.dns.clone())
+            .unwrap_or_default();
+        let dns = if servers.is_empty() {
+            relay_dns
+        } else {
+            servers.to_vec()
+        };
+        run_all(dns_commands(self.shared.ifindex, &dns));
+    }
+
     pub fn stop(&mut self) {
         self.stop.store(true, Ordering::SeqCst);
         if let Some(mut e) = self.engine.take() {
@@ -233,8 +363,9 @@ impl Tunnel {
         if let Some(r) = self.reader.take() {
             let _ = r.join();
         }
-        for c in down_commands(&self.shared.relays) {
-            let _ = run(&c);
+        run_all(down_commands(&self.shared.relays));
+        if !self.shared.local_subnets.is_empty() {
+            run_all(lan_down_commands(self.shared.route));
         }
         *self.shared.state.lock().unwrap() = State::Off;
     }
@@ -246,4 +377,74 @@ impl Drop for Tunnel {
             self.stop();
         }
     }
+}
+
+/// Can't Connect: the adapter takes all traffic and drops it, until a relay answers or the user
+/// chooses. The relays stay reachable (by address: names may not resolve while held).
+pub struct Hold {
+    session: Arc<wintun::Session>,
+    reader: Option<JoinHandle<()>>,
+    _adapter: Arc<wintun::Adapter>,
+    bypass: Vec<Ipv4Addr>,
+    probe: Vec<Ipv4Addr>,
+    ports: Vec<u16>,
+}
+
+impl Hold {
+    fn start(
+        wintun: &wintun::Wintun,
+        order: &[Relay],
+        route: DefaultRoute,
+        bypass: &[Ipv4Addr],
+    ) -> Result<Hold, String> {
+        let adapter = open_adapter(wintun)?;
+        let ifindex = adapter.get_adapter_index().map_err(|e| e.to_string())?;
+        let session = Arc::new(
+            adapter
+                .start_session(wintun::MAX_RING_CAPACITY)
+                .map_err(|e| e.to_string())?,
+        );
+        run_all(hold_commands(ifindex, Some(route.gateway), bypass));
+        let reader = {
+            let session = session.clone();
+            std::thread::spawn(move || while session.receive_blocking().is_ok() {})
+        };
+        let mut ports: Vec<u16> = order.iter().flat_map(|r| r.ports.clone()).collect();
+        ports.sort();
+        ports.dedup();
+        Ok(Hold {
+            session,
+            reader: Some(reader),
+            _adapter: adapter,
+            bypass: bypass.to_vec(),
+            probe: addresses(order),
+            ports,
+        })
+    }
+
+    /// The relays' addresses and ports, to try again (see [`crate::any_answers`]).
+    pub fn targets(&self) -> (Vec<Ipv4Addr>, Vec<u16>) {
+        (self.probe.clone(), self.ports.clone())
+    }
+
+    pub fn stop(&mut self) {
+        let _ = self.session.shutdown();
+        if let Some(r) = self.reader.take() {
+            let _ = r.join();
+        }
+        run_all(down_commands(&self.bypass));
+    }
+}
+
+impl Drop for Hold {
+    fn drop(&mut self) {
+        if self.reader.is_some() {
+            self.stop();
+        }
+    }
+}
+
+/// Runs the Name Resolution Policy commands for the server VPNs' domains.
+pub fn apply_dns_rules(cmds: Vec<Vec<String>>) {
+    run_all(cmds);
 }

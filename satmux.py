@@ -37,12 +37,13 @@ import ssl
 import struct
 import subprocess
 import sys
+import threading
 import time
 import urllib.parse
 import urllib.request
 import zlib
 
-__version__ = "0.8.7"
+__version__ = "0.9.0"
 
 HDR_FMT = "!BIH"
 HDR_LEN = struct.calcsize(HDR_FMT)
@@ -227,6 +228,112 @@ ADMIN_MAX_BODY = 65536
 # before 0.6 still accept the push): handed to this relay's devices, who start regions through it.
 REGIONS_LABEL = b"satmux/regions/1\n"
 ADMIN_MAX_AGE = 600
+
+
+# Pairing: a new relay installed with `--pair CODE@HOME` posts {code, name, addr, port, pin} here,
+# on the home relay's carrier port. The home relay keeps it (in memory, bounded) only when satmuxctl
+# issued that code (its pushes carry the open codes) and hands it to satmuxctl with the next push's
+# report; the user approves it on the page. The request carries no secret.
+PAIR_PATH = b"/.well-known/satmux/pair"
+PAIR_ALPHABET = "23456789ABCDEFGHJKLMNPQRSTUVWXYZ"   # no 0/O, 1/I
+PAIR_CODE_RE = re.compile(f"^[{PAIR_ALPHABET}]{{4}}$")
+PAIR_MAX_BODY = 1024
+PAIR_TTL = 900            # a request is kept this long
+PAIR_MAX = 32             # requests kept at once
+PAIR_PER_CODE = 4         # requests kept per code (from different addresses)
+PAIR_PORT = 8444
+PAIR_NAME_RE = re.compile(r"^[a-z0-9]([a-z0-9.-]{0,251}[a-z0-9])?$")
+PAIR_ADDR_RE = re.compile(r"^[A-Za-z0-9.:\[\]-]{1,262}$")
+
+
+def parse_pair_request(body: bytes) -> dict:
+    """Checks a pairing request body; returns {code, name, addr, port, pin}. ValueError when bad."""
+    doc = json.loads(body)
+    if not isinstance(doc, dict):
+        raise ValueError("not an object")
+    code = str(doc.get("code", "")).upper()
+    pin = doc.get("pin")
+    name = doc.get("name") or ""
+    addr = doc.get("addr") or ""
+    port = doc.get("port", PAIR_PORT)
+    if not PAIR_CODE_RE.match(code):
+        raise ValueError("bad code")
+    if not (isinstance(pin, str) and re.fullmatch(r"[0-9a-f]{64}", pin)):
+        raise ValueError("bad pin")
+    if not isinstance(name, str) or (name and not PAIR_NAME_RE.match(name)):
+        raise ValueError("bad name")
+    if not isinstance(addr, str) or (addr and not PAIR_ADDR_RE.match(addr)):
+        raise ValueError("bad addr")
+    if not isinstance(port, int) or isinstance(port, bool) or not 0 < port < 65536:
+        raise ValueError("bad port")
+    return {"code": code, "name": name, "addr": addr, "port": port, "pin": pin}
+
+
+def parse_pair_spec(spec: str) -> tuple:
+    """"K7XQ@vpn.example.com", "k7xq@203.0.113.7:993" or "K7XQ@[2001:db8::1]:8444" -> (code, host, port)."""
+    code, sep, hostport = spec.partition("@")
+    code = code.strip().upper()
+    if not sep or not PAIR_CODE_RE.match(code) or not hostport:
+        raise ValueError(f"--pair {spec!r}: expected CODE@HOST")
+    host, port = hostport, PAIR_PORT
+    if hostport.startswith("["):
+        host, _, rest = hostport[1:].partition("]")
+        if rest:
+            port = int(rest.lstrip(":"))
+    elif hostport.count(":") == 1:
+        host, _, p = hostport.partition(":")
+        port = int(p)
+    if not host or not 0 < port < 65536:
+        raise ValueError(f"--pair {spec!r}: expected CODE@HOST")
+    return code, host, port
+
+
+def pair_request(spec: str, pin_hex: str, name: str = "", addr: str = "", port: int = 0,
+                 home_pin: str = "", timeout: float = 10) -> bool:
+    """Posts one pairing request to the home relay. True when it was taken (204), False when not
+    (the code is not open there yet, or is unknown). With `home_pin` the home relay's certificate
+    must match it; without, the first certificate is trusted (nothing secret is sent)."""
+    code, host, hport = parse_pair_spec(spec)
+    body = json.dumps({"code": code, "name": name.lower(), "addr": addr, "port": port or PAIR_PORT,
+                       "pin": pin_hex}, separators=(",", ":")).encode()
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    ctx.check_hostname, ctx.verify_mode = False, ssl.CERT_NONE
+    ctx.minimum_version = ssl.TLSVersion.TLSv1_3
+    ctx.set_alpn_protocols(["http/1.1"])
+    with socket.create_connection((host, hport), timeout=timeout) as raw, ctx.wrap_socket(raw) as tls:
+        seen = hashlib.sha256(tls.getpeercert(binary_form=True)).hexdigest()
+        if home_pin and home_pin.lower() != seen:
+            raise ConnectionError(f"{host} presented another certificate ({seen[:12]}…)")
+        tls.sendall(f"POST {PAIR_PATH.decode()} HTTP/1.1\r\nHost: relay\r\nContent-Type: application/json\r\n"
+                    f"Content-Length: {len(body)}\r\nConnection: close\r\n\r\n".encode() + body)
+        answer = b""
+        while len(answer) < 4096:
+            chunk = tls.recv(4096)
+            if not chunk:
+                break
+            answer += chunk
+    return answer.startswith(b"HTTP/1.1 204")
+
+
+def pair_until_taken(spec: str, pin_hex: str, name: str = "", addr: str = "", port: int = 0,
+                     home_pin: str = "", wait: float = PAIR_TTL, sleep=time.sleep) -> bool:
+    """Retries a pairing request (satmuxctl may not have told the home relay about the code yet)
+    until it is taken or `wait` seconds pass: after 0, 10, 30 s, then every minute (well under
+    the home relay's ban threshold for unknown requests)."""
+    t0, n = time.monotonic(), 0
+    while True:
+        try:
+            if pair_request(spec, pin_hex, name, addr, port, home_pin):
+                log(f"[satmux] pairing request sent to {spec.partition('@')[2]}: approve it on the page")
+                return True
+        except (OSError, ValueError) as e:
+            log(f"[satmux] pairing: {e}")
+        delay = (10, 20, 30)[n] if n < 3 else 60
+        n += 1
+        if time.monotonic() - t0 + delay > wait:
+            log("[satmux] pairing code not accepted: make a new one on the page")
+            return False
+        sleep(delay)
 
 
 class AdminPushed(Exception):
@@ -1173,6 +1280,473 @@ class TunSession:
         self.empty_since = None
 
 
+# ======================== VPNs on this server ========================
+# satmuxctl sends the WireGuard / AmneziaWG profiles that run on this server with each push, signed
+# on their own (satmux/vpns/1) like the regions document. The private keys stay in memory: they go to
+# the WireGuard process over its control socket and nowhere else, and are dropped when a push no
+# longer lists the VPN. Devices choose a VPN as their exit, or turn on one that reaches only some
+# ranges, through the tunnel gateway (GET /vpn.json, POST /vpn/select). Routing: one table per device
+# address holding the routes of its choice (the kernel picks the longest prefix), reached by an
+# `ip rule from <device address>`; the existing NAT rule masquerades onto the VPN's own address.
+
+VPNS_LABEL = b"satmux/vpns/1\n"
+VPN_ID_RE = re.compile(r"^[a-z0-9]{1,16}$")
+VPN_MAX = 16
+VPN_TYPES = ("wireguard", "amneziawg")
+VPN_AWG_INTS = ("jc", "jmin", "jmax", "s1", "s2", "s3", "s4", "h1", "h2", "h3", "h4")
+VPN_RULE_PRIORITY = 5200
+VPN_TABLE_BASE = 1_000_000
+VPN_HANDSHAKE_FRESH = 180   # WireGuard re-keys every 2 minutes on a live tunnel
+
+
+def vpns_push_message(doc: dict) -> bytes:
+    """The bytes the VPN list signs: label + canonical JSON of relay, serial, vpns."""
+    body = {"relay": doc["relay"], "serial": doc["serial"], "vpns": doc["vpns"]}
+    return VPNS_LABEL + json.dumps(body, sort_keys=True, separators=(",", ":")).encode()
+
+
+def wg_key_hex(b64: str) -> str:
+    """A WireGuard key (base64 of 32 bytes) in the hex the control socket takes."""
+    import base64
+    raw = base64.b64decode(str(b64), validate=True)
+    if len(raw) != 32:
+        raise ValueError("key is not 32 bytes")
+    return raw.hex()
+
+
+def parse_vpn(v: dict) -> dict:
+    """Checks one VPN from a push and returns it normalised (ValueError when it is not usable)."""
+    if not isinstance(v, dict) or not VPN_ID_RE.match(str(v.get("id", ""))):
+        raise ValueError("bad id")
+    if v.get("type") not in VPN_TYPES:
+        raise ValueError("bad type")
+    i, p = v.get("interface"), v.get("peer")
+    if not isinstance(i, dict) or not isinstance(p, dict):
+        raise ValueError("bad fields")
+    wg_key_hex(i.get("private_key", ""))
+    wg_key_hex(p.get("public_key", ""))
+    if p.get("preshared_key"):
+        wg_key_hex(p["preshared_key"])
+    host, _, port = str(p.get("endpoint", "")).rpartition(":")
+    if not host or not port.isdigit() or not 0 < int(port) < 65536:
+        raise ValueError("bad endpoint")
+    allowed = [ipaddress.ip_network(c, strict=False) for c in p.get("allowed_ips") or []]
+    addrs = [ipaddress.ip_interface(a) for a in i.get("addresses") or []]
+    if not allowed or not any(a.version == 4 for a in addrs):
+        raise ValueError("needs allowed ranges and an IPv4 address")
+    awg = {k: int(x) for k, x in (i.get("awg") or {}).items() if k in VPN_AWG_INTS}
+    keepalive, mtu = p.get("keepalive"), i.get("mtu")
+    return {"id": v["id"], "label": str(v.get("label") or v["id"])[:40], "type": v["type"],
+            "devices": [d for d in v.get("devices") or [] if isinstance(d, str)],
+            "interface": {"private_key": i["private_key"], "addresses": [str(a) for a in addrs],
+                          "dns": [str(ipaddress.ip_address(d)) for d in i.get("dns") or []],
+                          "domains": [d.lower().strip(".") for d in i.get("domains") or [] if isinstance(d, str)],
+                          "mtu": mtu if isinstance(mtu, int) and 1280 <= mtu <= 9000 else 1420, "awg": awg},
+            "peer": {"public_key": p["public_key"], "preshared_key": p.get("preshared_key") or None,
+                     "endpoint": f"{host}:{int(port)}", "allowed_ips": [str(n) for n in allowed],
+                     "keepalive": keepalive if isinstance(keepalive, int) and 0 <= keepalive <= 65535 else 25}}
+
+
+def vpn_is_exit(v: dict) -> bool:
+    """A VPN that reaches everything (0.0.0.0/0 or ::/0) is offered as an exit; any other never is."""
+    return any(ipaddress.ip_network(c).prefixlen == 0 for c in v["peer"]["allowed_ips"])
+
+
+def vpn_cidrs(v: dict) -> list:
+    """The IPv4 ranges a VPN reaches (the relay is IPv4-only)."""
+    return [n for n in (ipaddress.ip_network(c) for c in v["peer"]["allowed_ips"]) if n.version == 4]
+
+
+def vpn_routes(vpns: dict, exit_id, on_ids) -> list:
+    """One device's routes for its choice, as [(network, vpn id)], longest prefix first. A range two
+    VPNs both reach goes to the one listed first (satmuxctl's order); vpn_overlaps names it."""
+    seen, out = set(), []
+    for vid, v in vpns.items():
+        if vid != exit_id and vid not in (on_ids or ()):
+            continue
+        for net in vpn_cidrs(v):
+            if net not in seen:
+                seen.add(net)
+                out.append((net, vid))
+    out.sort(key=lambda r: -r[0].prefixlen)   # stable: on equal prefixes the earlier VPN stays first
+    return out
+
+
+def vpn_lookup(routes: list, dst) -> str | None:
+    """The VPN a destination goes to (longest prefix match), or None for the usual way out."""
+    dst = ipaddress.ip_address(dst)
+    for net, vid in routes:
+        if dst in net:
+            return vid
+    return None
+
+
+def vpn_overlaps(vpns) -> list:
+    """Pairs of VPNs whose ranges overlap, [(id a, id b, range a, range b)]. Exits (0.0.0.0/0) are
+    left out: they overlap everything by design."""
+    items = [(v["id"], n) for v in vpns for n in (ipaddress.ip_network(c) for c in v["peer"]["allowed_ips"])
+             if n.prefixlen]
+    out = []
+    for x, (a, na) in enumerate(items):
+        for b, nb in items[x + 1:]:
+            if a != b and na.version == nb.version and na.overlaps(nb):
+                out.append((a, b, str(na), str(nb)))
+    return out
+
+
+def wg_uapi_set(v: dict, endpoint: str) -> str:
+    """The WireGuard control-socket ("UAPI") request that configures one VPN. AmneziaWG's parameters
+    go over the same socket (amneziawg-go). `endpoint` is the resolved ip:port."""
+    i, p = v["interface"], v["peer"]
+    lines = ["set=1", f"private_key={wg_key_hex(i['private_key'])}", "replace_peers=true"]
+    if v["type"] == "amneziawg":
+        lines += [f"{k}={i['awg'][k]}" for k in VPN_AWG_INTS if k in i["awg"]]
+    lines.append(f"public_key={wg_key_hex(p['public_key'])}")
+    if p.get("preshared_key"):
+        lines.append(f"preshared_key={wg_key_hex(p['preshared_key'])}")
+    lines += [f"endpoint={endpoint}", f"persistent_keepalive_interval={p['keepalive']}", "replace_allowed_ips=true"]
+    lines += [f"allowed_ip={c}" for c in p["allowed_ips"]]
+    return "\n".join(lines) + "\n\n"
+
+
+def resolve_endpoint(endpoint: str) -> str:
+    """"vpn.example.com:51820" -> "198.51.100.7:51820" (IPv4 first; the control socket wants an address)."""
+    host, _, port = endpoint.rpartition(":")
+    infos = socket.getaddrinfo(host.strip("[]"), int(port), type=socket.SOCK_DGRAM)
+    infos.sort(key=lambda a: a[0] != socket.AF_INET)
+    ip = infos[0][4][0]
+    return f"[{ip}]:{port}" if ":" in ip else f"{ip}:{port}"
+
+
+class WgGoLink:
+    """One VPN as a userspace WireGuard process (wireguard-go, or amneziawg-go for AmneziaWG) with its
+    own TUN interface: no kernel module needed. The key goes over the process's control socket only."""
+    SOCK_DIRS = ("/var/run/wireguard", "/var/run/amneziawg")
+
+    def __init__(self, v: dict, ifname: str, wg_go: str = "wireguard-go", awg_go: str = "amneziawg-go"):
+        self.v, self.ifname, self.proc = v, ifname, None
+        names = [awg_go] if v["type"] == "amneziawg" else [wg_go, awg_go]
+        self.binary = next((shutil.which(n) for n in names if shutil.which(n)), None)
+        if not self.binary:
+            raise RuntimeError(f"{os.path.basename(names[0])} is not installed")
+
+    def _sock(self) -> str | None:
+        for d in self.SOCK_DIRS:
+            path = os.path.join(d, self.ifname + ".sock")
+            if os.path.exists(path):
+                return path
+        return None
+
+    def _uapi(self, request: str, timeout: float = 3.0) -> str:
+        path = self._sock()
+        if not path:
+            raise RuntimeError("control socket missing")
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+            s.settimeout(timeout)
+            s.connect(path)
+            s.sendall(request.encode())
+            out = b""
+            while not out.endswith(b"\n\n"):
+                chunk = s.recv(65536)
+                if not chunk:
+                    break
+                out += chunk
+        return out.decode(errors="replace")
+
+    def up(self):
+        env = dict(os.environ, WG_PROCESS_FOREGROUND="1")
+        self.proc = subprocess.Popen([self.binary, "-f", self.ifname], env=env, stdin=subprocess.DEVNULL,
+                                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        deadline = time.monotonic() + 5
+        while not self._sock():
+            if self.proc.poll() is not None or time.monotonic() > deadline:
+                self.down()
+                raise RuntimeError(f"{os.path.basename(self.binary)} did not start")
+            time.sleep(0.05)
+        try:
+            answer = self._uapi(wg_uapi_set(self.v, resolve_endpoint(self.v["peer"]["endpoint"])))
+        except OSError as e:
+            self.down()
+            raise RuntimeError(f"endpoint not reached: {e}") from None
+        if "errno=0" not in answer:
+            self.down()
+            raise RuntimeError("configuration refused")
+        cmds = [["ip", "addr", "replace", a, "dev", self.ifname] for a in self.v["interface"]["addresses"]
+                if ipaddress.ip_interface(a).version == 4]
+        cmds += [["ip", "link", "set", "dev", self.ifname, "mtu", str(self.v["interface"]["mtu"]), "up"],
+                 # replies come back on this interface from anywhere: loose reverse-path check
+                 ["sysctl", "-qw", f"net.ipv4.conf.{self.ifname}.rp_filter=2"]]
+        for c in cmds:
+            r = subprocess.run(c, capture_output=True, text=True)
+            if r.returncode:
+                self.down()
+                raise RuntimeError(f"{' '.join(c[:3])} failed: {r.stderr.strip()[:120]}")
+
+    def status(self) -> dict:
+        if self.proc is None or self.proc.poll() is not None:
+            return {"state": "error", "error": "WireGuard process ended"}
+        try:
+            got = dict(line.split("=", 1) for line in self._uapi("get=1\n\n", 1.0).splitlines() if "=" in line)
+        except (OSError, RuntimeError) as e:
+            return {"state": "error", "error": str(e)}
+        hs = int(got.get("last_handshake_time_sec", "0") or 0)
+        return {"state": "up" if hs and time.time() - hs < VPN_HANDSHAKE_FRESH else "connecting",
+                "handshake": hs or None, "rx": int(got.get("rx_bytes", 0) or 0), "tx": int(got.get("tx_bytes", 0) or 0)}
+
+    def down(self):
+        if self.proc is not None and self.proc.poll() is None:
+            self.proc.terminate()   # the TUN interface goes with the process
+            try:
+                self.proc.wait(5)
+            except subprocess.TimeoutExpired:
+                self.proc.kill()
+        self.proc = None
+
+
+class TestLink:
+    """--vpn-backend test: a VPN that is "up" without any process, interface or route (for tests)."""
+
+    def __init__(self, v: dict, ifname: str, **_):
+        self.v, self.ifname, self.since = v, ifname, int(time.time())
+
+    def up(self):
+        pass
+
+    def status(self) -> dict:
+        return {"state": "up", "handshake": self.since, "rx": 0, "tx": 0}
+
+    def down(self):
+        pass
+
+
+class VpnManager:
+    """The VPNs that run on this server (in memory only), each device's choice, and the kernel routes
+    that carry it out. `make_link(vpn, ifname)` returns a link to bring up; `run(cmd)` runs an `ip`
+    command, or is None when this relay does not set up routing (loopback backend, --no-tun-setup)."""
+
+    def __init__(self, make_link, run=None, tun_net=None, unavailable: str = ""):
+        self.make_link, self.run, self.tun_net, self.unavailable = make_link, run, tun_net, unavailable
+        self.vpns = {}      # id -> VPN (with its keys), in the order satmuxctl lists them
+        self.links = {}     # id -> running link
+        self.errors = {}    # id -> why it is not running
+        self.choice = {}    # device -> {"exit": id or None, "on": [ids]}
+        self.routes = {}    # device -> vpn_routes() of its choice
+        self.applied = {}   # device address -> the routes installed for it
+        self.applied_nets = {}   # device address -> the same as [(network, vpn id)], for installed()
+        self.status_cached = {}
+        self.sync_gen = 0
+        self.lock = threading.RLock()
+
+    # --- the push
+    def configure(self, items) -> bool:
+        """Brings the running VPNs in line with a push (blocking: run it off the event loop). Returns
+        True when anything changed."""
+        want = {}
+        for raw in (items or [])[:VPN_MAX]:
+            try:
+                v = parse_vpn(raw)
+            except (ValueError, TypeError, KeyError, AttributeError) as e:
+                log(f"[satmux-server] VPN refused: {e}")
+                continue
+            want[v["id"]] = v
+        with self.lock:
+            if want == self.vpns:
+                return False
+            def conn(v):   # what the tunnel itself depends on; a new label or device list keeps it up
+                return v and (v["type"], v["interface"], v["peer"])
+            for vid in list(self.vpns):
+                if conn(want.get(vid)) != conn(self.vpns[vid]):
+                    link = self.links.pop(vid, None)
+                    if link is not None:
+                        link.down()
+                    self.errors.pop(vid, None)
+            self.vpns = want   # removed VPNs (and their keys) are dropped here
+            for vid, v in want.items():
+                if vid not in self.links and vid not in self.errors:
+                    self._start(vid, v)
+            for device in list(self.choice):
+                self._set_choice(device, self.choice[device]["exit"], self.choice[device]["on"])
+            return True
+
+    def _start(self, vid: str, v: dict):
+        if self.unavailable:
+            self.errors[vid] = self.unavailable
+            return
+        try:
+            link = self.make_link(v, "smxv" + vid[:8])
+            link.up()
+            self.links[vid] = link
+            self.errors.pop(vid, None)
+            log(f"[satmux-server] VPN {v['label']} up")
+        except Exception as e:
+            self.errors[vid] = str(e)[:200]
+            log(f"[satmux-server] VPN {v['label']} not started: {self.errors[vid]}")
+
+    def retry(self) -> bool:
+        """Starts again the VPNs that failed or whose process ended (housekeeping, every minute).
+        Returns True when one came up."""
+        if self.unavailable:
+            return False
+        with self.lock:
+            started = False
+            for vid, v in self.vpns.items():
+                link = self.links.get(vid)
+                if link is not None:
+                    if link.status().get("state") != "error":
+                        continue
+                    link.down()
+                    self.links.pop(vid)
+                self._start(vid, v)
+                started = started or vid in self.links
+            return started
+
+    def close(self):
+        with self.lock:
+            if self.run is not None:
+                for ip in list(self.applied):
+                    self._clear(ip)
+            for link in self.links.values():
+                link.down()
+            self.links, self.vpns, self.errors, self.choice, self.routes = {}, {}, {}, {}, {}
+
+    # --- devices
+    def allowed(self, device) -> list:
+        return [v for v in self.vpns.values() if device and device in v["devices"]]
+
+    def _set_choice(self, device, exit_id, on_ids):
+        mine = {v["id"]: v for v in self.allowed(device)}
+        exit_id = exit_id if exit_id in mine and vpn_is_exit(mine[exit_id]) else None
+        on_ids = [i for i in dict.fromkeys(on_ids) if i in mine and not vpn_is_exit(mine[i])]
+        if exit_id is None and not on_ids:
+            self.choice.pop(device, None)
+            self.routes.pop(device, None)
+            return
+        self.choice[device] = {"exit": exit_id, "on": on_ids}
+        self.routes[device] = vpn_routes(self.vpns, exit_id, on_ids)
+
+    def select(self, device, body: bytes) -> tuple:
+        """POST /vpn/select {"exit": id or null, "on": [ids]}; a field left out stays as it is."""
+        if not device:
+            return "403 Forbidden", {"error": "only through the tunnel"}
+        try:
+            req = json.loads(body or b"{}")
+            if not isinstance(req, dict):
+                raise ValueError
+        except ValueError:
+            return "400 Bad Request", {"error": "not JSON"}
+        with self.lock:
+            mine = {v["id"]: v for v in self.allowed(device)}
+            cur = self.choice.get(device, {"exit": None, "on": []})
+            exit_id, on_ids = req.get("exit", cur["exit"]), req.get("on", cur["on"])
+            if exit_id is not None and (exit_id not in mine or not vpn_is_exit(mine[exit_id])):
+                return "400 Bad Request", {"error": "not an exit for this device"}
+            if not isinstance(on_ids, list) or any(i not in mine or vpn_is_exit(mine[i]) for i in on_ids):
+                return "400 Bad Request", {"error": "unknown VPN"}
+            self._set_choice(device, exit_id, on_ids)
+            return "200 OK", self.device_doc(device)
+
+    def device_doc(self, device) -> dict:
+        """GET /vpn.json: the VPNs this device may use here (never a key), its choice and overlaps."""
+        with self.lock:
+            mine = self.allowed(device)
+            choice = self.choice.get(device, {"exit": None, "on": []})
+            chosen = [v for v in mine if v["id"] == choice["exit"] or v["id"] in choice["on"]]
+            return {"vpns": [{"id": v["id"], "label": v["label"], "exit": vpn_is_exit(v),
+                              "cidrs": v["peer"]["allowed_ips"], "dns": v["interface"]["dns"],
+                              "domains": v["interface"]["domains"],
+                              "state": (self.status_cached.get(v["id"]) or {}).get(
+                                  "state", "error" if v["id"] in self.errors else "connecting")} for v in mine],
+                    "exit": choice["exit"], "on": choice["on"],
+                    "overlaps": [{"a": a, "b": b, "cidr_a": x, "cidr_b": y} for a, b, x, y in vpn_overlaps(chosen)]}
+
+    def lookup(self, device, dst) -> str | None:
+        """Where a destination goes for a device by its current choice."""
+        routes = self.routes.get(device)
+        return vpn_lookup(routes, dst) if routes else None
+
+    def installed(self, ip: str, dst) -> str | None:
+        """The same by the routes installed in the kernel for this device address (no lock: called per
+        packet). Only these may widen the egress policy, so nothing private leaks out the usual way
+        before the routes are in place."""
+        routes = self.applied_nets.get(ip)
+        return vpn_lookup(routes, dst) if routes else None
+
+    def report(self) -> dict:
+        """The push report's "vpns": the last status per VPN (no blocking)."""
+        out = {}
+        for vid in list(self.vpns):
+            st = self.status_cached.get(vid)
+            if vid in self.errors:
+                st = {"state": "error", "error": self.errors[vid]}
+            out[vid] = st or {"state": "connecting", "handshake_age": None}
+        return out
+
+    # --- status, for the push report
+    def status(self) -> dict:
+        """id -> {state: up | connecting | error, handshake_age, rx, tx, error} (blocking)."""
+        with self.lock:
+            out, now = {}, time.time()
+            for vid in self.vpns:
+                link = self.links.get(vid)
+                if link is None:
+                    out[vid] = {"state": "error", "error": self.errors.get(vid, "not running")}
+                    continue
+                s = dict(link.status())
+                hs = s.pop("handshake", None)
+                s["handshake_age"] = max(0, int(now - hs)) if hs else None
+                out[vid] = s
+            self.status_cached = out
+            return out
+
+    # --- kernel routes, per device address
+    def table(self, ip: str) -> int:
+        return VPN_TABLE_BASE + int(ipaddress.ip_address(ip)) - int(self.tun_net.network_address)
+
+    def sync_sessions(self, sessions: dict, gen: int):
+        """Installs each device address's routes (sessions: address -> device). Blocking; a snapshot
+        older than one already applied is skipped."""
+        if self.run is None:
+            return
+        with self.lock:
+            if gen < self.sync_gen:
+                return
+            self.sync_gen = gen
+            want = {ip: tuple((str(n), vid) for n, vid in self.routes.get(dev, [])) for ip, dev in sessions.items()}
+            want = {ip: r for ip, r in want.items() if r}
+            for ip in list(self.applied):
+                if ip not in want:
+                    self._clear(ip)
+            for ip, routes in want.items():
+                if self.applied.get(ip) != routes:
+                    self._install(ip, routes)
+
+    def _install(self, ip: str, routes):
+        t = str(self.table(ip))
+        self.run(["ip", "route", "flush", "table", t])
+        for net, vid in routes:
+            link = self.links.get(vid)
+            # A VPN that is not running drops its traffic rather than letting it out the usual way.
+            self.run(["ip", "route", "replace", net, "dev", link.ifname, "table", t] if link
+                     else ["ip", "route", "replace", "blackhole", net, "table", t])
+        self.run(["ip", "route", "replace", "throw", str(self.tun_net), "table", t])
+        self.run(["ip", "rule", "del", "from", f"{ip}/32", "lookup", t])
+        self.run(["ip", "rule", "add", "from", f"{ip}/32", "lookup", t, "priority", str(VPN_RULE_PRIORITY)])
+        # a blackholed VPN is installed again once it runs
+        self.applied[ip] = routes if all(vid in self.links for _, vid in routes) else ("pending",)
+        self.applied_nets[ip] = [(ipaddress.ip_network(n), vid) for n, vid in routes]
+
+    def _clear(self, ip: str):
+        t = str(self.table(ip))
+        self.run(["ip", "rule", "del", "from", f"{ip}/32", "lookup", t])
+        self.run(["ip", "route", "flush", "table", t])
+        self.applied.pop(ip, None)
+        self.applied_nets.pop(ip, None)
+
+
+def run_quiet(cmd) -> int:
+    return subprocess.run(cmd, capture_output=True).returncode
+
+
 # ======================== SERVER ========================
 
 class Server:
@@ -1183,6 +1757,11 @@ class Server:
         self.admin_nets = []
         self.regions_doc = None    # from satmuxctl (signed), for devices
         self.region_wants = []     # device wishes (start a region, choose regions) for satmuxctl
+        self.pair_codes = set()    # pairing codes satmuxctl has open (from its last push)
+        self.pair_codes_at = 0.0
+        self.pair_pending = {}     # (code, address) -> pairing request, for satmuxctl
+        self.pair_bucket = TokenBucket(1.0, 10.0)
+        self.key_seen = {}         # key name -> when a carrier with that key was last open (epoch s)
         self.admin_serial = 0
         self.admin_serial_path = ""
         if getattr(args, "admin_pubkey", ""):
@@ -1220,6 +1799,10 @@ class Server:
         self.tun_gw = next(self.tun_net.hosts())
         self.tun_free = [ip for ip in self.tun_net.hosts() if ip != self.tun_gw]
         self.tun_free.reverse()
+        self.vpns = VpnManager(self.make_vpn_link, None, self.tun_net,
+                               "" if getattr(args, "tun", False) else "packet mode is off on this server")
+        self.vpn_gen = 0
+        self.vpn_lock = None
         stats_path = args.stats_file or (os.path.join(args.state_dir, "stats.json") if args.state_dir else "")
         self.stats = StatsRecorder(stats_path)
         self.places = Places(self.stats.extra, args.geoip_url, args.geoip_private, args.ground_probe)
@@ -1248,6 +1831,12 @@ class Server:
                 stats_ports = (a.health_port,) if a.health_port and a.stats_on_tunnel else ()
                 self.tun_backend = LinuxTunBackend(self.tun_deliver, a.tun_name, self.tun_gw, self.tun_net,
                                                    a.tun_mtu, a.tun_setup, stats_ports)
+        self.vpn_lock = asyncio.Lock()
+        if a.tun and getattr(a, "vpn_backend", "wg") == "wg":
+            if isinstance(self.tun_backend, LinuxTunBackend) and a.tun_setup:
+                self.vpns.run = run_quiet
+            else:
+                self.vpns.unavailable = "VPNs need the TUN device with --tun-setup"
         if self.tls_after_admit:
             # Rate limits and the unauthenticated-connection cap apply before any TLS work.
             srv = await asyncio.start_server(self.handle_v4, a.host, a.port)
@@ -1312,6 +1901,25 @@ class Server:
             return None
         return s.key[0] if s is not None and isinstance(s.key, tuple) else None
 
+    def make_vpn_link(self, v: dict, ifname: str):
+        if getattr(self.args, "vpn_backend", "wg") == "test":
+            return TestLink(v, ifname)
+        return WgGoLink(v, ifname, self.args.vpn_wireguard_go, self.args.vpn_amneziawg_go)
+
+    async def vpn_configure(self, items):
+        async with self.vpn_lock:   # pushes apply in the order they came
+            if await asyncio.to_thread(self.vpns.configure, items):
+                await asyncio.to_thread(self.vpns.status)
+                self.vpn_sync()
+
+    def vpn_sync(self):
+        """Installs the routes for every device address in the background (a snapshot taken now)."""
+        if self.vpns.run is None:
+            return
+        self.vpn_gen += 1
+        sessions = {str(s.ip): s.key[0] for s in self.tun_sessions.values() if isinstance(s.key, tuple)}
+        asyncio.get_running_loop().run_in_executor(None, self.vpns.sync_sessions, sessions, self.vpn_gen)
+
     def regions_for(self, device: str | None) -> dict:
         """What one device sees: its own list (up to 10) with state and pins, the recommended ones, and
         every region it can choose from."""
@@ -1370,6 +1978,19 @@ class Server:
                 body = await asyncio.wait_for(reader.readexactly(length), timeout=5) if length else b""
                 code, answer = self.region_wish(self.tunnel_device(writer), path, body)
                 body, ctype = json.dumps(answer).encode(), "application/json"
+            elif path == "/vpn.json" or (method == "POST" and path == "/vpn/select"):
+                body = await asyncio.wait_for(reader.readexactly(length), timeout=5) if length and method == "POST" else b""
+                device = self.tunnel_device(writer)
+                if not device:
+                    code, answer = "403 Forbidden", {"error": "only through the tunnel"}
+                elif method == "POST":
+                    code, answer = await asyncio.to_thread(self.vpns.select, device, body)
+                    if code.startswith("200"):
+                        self.vpn_sync()
+                else:
+                    answer = await asyncio.to_thread(self.vpns.device_doc, device)
+                body = json.dumps(answer, separators=(",", ":")).encode()
+                ctype, extra = "application/json", "Cache-Control: no-store\r\n"
             elif path == "/regions.json":
                 body = json.dumps(self.regions_for(self.tunnel_device(writer)), separators=(",", ":")).encode()
                 ctype, extra = "application/json", "Cache-Control: no-store\r\n"
@@ -1424,10 +2045,16 @@ class Server:
 
     async def housekeeping(self):
         await asyncio.to_thread(self.tune_routes)
-        last_routes = time.monotonic()
+        last_routes = last_vpn_retry = time.monotonic()
         while not self.stopping:
             await asyncio.sleep(min(5.0, max(0.2, self.args.idle_timeout / 3)))
             now = time.monotonic()
+            if self.vpns.vpns and not self.vpn_lock.locked():
+                if now - last_vpn_retry > 60:
+                    last_vpn_retry = now
+                    if await asyncio.to_thread(self.vpns.retry):
+                        self.vpn_sync()
+                await asyncio.to_thread(self.vpns.status)
             if now - last_routes > 600:
                 last_routes = now
                 await asyncio.to_thread(self.tune_routes)
@@ -1472,6 +2099,7 @@ class Server:
             s.close()
         await asyncio.gather(*(self.goaway(c, "server shutting down") for c in list(self.carriers.values())),
                              return_exceptions=True)
+        await asyncio.to_thread(self.vpns.close)
         if self.tun_backend:
             self.tun_backend.close()
         self.stats.save()
@@ -1628,6 +2256,11 @@ class Server:
                     if not chunk:
                         break
                     data += chunk
+            if self.admin_nets and data.startswith(b"POST " + PAIR_PATH + b" "):
+                if await self.pair_post(reader, writer, data):
+                    writer.write(b"HTTP/1.1 204 No Content\r\nServer: nginx\r\nConnection: close\r\n\r\n")
+                    await asyncio.wait_for(writer.drain(), timeout=5)
+                    return True
             if self.admin_peer(writer) and data.startswith(b"POST " + ADMIN_PATH + b" "):
                 if await self.keyring_push(reader, data):
                     if b"\r\naccept: application/json" in data.split(b"\r\n\r\n", 1)[0].lower():
@@ -1659,7 +2292,68 @@ class Server:
         relay = places["relay"] or {}
         wants, self.region_wants = self.region_wants, []
         return {"relay": {k: relay.get(k) for k in ("city", "country", "loc")}, "exits": exits,
-                "health": self.health_report(tun), "wants": wants}
+                "health": self.health_report(tun), "wants": wants, "devices": self.device_report(),
+                "pairing": self.pair_report(), "vpns": self.vpns.report()}
+
+    def device_report(self) -> dict:
+        """Per device (keyring name): connected now, when last seen (epoch s), carriers open."""
+        now = int(time.time())
+        out = {}
+        for name, _ in self.keyring.active():
+            n = self.per_key_carriers.get(name, 0)
+            seen = now if n else self.key_seen.get(name)
+            out[name] = {"connected": n > 0, "last_seen": int(seen) if seen else None, "carriers": n}
+        return out
+
+    def pair_open(self) -> set:
+        """The codes satmuxctl has open; none when it has not pushed for a while."""
+        return self.pair_codes if time.time() - self.pair_codes_at <= ADMIN_MAX_AGE else set()
+
+    def pair_report(self) -> list:
+        now, open_codes = time.time(), self.pair_open()
+        self.pair_pending = {k: r for k, r in self.pair_pending.items()
+                             if r["code"] in open_codes and now - r["t"] <= PAIR_TTL}
+        return sorted(self.pair_pending.values(), key=lambda r: r["t"])
+
+    async def pair_post(self, reader, writer, head: bytes) -> bool:
+        """A pairing request from a new relay (anyone may send one). Kept when satmuxctl issued its
+        code; anything else is dropped without a word (the decoy answers)."""
+        try:
+            if not self.pair_bucket.take():
+                raise ValueError("rate")
+            hdr, _, body = head.partition(b"\r\n\r\n")
+            length = 0
+            for line in hdr.split(b"\r\n")[1:]:
+                k, _, v = line.partition(b":")
+                if k.strip().lower() == b"content-length":
+                    length = int(v.strip())
+            if not 0 < length <= PAIR_MAX_BODY:
+                raise ValueError("bad length")
+            while len(body) < length:
+                chunk = await asyncio.wait_for(reader.read(length - len(body)), timeout=5)
+                if not chunk:
+                    raise ValueError("short body")
+                body += chunk
+            req = parse_pair_request(body[:length])
+            if req["code"] not in self.pair_open():
+                raise ValueError("unknown code")
+            seen = self.peer_ip(writer)
+            if seen.startswith("::ffff:"):
+                seen = seen[7:]
+            self.pair_report()   # drops expired ones
+            same = sorted((r for r in self.pair_pending.values()
+                           if r["code"] == req["code"] and r["seen"] != seen), key=lambda r: r["t"])
+            for r in same[:max(0, len(same) - PAIR_PER_CODE + 1)]:
+                self.pair_pending.pop((r["code"], r["seen"]), None)
+            self.pair_pending[(req["code"], seen)] = dict(req, seen=seen, t=int(time.time()))
+            while len(self.pair_pending) > PAIR_MAX:
+                self.pair_pending.pop(min(self.pair_pending, key=lambda k: self.pair_pending[k]["t"]))
+            self.metrics.inc("pairing_requests")
+            log(f"[satmux-server] pairing request from {seen} for {req['name'] or 'a new server'}")
+            return True
+        except Exception:
+            self.metrics.inc("pairing_requests_dropped")
+            return False
 
     HEALTH_COUNTERS = ("handshakes_ok", "handshakes_failed", "handshakes_aborted", "carriers_idle_closed",
                        "carriers_refused_limit", "protocol_errors", "bans", "streams_opened", "streams_denied_policy",
@@ -1719,12 +2413,23 @@ class Server:
                 raise ValueError("bad signature")
             if not Keyring.parse(doc["keyring"]):
                 raise ValueError("empty keyring")
+            codes = doc.get("pair_codes")
+            if isinstance(codes, list):   # satmuxctl from 0.9: its open pairing codes (it alone issues them)
+                self.pair_codes = {c for c in codes[:64] if isinstance(c, str) and PAIR_CODE_RE.match(c)}
+                self.pair_codes_at = time.time()
             if isinstance(doc.get("regions"), dict) and isinstance(doc.get("regions_sig"), str):
                 if await asyncio.to_thread(ed25519_verify, self.args.admin_pubkey, regions_push_message(doc),
                                            bytes.fromhex(doc["regions_sig"])):
                     self.regions_doc = doc["regions"]
                 else:
                     log("[satmux-server] regions document refused: bad signature")
+            vpns = None
+            if isinstance(doc.get("vpns"), list) and isinstance(doc.get("vpns_sig"), str):
+                if await asyncio.to_thread(ed25519_verify, self.args.admin_pubkey, vpns_push_message(doc),
+                                           bytes.fromhex(doc["vpns_sig"])):
+                    vpns = doc["vpns"]   # kept in memory only (VpnManager); never written below
+                else:
+                    log("[satmux-server] VPN list refused: bad signature")
             try:
                 with open(self.args.keyring, encoding="utf-8") as f:
                     unchanged = f.read() == doc["keyring"]
@@ -1739,6 +2444,8 @@ class Server:
             with open(self.admin_serial_path, "w", encoding="ascii") as f:
                 f.write(str(self.admin_serial))
             self.metrics.inc("keyring_pushes")
+            if vpns is not None:
+                asyncio.ensure_future(self.vpn_configure(vpns))
             if not unchanged:   # pushes come every few seconds; only a new keyring is news
                 log(f"[satmux-server] keyring push {doc['serial']} applied")
                 self.reload_keys()
@@ -1818,6 +2525,7 @@ class Server:
             await cc.close_all()
             self.carriers.pop(cc.cid, None)
             self.per_key_carriers[cc.key_name] = max(0, self.per_key_carriers.get(cc.key_name, 1) - 1)
+            self.key_seen[cc.key_name] = time.time()
             s = cc.tun_session
             if s:
                 s.carriers.pop(cc.cid, None)
@@ -2173,6 +2881,8 @@ class Server:
             self.tun_sessions[cc.session_key] = s
             self.tun_by_ip[s.ip.packed] = s
             self.metrics.inc("tun_sessions_created")
+            if isinstance(cc.session_key, tuple) and cc.session_key[0] in self.vpns.choice:
+                self.vpn_sync()
             if self.args.verbose:
                 log(f"[satmux-server] packet session {s.ip} for key={cc.key_name}")
         s.carriers[cc.cid] = cc
@@ -2214,7 +2924,7 @@ class Server:
             if not self.gateway_allowed(pkt, _ihl, _proto):
                 self.metrics.inc("tun_drops_gateway")
                 return
-        elif not self.policy.ip_allowed(dst_ip):
+        elif not self.policy.ip_allowed(dst_ip) and not (self.vpns.applied_nets and self.vpns.installed(str(s.ip), dst_ip)):
             self.metrics.inc("tun_drops_policy")
             return
         self.metrics.inc("tun_packets_up")
@@ -2259,6 +2969,8 @@ class Server:
         self.tun_by_ip.pop(s.ip.packed, None)
         self.tun_free.append(s.ip)
         self.metrics.inc("tun_sessions_expired")
+        if str(s.ip) in self.vpns.applied:
+            self.vpn_sync()
 
 
 async def run_server(args):
@@ -2268,8 +2980,12 @@ async def run_server(args):
         if not args.state_dir:
             sys.exit("TLS needs --cert and --key (or --state-dir to generate them): see `satmux.py keygen`")
         args.cert, args.key = ensure_cert(args.state_dir)
+    if args.pair:
+        parse_pair_spec(args.pair)   # ValueError: refused before anything starts
     server = Server(args, keyring)
     await server.start()
+    if args.pair:
+        start_pairing(args, server.cert_hash)
     loop = asyncio.get_running_loop()
     stop = asyncio.Event()
     for sig in (signal.SIGTERM, signal.SIGINT):
@@ -3678,6 +4394,11 @@ def build_parser():
     s.add_argument("--admin-from", action="append", default=[], metavar="CIDR",
                    help="networks a keyring push may come from (repeatable; required with --admin-pubkey)")
     s.add_argument("--relay-name", default="", help="this relay's name (keyring pushes must name it)")
+    s.add_argument("--pair", default="", metavar="CODE@HOST",
+                   help="on start, ask the home relay at HOST to add this relay (code from satmuxctl's page)")
+    s.add_argument("--pair-pin", default="", help="the home relay's certificate pin (else its first certificate is trusted)")
+    s.add_argument("--pair-addr", default="", metavar="HOST[:PORT]",
+                   help="the address satmuxctl should reach this relay on (default: the address the home relay sees, --port)")
     s.add_argument("--psk-hex", default="", help="single PSK (env SATMUX_PSK); named 'default'")
     s.add_argument("--keyring", default=os.environ.get("SATMUX_KEYRING", ""), help="file of '<name> <hex> [expires=]'")
     s.add_argument("--cert", default=os.environ.get("SATMUX_CERT", ""))
@@ -3715,6 +4436,10 @@ def build_parser():
                    help="configure address, forwarding and NAT for the TUN device")
     s.add_argument("--tun-queue-bytes", type=int, default=262144, help="drop packets when a carrier queues more")
     s.add_argument("--tun-session-linger", type=float, default=180.0, help="keep a packet session's address after its last carrier")
+    s.add_argument("--vpn-backend", choices=["wg", "test"], default="wg",
+                   help="VPNs from satmuxctl: wg = wireguard-go / amneziawg-go processes; test = pretend (tests)")
+    s.add_argument("--vpn-wireguard-go", default="wireguard-go", help="the wireguard-go binary")
+    s.add_argument("--vpn-amneziawg-go", default="amneziawg-go", help="the amneziawg-go binary (AmneziaWG VPNs)")
     s.add_argument("--stats-file", default="", help="where the stats page keeps its history (default <state-dir>/stats.json)")
     s.add_argument("--rtt-probe-interval", type=float, default=30.0, help="relay-side RTT probes per carrier (0: off)")
     s.add_argument("--initcwnd", type=int, default=64,
@@ -3782,7 +4507,42 @@ def build_parser():
 
     p = sub.add_parser("pin", help="print the certificate pin of a relay cert.pem")
     p.add_argument("cert")
+
+    pa = sub.add_parser("pair", help="ask the home relay to add this relay (once; approve it on satmuxctl's page)")
+    pa.add_argument("spec", metavar="CODE@HOST[:PORT]")
+    pa.add_argument("--cert", required=True, help="this relay's cert.pem (its pin goes in the request)")
+    pa.add_argument("--relay-name", default="", help="this relay's name, as on the page")
+    pa.add_argument("--addr", default="", metavar="HOST[:PORT]", help="where satmuxctl reaches this relay")
+    pa.add_argument("--port", type=int, default=PAIR_PORT, help="port when --addr names none")
+    pa.add_argument("--home-pin", default="", help="the home relay's certificate pin")
+    pa.add_argument("--wait", type=float, default=PAIR_TTL, help="keep trying this many seconds")
     return ap
+
+
+def split_pair_addr(addr: str, port: int) -> tuple:
+    """"203.0.113.7:993" -> ("203.0.113.7", 993); "relay.example.com" -> (it, port)."""
+    if addr.startswith("["):
+        host, _, rest = addr[1:].partition("]")
+        return host, int(rest[1:]) if rest.startswith(":") else port
+    if addr.count(":") == 1:
+        host, _, p = addr.partition(":")
+        return host, int(p)
+    return addr, port
+
+
+def start_pairing(args, cert_pin: bytes):
+    """--pair: in the background, so the relay serves while the request waits for satmuxctl."""
+    import threading
+    host, port = split_pair_addr(args.pair_addr, args.port)
+    threading.Thread(target=pair_until_taken, daemon=True,
+                     args=(args.pair, cert_pin.hex(), args.relay_name, host, port, args.pair_pin)).start()
+
+
+def cmd_pair(args):
+    host, port = split_pair_addr(args.addr, args.port)
+    ok = pair_until_taken(args.spec, cert_pin_from_pem(args.cert).hex(), args.relay_name, host, port,
+                          args.home_pin, wait=args.wait)
+    sys.exit(0 if ok else 1)
 
 
 def main(argv=None):
@@ -3806,6 +4566,8 @@ def main(argv=None):
         cmd_region_bundle(args)
     elif args.mode == "pin":
         cmd_pin(args)
+    elif args.mode == "pair":
+        cmd_pair(args)
 
 
 if __name__ == "__main__":

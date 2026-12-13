@@ -26,32 +26,87 @@ The zip holds:
 ## Install
 
 Unzip anywhere (for example `C:\Program Files\Satmux`), keep the files together, and open
-`satmux.exe`; Windows asks for administrator rights. The tray menu:
+`satmux.exe`; Windows asks for administrator rights.
 
-- **Not Connected / Connecting… / Connected**, and the relay
+## The tray menu
+
+The same design as the iPhone and Mac apps, in a menu (`src/menu.rs` builds it each time it opens):
+
+- **Connected · Automatic · Singapore (Satmux)**: the status and the exit (also the icon's tooltip)
 - **Connect** / **Disconnect**
-- **Paste Link**: a `satmux://` link from the clipboard (kept in `%APPDATA%\Satmux\link`)
+- **Exit ▸** Automatic (and what it picks); **Satmux**: the regions (`relay=`), fastest first, with
+  their latency and the fastest marked; **Your Servers**: Home and your other servers (`srv=`);
+  **Your VPNs**: VPNs that carry everything
+- **VPNs ▸** each VPN with a check: server VPNs (`vpn=`) with their state (On, Off, Connected,
+  Connecting…, Not Reachable, Unavailable); **Add VPN…** opens a `.conf` file
+- **Allow Local Network Access** (off by default)
+- **Paste Link**: a `satmux://` link from the clipboard
+- **Diagnostics…**: the state, the relays and their latency, recent events, in Notepad
 - **Quit Satmux**
+
+Automatic is the fastest relay; one of your own servers wins when it is within 20 ms of the fastest
+region (a region that is off counts a minute to start). Latency is a TCP connect, measured every
+minute; while connected the relays' addresses stay outside the tunnel, so it stays direct.
+
+Kept in `%APPDATA%\Satmux`: `link`, `settings.json` (exit, Allow Local Network Access, server VPNs
+turned off, VPNs added) and `vpns\<id>.conf.dpapi` (each added VPN's config, encrypted for the
+Windows user with DPAPI).
+
+### Server VPNs
+
+As in the other apps (docs/PROTOCOL.md 3.5): through the gateway of the server the tunnel runs
+through (`stats_url`, port 8445), `GET /vpn.json` every 30 s and `POST /vpn/select`
+`{"exit": id or null, "on": [ids]}` on every new session (another relay, address or reconnect). 404
+means the server doesn't run VPNs: they show as Unavailable. Choosing a server VPN as the exit
+connects through that server. A chosen VPN's `domains` go to its `dns` through Windows' Name
+Resolution Policy (rules with the comment `Satmux`, removed on Disconnect); with a VPN as the exit,
+its `dns` becomes the adapter's DNS.
+
+### Can't Connect
+
+When no relay answers on any of its ports, the app asks Windows' own check
+(`www.msftconnecttest.com/connecttest.txt`). A login page: "Sign in to this network first." Nothing:
+"No internet connection." The internet works: this network blocks Satmux. The adapter then takes all
+traffic and drops it, a notification says "Can't connect on this network." and a dialog asks:
+
+- **Use <VPN>** (each VPN on this PC that carries everything; none until they run on Windows)
+- **Try Again**
+- **Use Without Satmux** ("Traffic won't be protected.")
+
+The relays are tried again every 20 s; when one answers, the dialog closes and Satmux connects.
+
+### VPNs on this PC
+
+Not available yet. Add VPN… reads a WireGuard or AmneziaWG `.conf` (name from the file name,
+Reaches from AllowedIPs, carries everything for `0.0.0.0/0`) and keeps it, but it can't be turned
+on: the menu shows it greyed with "Not Available". Running them needs wireguard-nt (WireGuard) and
+amneziawg-go (AmneziaWG) next to Wintun; `menu::DEVICE_VPNS_SUPPORTED` turns the UI on.
 
 ## How it routes
 
 When the relay sends the tunnel settings:
 
 - the adapter gets the address, MTU and DNS servers from the relay
-- the relay's IPv4 addresses get a host route through the original default gateway, so the
+- every relay's IPv4 addresses get a host route through the original default gateway, so the
   carriers never loop into the adapter (Windows has no per-app exclusion like Android's)
 - `0.0.0.0/1` and `128.0.0.0/1` go to the adapter: more specific than the default route, less
-  specific than the local network's own subnets, which stay direct
+  specific than the local network's own subnets
+- Allow Local Network Access off: each local subnet goes to the adapter as two halves (more specific
+  than its on-link route); the gateway keeps an on-link host route so the relays stay reachable. On:
+  the local subnets stay direct
 - IPv6 (`::/1`, `8000::/1`) goes to the adapter too so it cannot leak; the relay is IPv4 only and
   the core answers IPv6 connects with a reset
 
-Disconnect removes the relay routes; the adapter's own routes leave with the adapter session.
+Disconnect removes the relay and gateway routes; the adapter's own routes leave with the adapter.
 
 ## State
 
-Milestone 1, cross-built and unit-tested on Linux. **It has not run on Windows yet**: the first run
-needs a Windows 10/11 PC or VM (x64).
+Cross-built and unit-tested on Linux (`cargo test -p satmux-windows`: the menu, exits, server VPNs,
+routes, settings, HTTP). **It has not run on Windows yet**: the first run needs a Windows 10/11 PC
+or VM (x64). To check there first: the tray icon and menu (radio and check marks, right-aligned
+latency), the notification, the Can't Connect dialog, Add VPN…, Allow Local Network Access off
+(the on-link gateway route), and the Name Resolution Policy rules.
 
-Not yet: code signing (planned: Azure Trusted Signing, so SmartScreen stays quiet), an installer,
-start at login, the app's real icon, reconnect after sleep or a network change, the Accelerate and
-Location settings, and ARM64.
+Not yet: VPNs on this PC, code signing (planned: Azure Trusted Signing, so SmartScreen stays
+quiet), an installer, start at login, the app's real icon, reconnect after sleep or a network
+change, and ARM64.

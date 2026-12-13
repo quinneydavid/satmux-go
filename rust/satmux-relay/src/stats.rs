@@ -28,6 +28,8 @@ pub struct Metrics {
     pub handshakes_v5: AtomicU64,
     pub keyring_pushes: AtomicU64,
     pub keyring_pushes_refused: AtomicU64,
+    pub pairing_requests: AtomicU64,
+    pub pairing_requests_dropped: AtomicU64,
     pub protocol_errors: AtomicU64,
     pub stream_bytes_down: AtomicU64,
     pub stream_bytes_up: AtomicU64,
@@ -67,6 +69,8 @@ impl Metrics {
             "handshakes_v5" => &self.handshakes_v5,
             "keyring_pushes" => &self.keyring_pushes,
             "keyring_pushes_refused" => &self.keyring_pushes_refused,
+            "pairing_requests" => &self.pairing_requests,
+            "pairing_requests_dropped" => &self.pairing_requests_dropped,
             "protocol_errors" => &self.protocol_errors,
             "stream_bytes_down" => &self.stream_bytes_down,
             "stream_bytes_up" => &self.stream_bytes_up,
@@ -101,7 +105,7 @@ impl Metrics {
     }
 
     pub fn render(&self, gauges: &[(&'static str, u64)], started: Instant) -> String {
-        let all_counters: [(&str, &AtomicU64); 34] = [
+        let all_counters: [(&str, &AtomicU64); 36] = [
             ("bans", &self.bans),
             ("bytes_rx", &self.bytes_rx),
             ("carriers_idle_closed", &self.carriers_idle_closed),
@@ -118,6 +122,8 @@ impl Metrics {
             ("handshakes_v5", &self.handshakes_v5),
             ("keyring_pushes", &self.keyring_pushes),
             ("keyring_pushes_refused", &self.keyring_pushes_refused),
+            ("pairing_requests", &self.pairing_requests),
+            ("pairing_requests_dropped", &self.pairing_requests_dropped),
             ("protocol_errors", &self.protocol_errors),
             ("stream_bytes_down", &self.stream_bytes_down),
             ("stream_bytes_up", &self.stream_bytes_up),
