@@ -75,6 +75,12 @@ cmd_install() {
   if ! command -v wireguard-go >/dev/null && ! command -v amneziawg-go >/dev/null; then
     DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=900 install -y -qq wireguard-go >/dev/null 2>&1 || true
   fi
+  # OpenVPN for .ovpn profiles added on the page (Runs On this server); optional. Only the openvpn
+  # program: its own service stays off.
+  if ! command -v openvpn >/dev/null; then
+    DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=900 install -y -qq --no-install-recommends openvpn >/dev/null 2>&1 || true
+    systemctl disable --now openvpn.service >/dev/null 2>&1 || true
+  fi
   install -d -m 0755 /opt/satmux
   install -m 0755 "$ROOT/satmux.py" /opt/satmux/satmux.py
   install -m 0644 "$ROOT/VERSION" /opt/satmux/VERSION

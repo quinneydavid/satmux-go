@@ -268,8 +268,8 @@ from the ground, never by the cabin's intercepting resolver.
 
 ### 3.5 VPNs on your servers
 
-A VPN is a WireGuard or AmneziaWG client profile imported on the satmuxctl page, set to run on one of
-your servers (never on a region). That server connects to the VPN and forwards the packets of the
+A VPN is a WireGuard, AmneziaWG or OpenVPN client profile imported on the satmuxctl page, set to run
+on one of your servers (never on a region). That server connects to the VPN and forwards the packets of the
 devices that chose it. Devices keep their usual tunnel to the server; nothing changes on the carriers.
 
 **From satmuxctl to the server.** Each push carries `vpns`, the list of VPNs that run on that server
@@ -295,15 +295,39 @@ one with a bad `vpns_sig` keeps the keyring and ignores the list. Each entry:
 `type` is `wireguard` or `amneziawg` (then `awg` holds the AmneziaWG 1.x parameters). `mtu`,
 `preshared_key` and `awg` may be missing. `devices` are keyring names: only they may use the VPN. The
 server keeps the list in memory only and forgets a VPN (and its key) when a push no longer lists it.
+
+An OpenVPN entry (`type` `openvpn`) carries the client config instead of keys:
+
+```json
+{"id": "9c41d07b", "label": "Lab", "type": "openvpn", "devices": ["phone"],
+ "interface": {"dns": ["198.51.100.1"], "domains": ["corp.example.com"]},
+ "peer": {"endpoint": "vpn.example.com:1194", "proto": "udp", "allowed_ips": ["198.51.100.0/24"]},
+ "openvpn": {"config": "client\nremote vpn.example.com 1194\n...\n<ca>\n...\n</ca>\n",
+             "username": "alice", "password": "<password>"}}
+```
+
+`config` holds only options from a fixed list (`OVPN_OPTIONS` in satmux.py, satmuxctl.py and the Rust
+relay), certificates and keys inline (`<ca>`, `<cert>`, `<key>`, `<tls-auth>`, `<tls-crypt>`,
+`<tls-crypt-v2>`, `<extra-certs>`, `<pkcs12>`), `auth-user-pass` without a file, TUN only, at most
+32 KiB. A relay refuses an entry with any other option (scripts, plugins, files, `dev`, `management`).
+`username` and `password` are there when the profile needs them. `allowed_ips` holds the profile's
+`route` lines (and `0.0.0.0/0` for `redirect-gateway`) and may be empty: the server pushes the rest
+when the VPN connects.
+
 The push report gains `vpns`, per id:
 
 ```json
 {"3f9a1c2e": {"state": "up", "handshake_age": 42, "rx": 18234, "tx": 9120},
+ "9c41d07b": {"state": "up", "handshake_age": 3600, "rx": 5120, "tx": 4096,
+              "routes": ["203.0.113.0/25", "0.0.0.0/0"], "dns": ["203.0.113.1"], "domains": []},
  "77b0d4aa": {"state": "error", "error": "amneziawg-go is not installed"}}
 ```
 
-`state` is `up` (handshake in the last 180 s), `connecting` or `error`. A report without `vpns` comes
-from a relay that does not run VPNs (an older one).
+`state` is `up` (handshake in the last 180 s; OpenVPN: connected), `connecting` or `error`. For
+OpenVPN, `handshake_age` counts from when it connected, and `routes`, `dns` and `domains` are what the
+OpenVPN server pushed (`0.0.0.0/0` for `redirect-gateway`; `net_gateway` routes left out). They add
+to the VPN's `cidrs`, `dns` and `domains` everywhere: in `/vpn.json`, on the page, and in the `vpn=`
+link parameter. A report without `vpns` comes from a relay that does not run VPNs (an older one).
 
 **Device side: the tunnel gateway.** Through the tunnel, on the gateway's stats port (`stats_url`,
 port 8445), the device is known by its tunnel address:

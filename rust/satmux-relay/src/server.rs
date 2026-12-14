@@ -257,14 +257,17 @@ impl Relay {
             } else {
                 ""
             };
-            let (test, wg, awg) = (
+            let (test, wg, awg, ovpn) = (
                 args.vpn_backend == "test",
                 args.vpn_wireguard_go.clone(),
                 args.vpn_amneziawg_go.clone(),
+                args.vpn_openvpn.clone(),
             );
             let make: vpn::MakeLink = Box::new(move |v, ifname| {
                 Ok(if test {
-                    Box::new(vpn::TestLink::new(ifname)) as Box<dyn vpn::Link>
+                    Box::new(vpn::TestLink::for_vpn(v, ifname)) as Box<dyn vpn::Link>
+                } else if v.kind == "openvpn" {
+                    Box::new(vpn::OpenVpnLink::new(v, ifname, &ovpn)?)
                 } else {
                     Box::new(vpn::WgGoLink::new(v, ifname, &wg, &awg)?)
                 })
@@ -421,6 +424,7 @@ impl Relay {
                 let changed = m.configure(&items);
                 if changed {
                     m.status();
+                    m.take_dirty(); // the routes go in right after this anyway
                 }
                 changed
             })
@@ -793,7 +797,8 @@ impl Relay {
                 let started = tokio::task::spawn_blocking(move || {
                     let started = retry && m.retry() == Some(true);
                     m.status();
-                    started
+                    // an OpenVPN connected (or an interface went away): its routes go in again
+                    m.take_dirty() || started
                 })
                 .await
                 .unwrap_or(false);

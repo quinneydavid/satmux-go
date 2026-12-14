@@ -43,7 +43,7 @@ import urllib.parse
 import urllib.request
 import zlib
 
-__version__ = "0.9.1"
+__version__ = "0.9.2"
 
 HDR_FMT = "!BIH"
 HDR_LEN = struct.calcsize(HDR_FMT)
@@ -1281,9 +1281,10 @@ class TunSession:
 
 
 # ======================== VPNs on this server ========================
-# satmuxctl sends the WireGuard / AmneziaWG profiles that run on this server with each push, signed
-# on their own (satmux/vpns/1) like the regions document. The private keys stay in memory: they go to
-# the WireGuard process over its control socket and nowhere else, and are dropped when a push no
+# satmuxctl sends the WireGuard / AmneziaWG / OpenVPN profiles that run on this server with each push,
+# signed on their own (satmux/vpns/1) like the regions document. The private keys stay in memory: they
+# go to the WireGuard process over its control socket (OpenVPN: its config through a pipe, the
+# username and password over its management socket) and nowhere else, and are dropped when a push no
 # longer lists the VPN. Devices choose a VPN as their exit, or turn on one that reaches only some
 # ranges, through the tunnel gateway (GET /vpn.json, POST /vpn/select). Routing: one table per device
 # address holding the routes of its choice (the kernel picks the longest prefix), reached by an
@@ -1292,11 +1293,29 @@ class TunSession:
 VPNS_LABEL = b"satmux/vpns/1\n"
 VPN_ID_RE = re.compile(r"^[a-z0-9]{1,16}$")
 VPN_MAX = 16
-VPN_TYPES = ("wireguard", "amneziawg")
+VPN_TYPES = ("wireguard", "amneziawg", "openvpn")
 VPN_AWG_INTS = ("jc", "jmin", "jmax", "s1", "s2", "s3", "s4", "h1", "h2", "h3", "h4")
 VPN_RULE_PRIORITY = 5200
 VPN_TABLE_BASE = 1_000_000
 VPN_HANDSHAKE_FRESH = 180   # WireGuard re-keys every 2 minutes on a live tunnel
+VPN_FALLBACK_METRIC = "4096"   # under each VPN route: a blackhole, for when its interface goes away
+# OpenVPN: the options a config may hold (satmuxctl.py OVPN_OPTIONS keeps only these), certificates
+# inline only. Anything else (scripts, plugins, files, other management sockets) refuses the VPN.
+OVPN_CONF_MAX = 32768
+OVPN_CRED_MAX = 256
+OVPN_OPTIONS = frozenset("""
+client tls-client pull nobind float remote proto port rport lport bind resolv-retry remote-random
+remote-random-hostname connect-retry connect-retry-max connect-timeout server-poll-timeout persist-key
+persist-tun persist-remote-ip remote-cert-tls remote-cert-ku remote-cert-eku ns-cert-type verify-x509-name
+peer-fingerprint cipher data-ciphers data-ciphers-fallback ncp-ciphers ncp-disable auth tls-version-min
+tls-version-max tls-cipher tls-ciphersuites tls-groups ecdh-curve key-direction tls-timeout hand-window
+reneg-sec reneg-bytes reneg-pkts tran-window replay-window mute-replay-warnings tls-exit comp-lzo compress
+allow-compression comp-noadapt tun-mtu tun-mtu-extra link-mtu mssfix fragment mtu-disc sndbuf rcvbuf
+txqueuelen fast-io ping ping-restart ping-exit ping-timer-rem keepalive inactive explicit-exit-notify
+single-session auth-nocache auth-retry auth-user-pass push-peer-info route route-ipv6 route-gateway
+route-metric route-nopull redirect-gateway redirect-private dhcp-option pull-filter topology ifconfig-nowarn
+""".split())
+OVPN_INLINE = frozenset({"ca", "cert", "key", "tls-auth", "tls-crypt", "tls-crypt-v2", "extra-certs", "pkcs12"})
 
 
 def vpns_push_message(doc: dict) -> bytes:
@@ -1314,6 +1333,37 @@ def wg_key_hex(b64: str) -> str:
     return raw.hex()
 
 
+def ovpn_check(config: str):
+    """Refuses an OpenVPN config with anything but the options on the list (ValueError): no scripts,
+    plugins, files or other devices. Names are checked as written (OpenVPN would read a quoted name)."""
+    if not isinstance(config, str) or not config or len(config) > OVPN_CONF_MAX or "\0" in config:
+        raise ValueError("bad openvpn config")
+    block = None
+    for raw in config.split("\n"):
+        line = raw.strip()
+        if block is not None:
+            if line == f"</{block}>":
+                block = None
+            elif line.startswith("<"):
+                raise ValueError("bad openvpn block")
+            continue
+        if not line or line[0] in "#;":
+            continue
+        m = re.fullmatch(r"<([a-z0-9-]+)>", line)
+        if m:
+            if m.group(1) not in OVPN_INLINE:
+                raise ValueError(f"openvpn block not allowed: {m.group(1)[:20]}")
+            block = m.group(1)
+            continue
+        name = line.split(None, 1)[0]
+        if not re.fullmatch(r"[a-z][a-z0-9-]*", name) or name not in OVPN_OPTIONS:
+            raise ValueError(f"openvpn option not allowed: {name[:20]}")
+        if name == "auth-user-pass" and line != name:
+            raise ValueError("openvpn auth-user-pass takes no file")
+    if block is not None:
+        raise ValueError("openvpn block not closed")
+
+
 def parse_vpn(v: dict) -> dict:
     """Checks one VPN from a push and returns it normalised (ValueError when it is not usable)."""
     if not isinstance(v, dict) or not VPN_ID_RE.match(str(v.get("id", ""))):
@@ -1323,6 +1373,8 @@ def parse_vpn(v: dict) -> dict:
     i, p = v.get("interface"), v.get("peer")
     if not isinstance(i, dict) or not isinstance(p, dict):
         raise ValueError("bad fields")
+    if v["type"] == "openvpn":
+        return parse_openvpn(v, i, p)
     wg_key_hex(i.get("private_key", ""))
     wg_key_hex(p.get("public_key", ""))
     if p.get("preshared_key"):
@@ -1347,14 +1399,48 @@ def parse_vpn(v: dict) -> dict:
                      "keepalive": keepalive if isinstance(keepalive, int) and 0 <= keepalive <= 65535 else 25}}
 
 
+def parse_openvpn(v: dict, i: dict, p: dict) -> dict:
+    o = v.get("openvpn")
+    if not isinstance(o, dict):
+        raise ValueError("bad fields")
+    ovpn_check(o.get("config"))
+    creds = {}
+    for k in ("username", "password"):
+        x = o.get(k)
+        if x is not None and (not isinstance(x, str) or len(x) > OVPN_CRED_MAX or any(c in x for c in "\r\n\0")):
+            raise ValueError(f"bad {k}")
+        creds[k] = x or None
+    host, _, port = str(p.get("endpoint", "")).rpartition(":")
+    if not host or not port.isdigit() or not 0 < int(port) < 65536:
+        raise ValueError("bad endpoint")
+    allowed = [ipaddress.ip_network(c, strict=False) for c in p.get("allowed_ips") or []]
+    return {"id": v["id"], "label": str(v.get("label") or v["id"])[:40], "type": "openvpn",
+            "devices": [d for d in v.get("devices") or [] if isinstance(d, str)],
+            "interface": {"dns": [str(ipaddress.ip_address(d)) for d in i.get("dns") or []],
+                          "domains": [d.lower().strip(".") for d in i.get("domains") or [] if isinstance(d, str)]},
+            "peer": {"endpoint": f"{host}:{int(port)}", "allowed_ips": [str(n) for n in allowed]},
+            "openvpn": {"config": o["config"], **creds}}
+
+
+def vpn_all_cidrs(v: dict) -> list:
+    """Every range a VPN reaches: its profile's, and for OpenVPN the routes its server pushed."""
+    learned = (v.get("learned") or {}).get("routes") or []
+    return list(dict.fromkeys(list(v["peer"]["allowed_ips"]) + list(learned)))
+
+
+def vpn_learned_list(v: dict, key: str) -> list:
+    """The VPN's DNS servers or domains: its profile's, and for OpenVPN those its server pushed."""
+    return list(dict.fromkeys(list(v["interface"][key]) + list((v.get("learned") or {}).get(key) or [])))
+
+
 def vpn_is_exit(v: dict) -> bool:
     """A VPN that reaches everything (0.0.0.0/0 or ::/0) is offered as an exit; any other never is."""
-    return any(ipaddress.ip_network(c).prefixlen == 0 for c in v["peer"]["allowed_ips"])
+    return any(ipaddress.ip_network(c).prefixlen == 0 for c in vpn_all_cidrs(v))
 
 
 def vpn_cidrs(v: dict) -> list:
     """The IPv4 ranges a VPN reaches (the relay is IPv4-only)."""
-    return [n for n in (ipaddress.ip_network(c) for c in v["peer"]["allowed_ips"]) if n.version == 4]
+    return [n for n in (ipaddress.ip_network(c) for c in vpn_all_cidrs(v)) if n.version == 4]
 
 
 def vpn_routes(vpns: dict, exit_id, on_ids) -> list:
@@ -1384,8 +1470,7 @@ def vpn_lookup(routes: list, dst) -> str | None:
 def vpn_overlaps(vpns) -> list:
     """Pairs of VPNs whose ranges overlap, [(id a, id b, range a, range b)]. Exits (0.0.0.0/0) are
     left out: they overlap everything by design."""
-    items = [(v["id"], n) for v in vpns for n in (ipaddress.ip_network(c) for c in v["peer"]["allowed_ips"])
-             if n.prefixlen]
+    items = [(v["id"], n) for v in vpns for n in (ipaddress.ip_network(c) for c in vpn_all_cidrs(v)) if n.prefixlen]
     out = []
     for x, (a, na) in enumerate(items):
         for b, nb in items[x + 1:]:
@@ -1503,6 +1588,219 @@ class WgGoLink:
         self.proc = None
 
 
+def ovpn_mgmt_quote(value: str) -> str:
+    """A value for the OpenVPN management interface: double quotes, backslash escapes."""
+    return '"' + value.replace("\\", "\\\\").replace('"', '\\"') + '"'
+
+
+def ovpn_pushed(env: dict, redirect: bool) -> dict:
+    """What an OpenVPN server set at connect time, from the management interface's UPDOWN:UP env: the
+    IPv4 routes through the VPN (net_gateway ones are exceptions: left out), 0.0.0.0/0 when it
+    redirected the gateway, and its DNS servers and domains."""
+    routes, dns, domains = [], [], []
+    net_gw = env.get("route_net_gateway")
+    n = 1
+    while f"route_network_{n}" in env:
+        net, mask = env[f"route_network_{n}"], env.get(f"route_netmask_{n}", "255.255.255.255")
+        gw = env.get(f"route_gateway_{n}")
+        n += 1
+        if gw and net_gw and gw == net_gw:
+            continue
+        try:
+            routes.append(str(ipaddress.ip_network(f"{net}/{mask}", strict=False)))
+        except ValueError:
+            continue
+    if redirect:
+        routes.append("0.0.0.0/0")
+    n = 1
+    while f"foreign_option_{n}" in env:
+        words = env[f"foreign_option_{n}"].split()
+        n += 1
+        if len(words) != 3 or words[0] != "dhcp-option":
+            continue
+        if words[1] == "DNS":
+            try:
+                dns.append(str(ipaddress.ip_address(words[2])))
+            except ValueError:
+                pass
+        elif words[1] in ("DOMAIN", "DOMAIN-SEARCH", "ADAPTER_DOMAIN_SUFFIX"):
+            domains.append(words[2].strip(".").lower())
+    return {"routes": list(dict.fromkeys(routes))[:64], "dns": list(dict.fromkeys(dns))[:8],
+            "domains": list(dict.fromkeys(domains))[:8]}
+
+
+class OpenVpnLink:
+    """One VPN as an `openvpn` process with its own TUN interface. The config reaches it through a pipe
+    (--config /dev/fd/N) and the username and password over its management socket when it asks: none
+    of it is written to disk. It sets its interface's address and MTU; the routes are ours
+    (--route-noexec): those it would add come back over the management socket as the VPN's reaches."""
+
+    def __init__(self, v: dict, ifname: str, binary: str = "openvpn"):
+        import collections
+        self.v, self.ifname, self.proc, self.sock, self.dir = v, ifname, None, None, None
+        self.binary = shutil.which(binary)
+        if not self.binary:
+            raise RuntimeError(f"{os.path.basename(binary)} is not installed")
+        self.lock = threading.Lock()
+        self.state, self.connected_at, self.rx, self.tx = "connecting", None, 0, 0
+        self.error, self.ready, self.pushed, self.redirect = None, False, None, False
+        self.tail = collections.deque(maxlen=20)   # its output, for why it did not start
+
+    def _drain(self, out):
+        for raw in iter(out.readline, b""):
+            self.tail.append(raw.decode(errors="replace").strip())
+        out.close()
+
+    def up(self):
+        import tempfile
+        r, w = os.pipe()
+        try:
+            os.write(w, self.v["openvpn"]["config"].encode())   # fits the pipe's 64 KiB (OVPN_CONF_MAX)
+        finally:
+            os.close(w)
+        try:
+            self.dir = tempfile.mkdtemp(prefix="smxovpn-")   # 0700; holds the management socket only
+            sock = os.path.join(self.dir, "m")
+            cmd = [self.binary, "--config", f"/dev/fd/{r}", "--dev", self.ifname, "--dev-type", "tun",
+                   "--persist-tun", "--route-noexec", "--script-security", "1", "--auth-nocache",
+                   "--management", sock, "unix", "--management-hold", "--management-query-passwords",
+                   "--management-up-down", "--verb", "3"]
+            self.proc = subprocess.Popen(cmd, pass_fds=(r,), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                         stderr=subprocess.STDOUT)
+        finally:
+            os.close(r)
+        threading.Thread(target=self._drain, args=(self.proc.stdout,), daemon=True).start()
+        deadline = time.monotonic() + 5
+        while not os.path.exists(sock):
+            if self.proc.poll() is not None or time.monotonic() > deadline:
+                time.sleep(0.1)
+                why = next((t.split("Options error:", 1)[1].strip() for t in reversed(self.tail)
+                            if "Options error:" in t), "")
+                self.down()
+                raise RuntimeError(f"openvpn: {why[:150]}" if why else "openvpn did not start")
+            time.sleep(0.05)
+        try:
+            self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            self.sock.connect(sock)
+            self.sock.sendall(b"state on\nbytecount 5\nlog on\nhold release\n")
+        except OSError as e:
+            self.down()
+            raise RuntimeError(f"openvpn management: {e}") from None
+        threading.Thread(target=self._read, args=(self.sock,), daemon=True).start()
+
+    def _send(self, text: str):
+        sock = self.sock
+        if sock is not None:
+            try:
+                sock.sendall(text.encode())
+            except OSError:
+                pass
+
+    def _read(self, sock):
+        buf, env = b"", None
+        while True:
+            try:
+                chunk = sock.recv(65536)
+            except OSError:
+                return
+            if not chunk:
+                return
+            buf += chunk
+            while b"\n" in buf:
+                raw, buf = buf.split(b"\n", 1)
+                env = self.line(raw.decode(errors="replace").rstrip("\r"), env)
+
+    def line(self, line: str, env):
+        """One line from the management socket; returns the UPDOWN env being collected (or None)."""
+        if line.startswith(">UPDOWN:ENV,"):
+            if env is None:
+                return None
+            k, _, val = line[len(">UPDOWN:ENV,"):].partition("=")
+            if k == "END":
+                self.went_up(env)
+                return None
+            env[k] = val
+            return env
+        if line == ">UPDOWN:UP":
+            return {}
+        if line.startswith(">HOLD:"):
+            self._send("hold release\n")   # after every restart too
+        elif line.startswith(">PASSWORD:Need 'Auth'"):
+            o = self.v["openvpn"]
+            if o.get("username") and o.get("password"):
+                self._send(f'username "Auth" {ovpn_mgmt_quote(o["username"])}\n'
+                           f'password "Auth" {ovpn_mgmt_quote(o["password"])}\n')
+            else:
+                self.error = "Username and password needed."
+                self._send("signal SIGTERM\n")
+        elif line.startswith(">PASSWORD:Need "):
+            self.error = "Key password needed."
+            self._send("signal SIGTERM\n")
+        elif line.startswith(">PASSWORD:Verification Failed"):
+            self.error = "Username or password not accepted."
+        elif line.startswith(">STATE:"):
+            f = line[len(">STATE:"):].split(",")
+            with self.lock:
+                if len(f) > 1 and f[1] == "CONNECTED":
+                    self.state, self.error = "up", None
+                    self.connected_at = int(f[0]) if f[0].isdigit() else int(time.time())
+                else:
+                    self.state, self.connected_at = "connecting", None
+                    if len(f) > 1 and f[1] == "GET_CONFIG":
+                        self.redirect = False   # a new push follows
+        elif line.startswith(">BYTECOUNT:"):
+            f = line[len(">BYTECOUNT:"):].split(",")
+            if len(f) == 2 and f[0].isdigit() and f[1].isdigit():
+                self.rx, self.tx = int(f[0]), int(f[1])
+        elif line.startswith(">LOG:"):
+            f = line[len(">LOG:"):].split(",", 2)
+            msg = f[2] if len(f) == 3 else ""
+            if "PUSH_REPLY" in msg and any(o.strip().startswith("redirect-gateway") for o in msg.split(",")):
+                self.redirect = True
+            elif "AUTH_FAILED" in msg:
+                self.error = "Username or password not accepted."
+            elif len(f) == 3 and f[1] == "F":
+                self.error = msg.strip()[:150]
+        return None
+
+    def went_up(self, env: dict):
+        pushed = ovpn_pushed(env, self.redirect)
+        # replies come back on this interface from anywhere: loose reverse-path check
+        try:
+            with open(f"/proc/sys/net/ipv4/conf/{self.ifname}/rp_filter", "w") as f:
+                f.write("2")
+        except OSError:
+            pass
+        with self.lock:
+            self.pushed, self.ready = pushed, True
+
+    def status(self) -> dict:
+        if self.proc is None or self.proc.poll() is not None:
+            return {"state": "error", "error": self.error or "OpenVPN process ended"}
+        with self.lock:
+            return {"state": self.state, "handshake": self.connected_at, "rx": self.rx, "tx": self.tx,
+                    "pushed": self.pushed, "ready": self.ready}
+
+    def down(self):
+        sock, self.sock = self.sock, None
+        if sock is not None:
+            try:
+                sock.shutdown(socket.SHUT_RDWR)
+                sock.close()
+            except OSError:
+                pass
+        if self.proc is not None and self.proc.poll() is None:
+            self.proc.terminate()   # the TUN interface goes with the process
+            try:
+                self.proc.wait(5)
+            except subprocess.TimeoutExpired:
+                self.proc.kill()
+        self.proc = None
+        if self.dir:
+            shutil.rmtree(self.dir, ignore_errors=True)
+            self.dir = None
+
+
 class TestLink:
     """--vpn-backend test: a VPN that is "up" without any process, interface or route (for tests)."""
 
@@ -1513,7 +1811,23 @@ class TestLink:
         pass
 
     def status(self) -> dict:
-        return {"state": "up", "handshake": self.since, "rx": 0, "tx": 0}
+        st = {"state": "up", "handshake": self.since, "rx": 0, "tx": 0}
+        if self.v["type"] == "openvpn":   # what its `#satmux-test-push` comments name counts as pushed
+            env, redirect, n, m = {}, False, 0, 0
+            for line in self.v["openvpn"]["config"].splitlines():
+                w = line.split()
+                if w[:1] != ["#satmux-test-push"]:
+                    continue
+                if w[1:2] == ["route"] and len(w) >= 4:
+                    n += 1
+                    env.update({f"route_network_{n}": w[2], f"route_netmask_{n}": w[3]})
+                elif w[1:2] == ["redirect-gateway"]:
+                    redirect = True
+                elif w[1:2] == ["dhcp-option"]:
+                    m += 1
+                    env[f"foreign_option_{m}"] = " ".join(w[1:])
+            st.update(pushed=ovpn_pushed(env, redirect), ready=True)
+        return st
 
     def down(self):
         pass
@@ -1534,6 +1848,8 @@ class VpnManager:
         self.applied = {}   # device address -> the routes installed for it
         self.applied_nets = {}   # device address -> the same as [(network, vpn id)], for installed()
         self.status_cached = {}
+        self.ready = {}     # id -> whether its interface is there (OpenVPN: only once it connected)
+        self.changed = False   # set when what a VPN reaches or its readiness changed: routes go in again
         self.sync_gen = 0
         self.lock = threading.RLock()
 
@@ -1550,16 +1866,21 @@ class VpnManager:
                 continue
             want[v["id"]] = v
         with self.lock:
-            if want == self.vpns:
+            def pushed(v):   # what satmuxctl sent, without what this server learned since
+                return {k: x for k, x in v.items() if k != "learned"}
+            if want == {vid: pushed(v) for vid, v in self.vpns.items()}:
                 return False
             def conn(v):   # what the tunnel itself depends on; a new label or device list keeps it up
-                return v and (v["type"], v["interface"], v["peer"])
+                return v and (v["type"], v["interface"], v["peer"], v.get("openvpn"))
             for vid in list(self.vpns):
                 if conn(want.get(vid)) != conn(self.vpns[vid]):
                     link = self.links.pop(vid, None)
                     if link is not None:
                         link.down()
                     self.errors.pop(vid, None)
+                    self.ready.pop(vid, None)
+                elif self.vpns[vid].get("learned"):
+                    want[vid]["learned"] = self.vpns[vid]["learned"]   # same tunnel: what it pushed still holds
             self.vpns = want   # removed VPNs (and their keys) are dropped here
             for vid, v in want.items():
                 if vid not in self.links and vid not in self.errors:
@@ -1572,6 +1893,8 @@ class VpnManager:
         if self.unavailable:
             self.errors[vid] = self.unavailable
             return
+        v.pop("learned", None)   # a new tunnel: its server pushes again
+        self.ready.pop(vid, None)
         try:
             link = self.make_link(v, "smxv" + vid[:8])
             link.up()
@@ -1607,7 +1930,7 @@ class VpnManager:
                     self._clear(ip)
             for link in self.links.values():
                 link.down()
-            self.links, self.vpns, self.errors, self.choice, self.routes = {}, {}, {}, {}, {}
+            self.links, self.vpns, self.errors, self.choice, self.routes, self.ready = {}, {}, {}, {}, {}, {}
 
     # --- devices
     def allowed(self, device) -> list:
@@ -1652,8 +1975,8 @@ class VpnManager:
             choice = self.choice.get(device, {"exit": None, "on": []})
             chosen = [v for v in mine if v["id"] == choice["exit"] or v["id"] in choice["on"]]
             return {"vpns": [{"id": v["id"], "label": v["label"], "exit": vpn_is_exit(v),
-                              "cidrs": v["peer"]["allowed_ips"], "dns": v["interface"]["dns"],
-                              "domains": v["interface"]["domains"],
+                              "cidrs": vpn_all_cidrs(v), "dns": vpn_learned_list(v, "dns"),
+                              "domains": vpn_learned_list(v, "domains"),
                               "state": (self.status_cached.get(v["id"]) or {}).get(
                                   "state", "error" if v["id"] in self.errors else "connecting")} for v in mine],
                     "exit": choice["exit"], "on": choice["on"],
@@ -1683,20 +2006,41 @@ class VpnManager:
 
     # --- status, for the push report
     def status(self) -> dict:
-        """id -> {state: up | connecting | error, handshake_age, rx, tx, error} (blocking)."""
+        """id -> {state: up | connecting | error, handshake_age, rx, tx, error} (blocking). OpenVPN
+        also: the routes, DNS servers and domains its server pushed (routes, dns, domains), and for
+        OpenVPN handshake_age counts from when it connected. When what a VPN reaches or whether its
+        interface is there changed, the devices' routes are worked out again and `changed` is set."""
         with self.lock:
-            out, now = {}, time.time()
-            for vid in self.vpns:
+            out, now, moved = {}, time.time(), False
+            for vid, v in self.vpns.items():
                 link = self.links.get(vid)
                 if link is None:
                     out[vid] = {"state": "error", "error": self.errors.get(vid, "not running")}
                     continue
                 s = dict(link.status())
                 hs = s.pop("handshake", None)
+                pushed, ready = s.pop("pushed", None), s.pop("ready", True)
                 s["handshake_age"] = max(0, int(now - hs)) if hs else None
+                if s.get("state") == "error":
+                    ready = False
+                if pushed and pushed != v.get("learned"):
+                    v["learned"], moved = pushed, True
+                if ready != self.ready.get(vid, True):
+                    self.ready[vid], moved = ready, True
+                if v.get("learned") and v["type"] == "openvpn":
+                    s.update({k: v["learned"][k] for k in ("routes", "dns", "domains")})
                 out[vid] = s
             self.status_cached = out
+            if moved:
+                for device, c in self.choice.items():   # kept as chosen: a VPN may reach more now
+                    self.routes[device] = vpn_routes(self.vpns, c["exit"], c["on"])
+                self.changed = True
             return out
+
+    def take_changed(self) -> bool:
+        with self.lock:
+            changed, self.changed = self.changed, False
+            return changed
 
     # --- kernel routes, per device address
     def table(self, ip: str) -> int:
@@ -1720,19 +2064,23 @@ class VpnManager:
                 if self.applied.get(ip) != routes:
                     self._install(ip, routes)
 
+    def _up(self, vid) -> bool:
+        return vid in self.links and self.ready.get(vid, True)
+
     def _install(self, ip: str, routes):
         t = str(self.table(ip))
         self.run(["ip", "route", "flush", "table", t])
         for net, vid in routes:
-            link = self.links.get(vid)
-            # A VPN that is not running drops its traffic rather than letting it out the usual way.
-            self.run(["ip", "route", "replace", net, "dev", link.ifname, "table", t] if link
-                     else ["ip", "route", "replace", "blackhole", net, "table", t])
+            # A VPN that is not running (or whose interface went away) drops its traffic rather than
+            # letting it out the usual way: a blackhole under each route.
+            self.run(["ip", "route", "replace", "blackhole", net, "table", t, "metric", VPN_FALLBACK_METRIC])
+            if self._up(vid):
+                self.run(["ip", "route", "replace", net, "dev", self.links[vid].ifname, "table", t])
         self.run(["ip", "route", "replace", "throw", str(self.tun_net), "table", t])
         self.run(["ip", "rule", "del", "from", f"{ip}/32", "lookup", t])
         self.run(["ip", "rule", "add", "from", f"{ip}/32", "lookup", t, "priority", str(VPN_RULE_PRIORITY)])
         # a blackholed VPN is installed again once it runs
-        self.applied[ip] = routes if all(vid in self.links for _, vid in routes) else ("pending",)
+        self.applied[ip] = routes if all(self._up(vid) for _, vid in routes) else ("pending",)
         self.applied_nets[ip] = [(ipaddress.ip_network(n), vid) for n, vid in routes]
 
     def _clear(self, ip: str):
@@ -1904,12 +2252,15 @@ class Server:
     def make_vpn_link(self, v: dict, ifname: str):
         if getattr(self.args, "vpn_backend", "wg") == "test":
             return TestLink(v, ifname)
+        if v["type"] == "openvpn":
+            return OpenVpnLink(v, ifname, getattr(self.args, "vpn_openvpn", "openvpn"))
         return WgGoLink(v, ifname, self.args.vpn_wireguard_go, self.args.vpn_amneziawg_go)
 
     async def vpn_configure(self, items):
         async with self.vpn_lock:   # pushes apply in the order they came
             if await asyncio.to_thread(self.vpns.configure, items):
                 await asyncio.to_thread(self.vpns.status)
+                self.vpns.take_changed()
                 self.vpn_sync()
 
     def vpn_sync(self):
@@ -2055,6 +2406,8 @@ class Server:
                     if await asyncio.to_thread(self.vpns.retry):
                         self.vpn_sync()
                 await asyncio.to_thread(self.vpns.status)
+                if self.vpns.take_changed():   # an OpenVPN connected (or its interface went): routes again
+                    self.vpn_sync()
             if now - last_routes > 600:
                 last_routes = now
                 await asyncio.to_thread(self.tune_routes)
@@ -4437,9 +4790,10 @@ def build_parser():
     s.add_argument("--tun-queue-bytes", type=int, default=262144, help="drop packets when a carrier queues more")
     s.add_argument("--tun-session-linger", type=float, default=180.0, help="keep a packet session's address after its last carrier")
     s.add_argument("--vpn-backend", choices=["wg", "test"], default="wg",
-                   help="VPNs from satmuxctl: wg = wireguard-go / amneziawg-go processes; test = pretend (tests)")
+                   help="VPNs from satmuxctl: wg = wireguard-go / amneziawg-go / openvpn processes; test = pretend (tests)")
     s.add_argument("--vpn-wireguard-go", default="wireguard-go", help="the wireguard-go binary")
     s.add_argument("--vpn-amneziawg-go", default="amneziawg-go", help="the amneziawg-go binary (AmneziaWG VPNs)")
+    s.add_argument("--vpn-openvpn", default="openvpn", help="the openvpn binary (OpenVPN VPNs)")
     s.add_argument("--stats-file", default="", help="where the stats page keeps its history (default <state-dir>/stats.json)")
     s.add_argument("--rtt-probe-interval", type=float, default=30.0, help="relay-side RTT probes per carrier (0: off)")
     s.add_argument("--initcwnd", type=int, default=64,

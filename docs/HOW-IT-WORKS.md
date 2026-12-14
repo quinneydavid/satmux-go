@@ -300,14 +300,22 @@ parses the `.conf` (Interface: PrivateKey, Address, DNS, MTU, Jc/Jmin/Jmax/S1/S2
 PublicKey, PresharedKey, Endpoint, AllowedIPs, PersistentKeepalive; PostUp and the like are ignored)
 and sends it with every push to that server only. The relay starts `wireguard-go -f smxv<id>` (or
 `amneziawg-go`), configures it over `/run/wireguard/smxv<id>.sock`, puts the profile's address on the
-interface and keeps the key in memory. Flags: `--vpn-wireguard-go PATH`, `--vpn-amneziawg-go PATH`;
-`--vpn-backend test` pretends (tests).
+interface and keeps the key in memory. Flags: `--vpn-wireguard-go PATH`, `--vpn-amneziawg-go PATH`,
+`--vpn-openvpn PATH`; `--vpn-backend test` pretends (tests).
+
+An OpenVPN profile (`.ovpn`) is cleaned on the page to a fixed list of options, certificates inline.
+The relay runs `openvpn --config /dev/fd/N --dev smxv<id> --dev-type tun --persist-tun
+--route-noexec --script-security 1` with a management socket: it answers the username and password
+prompt, follows the state and byte counts, and takes the routes, DNS and domains the server pushed
+from `>UPDOWN:UP` (redirect-gateway from the logged push). openvpn sets its interface's address and
+MTU; routes to it go in once the interface is there, and the pushed ranges become the VPN's reaches.
+OpenVPN never runs in the apps (its libraries are GPL / AGPL).
 
 A VPN with `0.0.0.0/0` is an exit: a device that chooses it sends everything through it. Any other
 VPN reaches its ranges whenever the device turns it on. For each device address with a choice, the
 relay fills table `1000000 + host number` with the VPN routes (`dev smxv<id>`, `blackhole` while that
 VPN is down, `throw` for the tunnel network) and adds `ip rule from <address> lookup <table>
-priority 5200`. The Rust relay also puts a `blackhole` route with metric 4096 under each VPN route,
+priority 5200`. Both relays also put a `blackhole` route with metric 4096 under each VPN route,
 so a VPN whose process ends drops its packets until it runs again. The relay's NAT rule
 (`-s <tun net> ! -o satmux0 -j MASQUERADE`) puts the VPN's address on the packets. Wire format and the device API: [PROTOCOL.md](PROTOCOL.md) 3.5.
 

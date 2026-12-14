@@ -324,8 +324,10 @@ def test_routes_per_device_address(manager):
     t = str(satmux.VPN_TABLE_BASE + 5)
     assert manager.cmds == [
         f"ip route flush table {t}",
-        f"ip route replace blackhole 203.0.113.0/26 table {t}",   # not running: dropped, never out the usual way
+        f"ip route replace blackhole 203.0.113.0/26 table {t} metric 4096",   # not running: dropped, never out the usual way
+        f"ip route replace blackhole 198.51.100.0/24 table {t} metric 4096",   # under each route, for when its interface goes
         f"ip route replace 198.51.100.0/24 dev smxvoffice table {t}",
+        f"ip route replace blackhole 0.0.0.0/0 table {t} metric 4096",
         f"ip route replace 0.0.0.0/0 dev smxvexit table {t}",
         f"ip route replace throw 192.0.2.0/24 table {t}",
         f"ip rule del from 192.0.2.5/32 lookup {t}",

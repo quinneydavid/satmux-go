@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.9.2 (2026-12-14)
+
+- satmuxctl: automation API for tests (`SATMUX_AUTOMATION_TOKEN`, off when unset). Pair, approve,
+  decline and remove servers and read their state under `/api/automation/`, by bearer token only;
+  the login header is refused there. Failed tries: 10 a minute per address, then 429 for 10
+  minutes. Settings shows whether a token is set (docs/SETUP.md, docs/SECURITY.md).
+- **OpenVPN on your servers.** Add VPN takes `.ovpn` profiles (TUN, certificates inline). Options that
+  run scripts or that the server does not take are removed and listed. A profile that needs a username
+  and password asks for them; they are stored like keys and pushed only to the server it runs on. The
+  relay (satmux.py and Rust) runs `openvpn` with the config through a pipe and the sign-in over its
+  management socket, nothing on disk; routes stay the relay's (`--route-noexec`). Routes, DNS and
+  domains the OpenVPN server pushes become the VPN's reaches: in the push report, on the page ("Set by
+  Server" until it connects), in `/vpn.json` and in the device link. OpenVPN never runs in the apps.
+  `ground-relay.sh install` installs the `openvpn` package. `--vpn-openvpn PATH`.
+- Relay (satmux.py): a blackhole route with metric 4096 under each VPN route, like the Rust relay.
+
 ## 0.9.1 (2026-12-14)
 
 - Docs: README refreshed with screenshots.

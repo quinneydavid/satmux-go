@@ -71,6 +71,28 @@ shows it on the page; the server is added only when you click Approve.
   use): an attacker on that path could swap in their own address and pin. You would then see a
   wrong address on the page; decline it.
 
+## Automation token
+
+`SATMUX_AUTOMATION_TOKEN` turns on `/api/automation/` on satmuxctl, for tests that pair servers
+without a browser. Unset, every path under it answers 404.
+
+- **What it can do:** create a pairing code and install command, list your servers and pairing
+  requests, approve or decline a request, remove a server other than the home server.
+- **What it can't do:** see or change devices, device keys, profiles, VPNs, settings or regions, or
+  open the page. The state it returns holds no keys.
+- **Only the bearer token.** `Authorization: Bearer <token>`, compared in constant time. Requests
+  that carry the login header (`Remote-User`, or `SATMUX_UI_USER_HEADER`) are refused, and the
+  token does not open the page's API.
+- **Failed tries are limited:** 10 a minute from one address, then 429 for 10 minutes. Behind a
+  reverse proxy that address is the proxy's.
+- **Logged without the token:** each call's method, path, result and source address.
+- **At least 32 characters.** A shorter token leaves the API off. Generate one with
+  `openssl rand -hex 32` and keep it in a secret store; it comes from the environment only and the
+  page shows only whether it is set.
+- **An approved server gets device keys** with the next push, as with Approve on the page. Anyone
+  holding the token can add a server that a pairing code reaches, so treat it like the page login,
+  and unset it when the tests are done.
+
 ## VPN keys
 
 A VPN's private and preshared keys live in two places: satmuxctl's data directory (`vpns.json`, mode
@@ -80,10 +102,23 @@ A VPN's private and preshared keys live in two places: satmuxctl's data director
   pinned certificate, from `--admin-from` only). Pushes to other servers and to regions never carry
   them; VPNs never run on regions.
 - **Never on the server's disk.** The relay passes the key to wireguard-go or amneziawg-go over the
-  process's control socket (`/run/wireguard`, mode 0700) and does not log it. Turning a VPN off or
+  process's control socket (`/run/wireguard`, mode 0700) and does not log it. An OpenVPN config
+  (certificates and keys inline) reaches `openvpn` through a pipe (`--config /dev/fd/N`); its username
+  and password go over openvpn's management socket when it asks (`--management-query-passwords`,
+  `--auth-nocache`). That Unix socket sits in a directory of mode 0700 in the service's private
+  `/tmp`, holds no secret and goes with the VPN. openvpn keeps the config and sign-in in its own
+  memory while it runs, as wireguard-go keeps its key. Turning a VPN off or
   removing it drops it from the next push and the server forgets it; a restart forgets everything
   until the next push.
-- **Devices never see a key.** Profiles and `/vpn.json` carry names, ranges and DNS only.
+- **Devices never see a key.** Profiles and `/vpn.json` carry names, ranges and DNS only. The page
+  never gets a key, an OpenVPN username or password.
+- **OpenVPN runs no scripts.** satmuxctl keeps only options from a fixed list and removes the rest
+  (`up`, `down`, `script-security`, `plugin`, files, `management`…); the relay refuses a config with
+  anything else, and starts openvpn with `--script-security 1` and `--route-noexec`: routes are the
+  relay's, per device, as for WireGuard. openvpn runs as a child of the relay, inside its sandbox
+  (`deploy/satmux.service`).
+- **OpenVPN usernames and passwords** are stored like the keys (`vpns.json`, 0600) and pushed only to
+  the server the VPN runs on.
 - **Only the devices you tick may use a VPN.** The server checks the device's key name on every
   choice.
 - **A stolen device key** reaches the VPNs shared with that device, through your server. Remove the
