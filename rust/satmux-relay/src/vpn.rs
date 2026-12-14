@@ -1,23 +1,24 @@
 //! VPNs on this server (docs/PROTOCOL.md 3.5), like `satmux.py`'s VpnManager.
 //!
-//! satmuxctl sends the WireGuard / AmneziaWG profiles that run on this server with each push,
-//! signed on their own (satmux/vpns/1). The private keys stay in memory: they go to the WireGuard
-//! process (wireguard-go, or amneziawg-go) over its control socket and nowhere else, and are dropped
-//! when a push no longer lists the VPN. Devices choose a VPN as their exit, or turn on one that
+//! satmuxctl sends the WireGuard / AmneziaWG / OpenVPN profiles that run on this server with each
+//! push, signed on their own (satmux/vpns/1). The private keys stay in memory: they go to the
+//! WireGuard process (wireguard-go, or amneziawg-go) over its control socket (OpenVPN: its config
+//! through a pipe, the username and password over its management socket) and nowhere else, and are
+//! dropped when a push no longer lists the VPN. Devices choose a VPN as their exit, or turn on one that
 //! reaches only some ranges, through the tunnel gateway (GET /vpn.json, POST /vpn/select). Routing:
 //! one table per device address holding the routes of its choice (the kernel picks the longest
 //! prefix), reached by an `ip rule from <device address>`; the relay's NAT rule masquerades onto the
 //! VPN's own address.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
-use std::io::{Read, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, ToSocketAddrs};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Mutex, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Map, Value};
@@ -38,6 +39,108 @@ const HANDSHAKE_FRESH: f64 = 180.0;
 /// hit the blackhole instead of leaving the usual way.
 const FALLBACK_METRIC: &str = "4096";
 const SOCK_DIRS: [&str; 2] = ["/var/run/wireguard", "/var/run/amneziawg"];
+/// OpenVPN: the options a config may hold (satmuxctl.py OVPN_OPTIONS keeps only these), certificates
+/// inline only. Anything else (scripts, plugins, files, other management sockets) refuses the VPN.
+const OVPN_CONF_MAX: usize = 32768;
+const OVPN_CRED_MAX: usize = 256;
+const OVPN_OPTIONS: &[&str] = &[
+    "client",
+    "tls-client",
+    "pull",
+    "nobind",
+    "float",
+    "remote",
+    "proto",
+    "port",
+    "rport",
+    "lport",
+    "bind",
+    "resolv-retry",
+    "remote-random",
+    "remote-random-hostname",
+    "connect-retry",
+    "connect-retry-max",
+    "connect-timeout",
+    "server-poll-timeout",
+    "persist-key",
+    "persist-tun",
+    "persist-remote-ip",
+    "remote-cert-tls",
+    "remote-cert-ku",
+    "remote-cert-eku",
+    "ns-cert-type",
+    "verify-x509-name",
+    "peer-fingerprint",
+    "cipher",
+    "data-ciphers",
+    "data-ciphers-fallback",
+    "ncp-ciphers",
+    "ncp-disable",
+    "auth",
+    "tls-version-min",
+    "tls-version-max",
+    "tls-cipher",
+    "tls-ciphersuites",
+    "tls-groups",
+    "ecdh-curve",
+    "key-direction",
+    "tls-timeout",
+    "hand-window",
+    "reneg-sec",
+    "reneg-bytes",
+    "reneg-pkts",
+    "tran-window",
+    "replay-window",
+    "mute-replay-warnings",
+    "tls-exit",
+    "comp-lzo",
+    "compress",
+    "allow-compression",
+    "comp-noadapt",
+    "tun-mtu",
+    "tun-mtu-extra",
+    "link-mtu",
+    "mssfix",
+    "fragment",
+    "mtu-disc",
+    "sndbuf",
+    "rcvbuf",
+    "txqueuelen",
+    "fast-io",
+    "ping",
+    "ping-restart",
+    "ping-exit",
+    "ping-timer-rem",
+    "keepalive",
+    "inactive",
+    "explicit-exit-notify",
+    "single-session",
+    "auth-nocache",
+    "auth-retry",
+    "auth-user-pass",
+    "push-peer-info",
+    "route",
+    "route-ipv6",
+    "route-gateway",
+    "route-metric",
+    "route-nopull",
+    "redirect-gateway",
+    "redirect-private",
+    "dhcp-option",
+    "pull-filter",
+    "topology",
+    "ifconfig-nowarn",
+];
+const OVPN_INLINE: &[&str] = &[
+    "ca",
+    "cert",
+    "key",
+    "tls-auth",
+    "tls-crypt",
+    "tls-crypt-v2",
+    "extra-certs",
+    "pkcs12",
+];
 
 fn log(msg: &str) {
     crate::server::log_line(&format!("[satmux-server] {msg}"));
@@ -191,6 +294,35 @@ pub struct Vpn {
     pub endpoint: String,
     pub allowed_ips: Vec<Cidr>,
     pub keepalive: i64,
+    /// OpenVPN: the config and its sign-in.
+    ovpn: Option<Ovpn>,
+    /// OpenVPN: what its server pushed when it connected (left out of comparisons with a push).
+    learned: Learned,
+}
+
+#[derive(Clone, PartialEq)]
+struct Ovpn {
+    config: String,
+    username: Option<String>,
+    password: Option<String>,
+}
+
+/// What an OpenVPN server set at connect time: routes through the VPN, DNS servers and domains.
+#[derive(Clone, Default, PartialEq)]
+pub struct Pushed {
+    pub routes: Vec<Cidr>,
+    pub dns: Vec<String>,
+    pub domains: Vec<String>,
+}
+
+/// Learned on this server, never sent by satmuxctl: equal to any other, so a push compares the same.
+#[derive(Clone, Default)]
+struct Learned(Option<Pushed>);
+
+impl PartialEq for Learned {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
 }
 
 impl Vpn {
@@ -208,16 +340,38 @@ impl Vpn {
             && self.endpoint == o.endpoint
             && self.allowed_ips == o.allowed_ips
             && self.keepalive == o.keepalive
+            && self.ovpn == o.ovpn
+    }
+
+    /// Every range a VPN reaches: its profile's, and for OpenVPN the routes its server pushed.
+    pub fn all_cidrs(&self) -> Vec<Cidr> {
+        let mut out = self.allowed_ips.clone();
+        for c in self.learned.0.iter().flat_map(|p| p.routes.iter()) {
+            if !out.contains(c) {
+                out.push(*c);
+            }
+        }
+        out
+    }
+
+    fn all_of(&self, mine: &[String], pushed: impl Fn(&Pushed) -> &Vec<String>) -> Vec<String> {
+        let mut out = mine.to_vec();
+        for d in self.learned.0.iter().flat_map(|p| pushed(p).iter()) {
+            if !out.contains(d) {
+                out.push(d.clone());
+            }
+        }
+        out
     }
 
     /// A VPN that reaches everything (0.0.0.0/0 or ::/0) is offered as an exit; any other never is.
     pub fn is_exit(&self) -> bool {
-        self.allowed_ips.iter().any(|c| c.prefix() == 0)
+        self.all_cidrs().iter().any(|c| c.prefix() == 0)
     }
 
     /// The IPv4 ranges a VPN reaches (the relay is IPv4-only).
-    pub fn cidrs(&self) -> impl Iterator<Item = Cidr> + '_ {
-        self.allowed_ips.iter().copied().filter(Cidr::is_v4)
+    pub fn cidrs(&self) -> impl Iterator<Item = Cidr> {
+        self.all_cidrs().into_iter().filter(Cidr::is_v4)
     }
 
     fn ifname(&self) -> String {
@@ -275,7 +429,7 @@ pub fn parse_vpn(v: &Value) -> Result<Vpn, String> {
         return Err("bad id".into());
     }
     let kind = o.get("type").and_then(Value::as_str).unwrap_or("");
-    if !matches!(kind, "wireguard" | "amneziawg") {
+    if !matches!(kind, "wireguard" | "amneziawg" | "openvpn") {
         return Err("bad type".into());
     }
     let (Some(i), Some(p)) = (
@@ -284,6 +438,9 @@ pub fn parse_vpn(v: &Value) -> Result<Vpn, String> {
     ) else {
         return Err("bad fields".into());
     };
+    if kind == "openvpn" {
+        return parse_openvpn(o, id, i, p);
+    }
     let text = |m: &Map<String, Value>, k: &str| -> String {
         m.get(k)
             .and_then(Value::as_str)
@@ -373,6 +530,149 @@ pub fn parse_vpn(v: &Value) -> Result<Vpn, String> {
         endpoint: format!("{host}:{port_n}"),
         allowed_ips: allowed,
         keepalive: int_in(p.get("keepalive"), 0, 65535, 25),
+        ovpn: None,
+        learned: Learned::default(),
+        id,
+    })
+}
+
+fn endpoint_of(p: &Map<String, Value>) -> Result<String, String> {
+    let endpoint = p
+        .get("endpoint")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let (host, port) = endpoint.rsplit_once(':').unwrap_or(("", ""));
+    let port_n = if !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) {
+        port.parse::<u32>().unwrap_or(0)
+    } else {
+        0
+    };
+    if host.is_empty() || !(1..65536).contains(&port_n) {
+        return Err("bad endpoint".into());
+    }
+    Ok(format!("{host}:{port_n}"))
+}
+
+/// Refuses an OpenVPN config with anything but the options on the list: no scripts, plugins,
+/// files or other devices. Names are checked as written (OpenVPN would read a quoted name).
+pub fn ovpn_check(config: &str) -> Result<(), String> {
+    if config.is_empty() || config.len() > OVPN_CONF_MAX || config.contains('\0') {
+        return Err("bad openvpn config".into());
+    }
+    let mut block: Option<&str> = None;
+    for raw in config.split('\n') {
+        let line = raw.trim();
+        if let Some(b) = block {
+            if line.strip_prefix("</").and_then(|l| l.strip_suffix('>')) == Some(b) {
+                block = None;
+            } else if line.starts_with('<') {
+                return Err("bad openvpn block".into());
+            }
+            continue;
+        }
+        if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
+            continue;
+        }
+        if let Some(tag) = line.strip_prefix('<').and_then(|l| l.strip_suffix('>')) {
+            if !OVPN_INLINE.contains(&tag) {
+                return Err("openvpn block not allowed".into());
+            }
+            block = Some(tag);
+            continue;
+        }
+        let name = line.split_whitespace().next().unwrap_or_default();
+        let plain = name.starts_with(|c: char| c.is_ascii_lowercase())
+            && name
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-');
+        if !plain || !OVPN_OPTIONS.contains(&name) {
+            let shown: String = name.chars().take(20).collect();
+            return Err(format!("openvpn option not allowed: {shown}"));
+        }
+        if name == "auth-user-pass" && line != name {
+            return Err("openvpn auth-user-pass takes no file".into());
+        }
+    }
+    if block.is_some() {
+        return Err("openvpn block not closed".into());
+    }
+    Ok(())
+}
+
+fn parse_openvpn(
+    o: &Map<String, Value>,
+    id: String,
+    i: &Map<String, Value>,
+    p: &Map<String, Value>,
+) -> Result<Vpn, String> {
+    let ov = o
+        .get("openvpn")
+        .and_then(Value::as_object)
+        .ok_or("bad fields")?;
+    let config = ov
+        .get("config")
+        .and_then(Value::as_str)
+        .ok_or("bad openvpn config")?
+        .to_string();
+    ovpn_check(&config)?;
+    let cred = |k: &str| -> Result<Option<String>, String> {
+        match ov.get(k) {
+            None | Some(Value::Null) => Ok(None),
+            Some(Value::String(s))
+                if s.len() <= OVPN_CRED_MAX && !s.contains(['\r', '\n', '\0']) =>
+            {
+                Ok((!s.is_empty()).then(|| s.clone()))
+            }
+            Some(_) => Err(format!("bad {k}")),
+        }
+    };
+    let (username, password) = (cred("username")?, cred("password")?);
+    let endpoint = endpoint_of(p)?;
+    let mut allowed = vec![];
+    for c in strings(p.get("allowed_ips")) {
+        allowed.push(Cidr::parse(c.as_str().ok_or("bad range")?)?);
+    }
+    let mut dns = vec![];
+    for d in strings(i.get("dns")) {
+        let ip: IpAddr = d
+            .as_str()
+            .and_then(|s| s.trim().parse().ok())
+            .ok_or("bad DNS server")?;
+        dns.push(ip.to_string());
+    }
+    let label = match o.get("label") {
+        Some(Value::String(s)) if !s.is_empty() => s.clone(),
+        Some(Value::Null) | None | Some(Value::String(_)) => id.clone(),
+        Some(x) => x.to_string(),
+    };
+    Ok(Vpn {
+        label: label.chars().take(40).collect(),
+        kind: "openvpn".into(),
+        devices: strings(o.get("devices"))
+            .into_iter()
+            .filter_map(|d| d.as_str().map(str::to_string))
+            .collect(),
+        private_key: String::new(),
+        addresses: vec![],
+        dns,
+        domains: strings(i.get("domains"))
+            .into_iter()
+            .filter_map(Value::as_str)
+            .map(|d| d.to_lowercase().trim_matches('.').to_string())
+            .collect(),
+        mtu: 1500,
+        awg: vec![],
+        public_key: String::new(),
+        preshared_key: None,
+        endpoint,
+        allowed_ips: allowed,
+        keepalive: 0,
+        ovpn: Some(Ovpn {
+            config,
+            username,
+            password,
+        }),
+        learned: Learned::default(),
         id,
     })
 }
@@ -415,10 +715,10 @@ pub fn overlaps(vpns: &[&Vpn]) -> Vec<(String, String, String, String)> {
     let items: Vec<(&str, Cidr)> = vpns
         .iter()
         .flat_map(|v| {
-            v.allowed_ips
-                .iter()
+            v.all_cidrs()
+                .into_iter()
                 .filter(|n| n.prefix() > 0)
-                .map(move |n| (v.id.as_str(), *n))
+                .map(move |n| (v.id.as_str(), n))
         })
         .collect();
     let mut out = vec![];
@@ -474,13 +774,16 @@ pub fn resolve_endpoint(endpoint: &str) -> Result<String, String> {
     })
 }
 
-/// A link's status: up (handshake in the last 180 s), connecting, or error.
+/// A link's status: up (handshake in the last 180 s; OpenVPN: connected), connecting, or error.
+/// OpenVPN also: what its server pushed, and whether its interface is there yet.
 pub struct LinkStatus {
     pub state: &'static str,
     pub handshake: Option<i64>,
     pub rx: u64,
     pub tx: u64,
     pub error: Option<String>,
+    pub pushed: Option<Pushed>,
+    pub ready: bool,
 }
 
 impl LinkStatus {
@@ -491,6 +794,8 @@ impl LinkStatus {
             rx: 0,
             tx: 0,
             error: Some(e.into()),
+            pushed: None,
+            ready: false,
         }
     }
 }
@@ -708,6 +1013,8 @@ impl Link for WgGoLink {
             rx: field("rx_bytes").max(0) as u64,
             tx: field("tx_bytes").max(0) as u64,
             error: None,
+            pushed: None,
+            ready: true,
         }
     }
 
@@ -739,10 +1046,436 @@ impl Drop for WgGoLink {
     }
 }
 
+// ---------------- the OpenVPN process ----------------
+
+/// A value for the OpenVPN management interface: double quotes, backslash escapes.
+pub fn mgmt_quote(value: &str) -> String {
+    format!("\"{}\"", value.replace('\\', "\\\\").replace('"', "\\\""))
+}
+
+/// What an OpenVPN server set at connect time, from the management interface's UPDOWN:UP env:
+/// the IPv4 routes through the VPN (net_gateway ones are exceptions: left out), 0.0.0.0/0 when it
+/// redirected the gateway, and its DNS servers and domains.
+pub fn pushed_from_env(env: &HashMap<String, String>, redirect: bool) -> Pushed {
+    let mut p = Pushed::default();
+    let net_gw = env.get("route_net_gateway");
+    let mut n = 1;
+    while let Some(net) = env.get(&format!("route_network_{n}")) {
+        let mask = env
+            .get(&format!("route_netmask_{n}"))
+            .map_or("255.255.255.255", String::as_str);
+        let gw = env.get(&format!("route_gateway_{n}"));
+        n += 1;
+        if gw.is_some() && gw == net_gw {
+            continue;
+        }
+        let (Ok(addr), Ok(m)) = (net.parse::<Ipv4Addr>(), mask.parse::<Ipv4Addr>()) else {
+            continue;
+        };
+        let bits = u32::from(m);
+        if bits.leading_ones() + bits.trailing_zeros() != 32 {
+            continue;
+        }
+        if let Ok(c) = Cidr::parse(&format!("{addr}/{}", bits.leading_ones())) {
+            if !p.routes.contains(&c) && p.routes.len() < 64 {
+                p.routes.push(c);
+            }
+        }
+    }
+    if redirect {
+        let all = Cidr::parse("0.0.0.0/0").unwrap();
+        if !p.routes.contains(&all) {
+            p.routes.push(all);
+        }
+    }
+    let mut n = 1;
+    while let Some(opt) = env.get(&format!("foreign_option_{n}")) {
+        n += 1;
+        let w: Vec<&str> = opt.split_whitespace().collect();
+        if w.len() != 3 || w[0] != "dhcp-option" {
+            continue;
+        }
+        if w[1] == "DNS" {
+            if let Ok(ip) = w[2].parse::<IpAddr>() {
+                let ip = ip.to_string();
+                if !p.dns.contains(&ip) && p.dns.len() < 8 {
+                    p.dns.push(ip);
+                }
+            }
+        } else if matches!(w[1], "DOMAIN" | "DOMAIN-SEARCH" | "ADAPTER_DOMAIN_SUFFIX") {
+            let d = w[2].trim_matches('.').to_lowercase();
+            if !p.domains.contains(&d) && p.domains.len() < 8 {
+                p.domains.push(d);
+            }
+        }
+    }
+    p
+}
+
+/// An OpenVPN process as its management socket tells it.
+pub struct OvpnState {
+    pub state: &'static str,
+    pub connected_at: Option<i64>,
+    pub rx: u64,
+    pub tx: u64,
+    pub error: Option<String>,
+    pub ready: bool,
+    pub pushed: Option<Pushed>,
+    redirect: bool,
+    env: Option<HashMap<String, String>>,
+}
+
+impl Default for OvpnState {
+    fn default() -> Self {
+        Self {
+            state: "connecting",
+            connected_at: None,
+            rx: 0,
+            tx: 0,
+            error: None,
+            ready: false,
+            pushed: None,
+            redirect: false,
+            env: None,
+        }
+    }
+}
+
+impl OvpnState {
+    /// One line from the management socket. Returns what to answer, and whether the interface
+    /// just came up.
+    pub fn line(
+        &mut self,
+        line: &str,
+        username: Option<&str>,
+        password: Option<&str>,
+    ) -> (Option<String>, bool) {
+        if let Some(kv) = line.strip_prefix(">UPDOWN:ENV,") {
+            let Some(env) = self.env.as_mut() else {
+                return (None, false);
+            };
+            let (k, v) = kv.split_once('=').unwrap_or((kv, ""));
+            if k == "END" {
+                let env = self.env.take().unwrap_or_default();
+                self.pushed = Some(pushed_from_env(&env, self.redirect));
+                self.ready = true;
+                return (None, true);
+            }
+            env.insert(k.to_string(), v.to_string());
+            return (None, false);
+        }
+        if line == ">UPDOWN:UP" {
+            self.env = Some(HashMap::new());
+        } else if line.starts_with(">HOLD:") {
+            return (Some("hold release\n".into()), false); // after every restart too
+        } else if line.starts_with(">PASSWORD:Need 'Auth'") {
+            return match (username, password) {
+                (Some(u), Some(p)) => (
+                    Some(format!(
+                        "username \"Auth\" {}\npassword \"Auth\" {}\n",
+                        mgmt_quote(u),
+                        mgmt_quote(p)
+                    )),
+                    false,
+                ),
+                _ => {
+                    self.error = Some("Username and password needed.".into());
+                    (Some("signal SIGTERM\n".into()), false)
+                }
+            };
+        } else if line.starts_with(">PASSWORD:Need ") {
+            self.error = Some("Key password needed.".into());
+            return (Some("signal SIGTERM\n".into()), false);
+        } else if line.starts_with(">PASSWORD:Verification Failed") {
+            self.error = Some("Username or password not accepted.".into());
+        } else if let Some(rest) = line.strip_prefix(">STATE:") {
+            let f: Vec<&str> = rest.split(',').collect();
+            if f.get(1) == Some(&"CONNECTED") {
+                self.state = "up";
+                self.error = None;
+                self.connected_at = Some(f[0].parse().unwrap_or(now_s() as i64));
+            } else {
+                self.state = "connecting";
+                self.connected_at = None;
+                if f.get(1) == Some(&"GET_CONFIG") {
+                    self.redirect = false; // a new push follows
+                }
+            }
+        } else if let Some(rest) = line.strip_prefix(">BYTECOUNT:") {
+            if let Some((a, b)) = rest.split_once(',') {
+                if let (Ok(a), Ok(b)) = (a.parse(), b.parse()) {
+                    (self.rx, self.tx) = (a, b);
+                }
+            }
+        } else if let Some(rest) = line.strip_prefix(">LOG:") {
+            let f: Vec<&str> = rest.splitn(3, ',').collect();
+            let msg = f.get(2).copied().unwrap_or_default();
+            if msg.contains("PUSH_REPLY")
+                && msg
+                    .split(',')
+                    .any(|o| o.trim().starts_with("redirect-gateway"))
+            {
+                self.redirect = true;
+            } else if msg.contains("AUTH_FAILED") {
+                self.error = Some("Username or password not accepted.".into());
+            } else if f.get(1) == Some(&"F") {
+                self.error = Some(msg.trim().chars().take(150).collect());
+            }
+        }
+        (None, false)
+    }
+}
+
+/// One VPN as an `openvpn` process with its own TUN interface. The config reaches it through a
+/// pipe (--config /dev/fd/N) and the username and password over its management socket when it
+/// asks: none of it is written to disk. It sets its interface's address and MTU; the routes are
+/// ours (--route-noexec): those it would add come back over the management socket as the VPN's
+/// reaches.
+pub struct OpenVpnLink {
+    v: Vpn,
+    ifname: String,
+    binary: PathBuf,
+    child: Option<Child>,
+    dir: Option<PathBuf>,
+    sock: Option<UnixStream>,
+    shared: Arc<Mutex<OvpnState>>,
+    tail: Arc<Mutex<VecDeque<String>>>,
+}
+
+impl OpenVpnLink {
+    pub fn new(v: &Vpn, ifname: &str, binary: &str) -> Result<Self, String> {
+        let binary =
+            which(binary).ok_or_else(|| format!("{} is not installed", basename(binary)))?;
+        Ok(Self {
+            v: v.clone(),
+            ifname: ifname.to_string(),
+            binary,
+            child: None,
+            dir: None,
+            sock: None,
+            shared: Arc::new(Mutex::new(OvpnState::default())),
+            tail: Arc::new(Mutex::new(VecDeque::new())),
+        })
+    }
+
+    fn fail(&mut self, e: String) -> Result<(), String> {
+        self.down();
+        Err(e)
+    }
+
+    fn spawn(&mut self, sock: &Path) -> Result<(), String> {
+        use std::os::unix::io::FromRawFd;
+        use std::os::unix::process::CommandExt;
+        let ovpn = self.v.ovpn.as_ref().ok_or("not an OpenVPN profile")?;
+        let mut fds = [0i32; 2];
+        if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
+            return Err("openvpn did not start".into());
+        }
+        let (r, w) = (fds[0], fds[1]);
+        let read_end = unsafe { std::fs::File::from_raw_fd(r) };
+        {
+            // fits the pipe's 64 KiB (OVPN_CONF_MAX); closed before openvpn reads it
+            let mut write_end = unsafe { std::fs::File::from_raw_fd(w) };
+            write_end
+                .write_all(ovpn.config.as_bytes())
+                .map_err(|e| e.to_string())?;
+        }
+        let mut cmd = Command::new(&self.binary);
+        cmd.arg("--config")
+            .arg(format!("/dev/fd/{r}"))
+            .args(["--dev", &self.ifname, "--dev-type", "tun", "--persist-tun"])
+            .args(["--route-noexec", "--script-security", "1", "--auth-nocache"])
+            .arg("--management")
+            .arg(sock)
+            .arg("unix")
+            .args(["--management-hold", "--management-query-passwords"])
+            .args(["--management-up-down", "--verb", "3"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        // the read end, and only it, stays open in openvpn
+        unsafe {
+            cmd.pre_exec(move || {
+                if libc::fcntl(r, libc::F_SETFD, 0) == -1 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let mut child = cmd
+            .spawn()
+            .map_err(|_| "openvpn did not start".to_string())?;
+        drop(read_end);
+        if let Some(out) = child.stdout.take() {
+            let tail = self.tail.clone();
+            std::thread::spawn(move || {
+                for line in BufReader::new(out).lines().map_while(Result::ok) {
+                    let mut t = tail.lock().unwrap();
+                    if t.len() >= 20 {
+                        t.pop_front();
+                    }
+                    t.push_back(line);
+                }
+            });
+        }
+        self.child = Some(child);
+        Ok(())
+    }
+
+    fn why(&self) -> String {
+        let tail = self.tail.lock().unwrap();
+        tail.iter()
+            .rev()
+            .find_map(|t| {
+                t.split_once("Options error:")
+                    .map(|(_, e)| e.trim().to_string())
+            })
+            .map(|e| format!("openvpn: {}", e.chars().take(150).collect::<String>()))
+            .unwrap_or_else(|| "openvpn did not start".into())
+    }
+}
+
+fn ovpn_reader(
+    stream: UnixStream,
+    mut writer: UnixStream,
+    shared: Arc<Mutex<OvpnState>>,
+    creds: (Option<String>, Option<String>),
+    ifname: String,
+) {
+    for line in BufReader::new(stream).lines().map_while(Result::ok) {
+        let line = line.trim_end_matches('\r');
+        let (answer, went_up) =
+            shared
+                .lock()
+                .unwrap()
+                .line(line, creds.0.as_deref(), creds.1.as_deref());
+        if let Some(a) = answer {
+            let _ = writer.write_all(a.as_bytes());
+        }
+        if went_up {
+            // replies come back on this interface from anywhere: loose reverse-path check
+            let _ = std::fs::write(format!("/proc/sys/net/ipv4/conf/{ifname}/rp_filter"), "2");
+        }
+    }
+}
+
+impl Link for OpenVpnLink {
+    fn up(&mut self) -> Result<(), String> {
+        use std::os::unix::fs::DirBuilderExt;
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.subsec_nanos());
+        let dir = std::env::temp_dir().join(format!(
+            "smxovpn-{}-{}-{nanos}",
+            std::process::id(),
+            self.ifname
+        ));
+        // 0700; holds the management socket only
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&dir)
+            .map_err(|e| format!("openvpn did not start: {e}"))?;
+        self.dir = Some(dir.clone());
+        let sock = dir.join("m");
+        if let Err(e) = self.spawn(&sock) {
+            return self.fail(e);
+        }
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !sock.exists() {
+            let ended = self
+                .child
+                .as_mut()
+                .is_none_or(|c| !matches!(c.try_wait(), Ok(None)));
+            if ended || Instant::now() > deadline {
+                std::thread::sleep(Duration::from_millis(100));
+                let e = self.why();
+                return self.fail(e);
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let stream = match UnixStream::connect(&sock) {
+            Ok(s) => s,
+            Err(e) => return self.fail(format!("openvpn management: {e}")),
+        };
+        let (reader, mut writer) = match (stream.try_clone(), stream.try_clone()) {
+            (Ok(r), Ok(w)) => (r, w),
+            _ => return self.fail("openvpn management: no socket".into()),
+        };
+        if let Err(e) = writer.write_all(b"state on\nbytecount 5\nlog on\nhold release\n") {
+            return self.fail(format!("openvpn management: {e}"));
+        }
+        let ovpn = self.v.ovpn.clone();
+        let creds = ovpn.map(|o| (o.username, o.password)).unwrap_or_default();
+        let (shared, ifname) = (self.shared.clone(), self.ifname.clone());
+        std::thread::spawn(move || ovpn_reader(reader, writer, shared, creds, ifname));
+        self.sock = Some(stream);
+        Ok(())
+    }
+
+    fn status(&mut self) -> LinkStatus {
+        let running = self
+            .child
+            .as_mut()
+            .is_some_and(|c| matches!(c.try_wait(), Ok(None)));
+        let st = self.shared.lock().unwrap();
+        if !running {
+            return LinkStatus::error(
+                st.error
+                    .clone()
+                    .unwrap_or_else(|| "OpenVPN process ended".into()),
+            );
+        }
+        LinkStatus {
+            state: if st.state == "up" { "up" } else { "connecting" },
+            handshake: st.connected_at,
+            rx: st.rx,
+            tx: st.tx,
+            error: None,
+            pushed: st.pushed.clone(),
+            ready: st.ready,
+        }
+    }
+
+    fn down(&mut self) {
+        if let Some(s) = self.sock.take() {
+            let _ = s.shutdown(std::net::Shutdown::Both);
+        }
+        if let Some(mut c) = self.child.take() {
+            if matches!(c.try_wait(), Ok(None)) {
+                // the TUN interface goes with the process
+                unsafe { libc::kill(c.id() as libc::pid_t, libc::SIGTERM) };
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while matches!(c.try_wait(), Ok(None)) && Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                if matches!(c.try_wait(), Ok(None)) {
+                    let _ = c.kill();
+                }
+            }
+            let _ = c.wait();
+        }
+        if let Some(d) = self.dir.take() {
+            let _ = std::fs::remove_dir_all(d);
+        }
+    }
+
+    fn ifname(&self) -> &str {
+        &self.ifname
+    }
+}
+
+impl Drop for OpenVpnLink {
+    fn drop(&mut self) {
+        self.down();
+    }
+}
+
 /// --vpn-backend test: a VPN that is "up" without any process, interface or route (for tests).
+/// An OpenVPN one reports as pushed what its config's `#satmux-test-push` comments name.
 pub struct TestLink {
     ifname: String,
     since: i64,
+    pushed: Option<Pushed>,
 }
 
 impl TestLink {
@@ -750,7 +1483,36 @@ impl TestLink {
         Self {
             ifname: ifname.to_string(),
             since: now_s() as i64,
+            pushed: None,
         }
+    }
+
+    pub fn for_vpn(v: &Vpn, ifname: &str) -> Self {
+        let mut link = Self::new(ifname);
+        if let Some(o) = &v.ovpn {
+            let (mut env, mut redirect, mut n, mut m) = (HashMap::new(), false, 0, 0);
+            for line in o.config.lines() {
+                let w: Vec<&str> = line.split_whitespace().collect();
+                if w.first() != Some(&"#satmux-test-push") {
+                    continue;
+                }
+                match w.get(1) {
+                    Some(&"route") if w.len() >= 4 => {
+                        n += 1;
+                        env.insert(format!("route_network_{n}"), w[2].to_string());
+                        env.insert(format!("route_netmask_{n}"), w[3].to_string());
+                    }
+                    Some(&"redirect-gateway") => redirect = true,
+                    Some(&"dhcp-option") => {
+                        m += 1;
+                        env.insert(format!("foreign_option_{m}"), w[1..].join(" "));
+                    }
+                    _ => {}
+                }
+            }
+            link.pushed = Some(pushed_from_env(&env, redirect));
+        }
+        link
     }
 }
 
@@ -765,6 +1527,8 @@ impl Link for TestLink {
             rx: 0,
             tx: 0,
             error: None,
+            pushed: self.pushed.clone(),
+            ready: true,
         }
     }
     fn down(&mut self) {}
@@ -794,6 +1558,8 @@ struct Running {
     link: Box<dyn Link>,
     /// Changes when the link is started again (a new interface: its routes go in again).
     seq: u64,
+    /// Whether its interface is there (OpenVPN: only once it connected).
+    ready: bool,
 }
 
 /// What is installed for one device address: (range, VPN id, link seq or 0 for a blackhole).
@@ -828,6 +1594,8 @@ pub struct VpnManager {
     any_applied: AtomicBool,
     any_vpn: AtomicBool,
     any_choice: AtomicBool,
+    /// Set when what a VPN reaches or whether its interface is there changed: routes go in again.
+    dirty: AtomicBool,
 }
 
 impl VpnManager {
@@ -848,7 +1616,13 @@ impl VpnManager {
             any_applied: AtomicBool::new(false),
             any_vpn: AtomicBool::new(false),
             any_choice: AtomicBool::new(false),
+            dirty: AtomicBool::new(false),
         }
+    }
+
+    /// Whether the routes must go in again since the last call (status() found a change).
+    pub fn take_dirty(&self) -> bool {
+        self.dirty.swap(false, Ordering::Relaxed)
     }
 
     pub fn routing(&self) -> bool {
@@ -911,10 +1685,14 @@ impl VpnManager {
         }
         let old = std::mem::take(&mut st.vpns);
         for o in &old {
-            let keep = want
-                .iter()
+            let kept = want
+                .iter_mut()
                 .find(|w| w.id == o.id)
-                .is_some_and(|w| w.same_connection(o));
+                .filter(|w| w.same_connection(o));
+            let keep = kept.is_some();
+            if let Some(w) = kept {
+                w.learned = o.learned.clone(); // same tunnel: what it pushed still holds
+            }
             if !keep {
                 if let Some(mut r) = st.links.remove(&o.id) {
                     r.link.down();
@@ -947,12 +1725,16 @@ impl VpnManager {
             st.errors.insert(v.id.clone(), self.unavailable.clone());
             return;
         }
+        if let Some(x) = st.vpns.iter_mut().find(|x| x.id == v.id) {
+            x.learned = Learned::default(); // a new tunnel: its server pushes again
+        }
         let res = (self.make_link)(v, &v.ifname()).and_then(|mut link| link.up().map(|_| link));
         match res {
             Ok(link) => {
                 st.link_seq += 1;
                 let seq = st.link_seq;
-                st.links.insert(v.id.clone(), Running { link, seq });
+                let ready = v.ovpn.is_none();
+                st.links.insert(v.id.clone(), Running { link, seq, ready });
                 st.errors.remove(&v.id);
                 log(&format!("VPN {} up", v.label));
             }
@@ -1082,14 +1864,18 @@ impl VpnManager {
 
     // --- status, for the push report
 
-    /// id -> {state: up | connecting | error, handshake_age, rx, tx, error} (blocking). None when a
-    /// push is being applied right now.
+    /// id -> {state: up | connecting | error, handshake_age, rx, tx, error} (blocking). OpenVPN
+    /// also: the routes, DNS servers and domains its server pushed, and handshake_age counts from
+    /// when it connected. When what a VPN reaches or whether its interface is there changed, the
+    /// devices' routes are worked out again (take_dirty). None when a push is being applied now.
     pub fn status(&self) -> Option<Value> {
         let mut st = self.state.try_lock().ok()?;
         let now = now_s();
         let mut out = HashMap::new();
         let mut doc = Map::new();
+        let mut moved = false;
         for v in st.vpns.clone() {
+            let mut pushed = None;
             let s = match st.links.get_mut(&v.id) {
                 None => {
                     let e = st
@@ -1101,6 +1887,12 @@ impl VpnManager {
                 }
                 Some(r) => {
                     let s = r.link.status();
+                    let ready = s.ready && s.state != "error";
+                    if ready != r.ready {
+                        r.ready = ready;
+                        moved = true;
+                    }
+                    pushed = s.pushed;
                     let age = s.handshake.map(|h| (now - h as f64).max(0.0) as i64);
                     let mut o = json!({"state": s.state, "handshake_age": age});
                     match s.error {
@@ -1113,10 +1905,34 @@ impl VpnManager {
                     o
                 }
             };
+            let mut s = s;
+            if let Some(x) = st.vpns.iter_mut().find(|x| x.id == v.id) {
+                if pushed.is_some() && pushed != x.learned.0 {
+                    x.learned = Learned(pushed);
+                    moved = true;
+                }
+                if let (Some(p), Some(o)) = (&x.learned.0, s.as_object_mut()) {
+                    o.insert(
+                        "routes".into(),
+                        json!(p.routes.iter().map(Cidr::to_string).collect::<Vec<_>>()),
+                    );
+                    o.insert("dns".into(), json!(p.dns));
+                    o.insert("domains".into(), json!(p.domains));
+                }
+            }
             doc.insert(v.id.clone(), s.clone());
             out.insert(v.id.clone(), s);
         }
         st.status_cached = out;
+        if moved {
+            // kept as chosen: a VPN may reach more now
+            let choices: Vec<(String, Choice)> = st.choice.clone().into_iter().collect();
+            for (d, c) in choices {
+                let r = routes(&st.vpns, c.exit.as_deref(), &c.on);
+                st.routes.insert(d, r);
+            }
+            self.dirty.store(true, Ordering::Relaxed);
+        }
         self.after_change(&st);
         Some(Value::Object(doc))
     }
@@ -1160,7 +1976,7 @@ impl VpnManager {
             let target: Installed = routes
                 .iter()
                 .map(|(n, vid)| {
-                    let seq = st.links.get(vid).map_or(0, |r| r.seq);
+                    let seq = st.links.get(vid).filter(|r| r.ready).map_or(0, |r| r.seq);
                     (n.to_string(), vid.clone(), seq)
                 })
                 .collect();
@@ -1191,7 +2007,7 @@ impl VpnManager {
                 "metric",
                 FALLBACK_METRIC,
             ]);
-            if let Some(r) = st.links.get(vid) {
+            if let Some(r) = st.links.get(vid).filter(|r| r.ready) {
                 self.run(&[
                     "ip",
                     "route",
@@ -1282,8 +2098,9 @@ fn device_doc(st: &State, device: &str) -> Value {
                     })
                 });
             json!({"id": v.id, "label": v.label, "exit": v.is_exit(),
-                   "cidrs": v.allowed_ips.iter().map(Cidr::to_string).collect::<Vec<_>>(),
-                   "dns": v.dns, "domains": v.domains, "state": state})
+                   "cidrs": v.all_cidrs().iter().map(Cidr::to_string).collect::<Vec<_>>(),
+                   "dns": v.all_of(&v.dns, |p| &p.dns),
+                   "domains": v.all_of(&v.domains, |p| &p.domains), "state": state})
         })
         .collect();
     let overlaps: Vec<Value> = overlaps(&chosen)
@@ -1354,6 +2171,8 @@ pub(crate) mod tests {
                 rx: 10,
                 tx: 20,
                 error: None,
+                pushed: None,
+                ready: true,
             }
         }
         fn down(&mut self) {
@@ -1418,7 +2237,8 @@ pub(crate) mod tests {
         for (field, value, err) in [
             ("id", json!("bad id!"), "bad id"),
             ("id", json!("x".repeat(17)), "bad id"),
-            ("type", json!("openvpn"), "bad type"),
+            ("type", json!("pptp"), "bad type"),
+            ("type", json!("openvpn"), "bad fields"), // no config
         ] {
             let mut r = relay_vpn("office", &["198.51.100.0/24"], &[], "x");
             r[field] = value;
@@ -1804,6 +2624,367 @@ pub(crate) mod tests {
         assert_eq!(link.status().state, "error");
         assert!(
             !Path::new("/sys/class/net/smxvwgtest").exists(),
+            "the interface goes with the process"
+        );
+    }
+
+    pub fn relay_ovpn(
+        id: &str,
+        cidrs: &[&str],
+        pushes: &[&str],
+        creds: Option<(&str, &str)>,
+    ) -> Value {
+        let mut config = String::from("client\nremote vpn.example.com 1194\nauth-user-pass\n");
+        for p in pushes {
+            config.push_str(&format!("#satmux-test-push {p}\n"));
+        }
+        config.push_str(
+            "<ca>\n-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n</ca>\n",
+        );
+        let mut o = json!({"config": config});
+        if let Some((u, p)) = creds {
+            o["username"] = json!(u);
+            o["password"] = json!(p);
+        }
+        json!({"id": id, "label": id, "type": "openvpn", "devices": ["phone"],
+               "interface": {"dns": ["198.51.100.1"], "domains": []},
+               "peer": {"endpoint": "vpn.example.com:1194", "proto": "udp", "allowed_ips": cidrs},
+               "openvpn": o})
+    }
+
+    fn strs(c: &[Cidr]) -> Vec<String> {
+        c.iter().map(Cidr::to_string).collect()
+    }
+
+    #[test]
+    fn openvpn_entries_like_python() {
+        let v = parse_vpn(&relay_ovpn(
+            "office",
+            &["198.51.100.0/24"],
+            &[],
+            Some(("alice", "s3cret")),
+        ))
+        .unwrap();
+        let o = v.ovpn.as_ref().unwrap();
+        assert_eq!(
+            (o.username.as_deref(), o.password.as_deref()),
+            (Some("alice"), Some("s3cret"))
+        );
+        assert_eq!(
+            (v.kind.as_str(), v.endpoint.as_str()),
+            ("openvpn", "vpn.example.com:1194")
+        );
+        assert!(!v.is_exit() && v.cidrs().count() == 1);
+        let mut bad = relay_ovpn("x", &[], &[], None);
+        bad["openvpn"]["config"] = json!("client\nup /bin/sh\n");
+        assert!(parse_vpn(&bad).is_err());
+        let mut bad = relay_ovpn("x", &[], &[], None);
+        bad["openvpn"]["password"] = json!("a\nb");
+        assert_eq!(parse_vpn(&bad).err().unwrap(), "bad password");
+        let mut bad = relay_ovpn("x", &[], &[], None);
+        bad["peer"]["endpoint"] = json!("vpn.example.com");
+        assert_eq!(parse_vpn(&bad).err().unwrap(), "bad endpoint");
+        for config in [
+            "client\nup /bin/sh\n",
+            "client\n\"up\" /bin/sh\n",
+            "client\n--up /bin/sh\n",
+            "client\nUP x\n",
+            "client\nauth-user-pass /etc/shadow\n",
+            "client\nca /etc/ssl/ca.pem\n",
+            "client\n<up>\nx\n</up>\n",
+            "client\n<ca>\nx\n",
+            "client\n<ca>\n<key>\n</ca>\n",
+            "client\ndev tap\n",
+            "",
+        ] {
+            assert!(ovpn_check(config).is_err(), "{config}");
+        }
+        assert!(ovpn_check(&"x".repeat(40000)).is_err());
+        assert!(ovpn_check("client\nremote vpn.example.com 1194\nkey-direction 1\n<tls-crypt>\nab\n</tls-crypt>\n#satmux-test-push x\n").is_ok());
+    }
+
+    #[test]
+    fn management_lines() {
+        assert_eq!(mgmt_quote("pa ss\"wo\\rd"), "\"pa ss\\\"wo\\\\rd\"");
+        let mut st = OvpnState::default();
+        let creds = (Some("alice"), Some("pa ss\"word"));
+        let mut sent = vec![];
+        let mut up = false;
+        for line in [
+            ">HOLD:Waiting for hold release:0",
+            ">PASSWORD:Need 'Auth' username/password",
+            ">STATE:1797233979,GET_CONFIG,,,,,,",
+            ">LOG:1797233979,,PUSH: Received control message: 'PUSH_REPLY,route 203.0.113.0 255.255.255.128,redirect-gateway def1'",
+            ">UPDOWN:UP",
+            ">UPDOWN:ENV,route_network_1=203.0.113.0",
+            ">UPDOWN:ENV,route_netmask_1=255.255.255.128",
+            ">UPDOWN:ENV,route_gateway_1=198.51.100.1",
+            ">UPDOWN:ENV,route_network_2=203.0.113.0",
+            ">UPDOWN:ENV,route_netmask_2=255.255.255.0",
+            ">UPDOWN:ENV,route_gateway_2=192.0.2.1",
+            ">UPDOWN:ENV,route_net_gateway=192.0.2.1",
+            ">UPDOWN:ENV,foreign_option_1=dhcp-option DNS 198.51.100.1",
+            ">UPDOWN:ENV,foreign_option_2=dhcp-option DOMAIN Corp.Example.com",
+            ">UPDOWN:ENV,END",
+            ">STATE:1797233980,CONNECTED,SUCCESS,198.51.100.2,203.0.113.9,1194,,",
+            ">BYTECOUNT:2304,2339",
+        ] {
+            let (a, u) = st.line(line, creds.0, creds.1);
+            sent.extend(a);
+            up |= u;
+        }
+        assert_eq!(
+            sent,
+            vec![
+                "hold release\n",
+                "username \"Auth\" \"alice\"\npassword \"Auth\" \"pa ss\\\"word\"\n"
+            ]
+        );
+        assert!(up && st.ready);
+        assert_eq!(
+            (st.state, st.connected_at, st.rx, st.tx),
+            ("up", Some(1797233980), 2304, 2339)
+        );
+        let p = st.pushed.clone().unwrap();
+        assert_eq!(strs(&p.routes), vec!["203.0.113.0/25", "0.0.0.0/0"]);
+        assert_eq!(
+            (p.dns, p.domains),
+            (
+                vec!["198.51.100.1".to_string()],
+                vec!["corp.example.com".to_string()]
+            )
+        );
+        st.line(
+            ">STATE:1797233990,RECONNECTING,ping-restart,,,,,",
+            None,
+            None,
+        );
+        assert_eq!(
+            (st.state, st.connected_at, st.ready),
+            ("connecting", None, true)
+        );
+        st.line(">PASSWORD:Verification Failed: 'Auth'", None, None);
+        assert_eq!(
+            st.error.as_deref(),
+            Some("Username or password not accepted.")
+        );
+        let (a, _) = st.line(">PASSWORD:Need 'Auth' username/password", None, None);
+        assert_eq!(
+            (a.as_deref(), st.error.as_deref()),
+            (
+                Some("signal SIGTERM\n"),
+                Some("Username and password needed.")
+            )
+        );
+    }
+
+    struct FakeOvpn {
+        ifname: String,
+        now: Arc<Mutex<(Option<Pushed>, bool)>>,
+    }
+
+    impl Link for FakeOvpn {
+        fn up(&mut self) -> Result<(), String> {
+            Ok(())
+        }
+        fn status(&mut self) -> LinkStatus {
+            let (pushed, ready) = self.now.lock().unwrap().clone();
+            LinkStatus {
+                state: if ready { "up" } else { "connecting" },
+                handshake: ready.then(|| now_s() as i64 - 7),
+                rx: 1,
+                tx: 2,
+                error: None,
+                pushed,
+                ready,
+            }
+        }
+        fn down(&mut self) {}
+        fn ifname(&self) -> &str {
+            &self.ifname
+        }
+    }
+
+    #[test]
+    fn pushed_routes_become_reaches_and_routes_wait_for_the_interface() {
+        let now = Arc::new(Mutex::new((None, false)));
+        let cmds = Arc::new(Mutex::new(vec![]));
+        let (n2, c2) = (now.clone(), cmds.clone());
+        let make: MakeLink = Box::new(move |_, ifname| {
+            Ok(Box::new(FakeOvpn {
+                ifname: ifname.to_string(),
+                now: n2.clone(),
+            }) as Box<dyn Link>)
+        });
+        let run: Run = Box::new(move |c| c2.lock().unwrap().push(c.join(" ")));
+        let m = VpnManager::new(
+            make,
+            Some(run),
+            Some(Cidr::parse("192.0.2.0/24").unwrap()),
+            "",
+        );
+        assert!(m.configure(&[relay_ovpn("office", &["198.51.100.0/24"], &[], None)]));
+        m.status();
+        assert!(!m.take_dirty());
+        assert_eq!(
+            m.report()["office"],
+            json!({"state": "connecting", "handshake_age": null, "rx": 1, "tx": 2})
+        );
+        assert_eq!(
+            m.select(Some("phone"), br#"{"on": ["office"]}"#).0,
+            "200 OK"
+        );
+        let sessions: HashMap<Ipv4Addr, String> = [(ip("192.0.2.5"), "phone".to_string())].into();
+        m.sync_sessions(&sessions, 1);
+        let t = TABLE_BASE + 5;
+        assert!(cmds.lock().unwrap().contains(&format!(
+            "ip route replace blackhole 198.51.100.0/24 table {t} metric 4096"
+        )));
+        assert!(
+            !cmds
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|c| c.contains(" dev smxvoffice ")),
+            "no interface yet"
+        );
+        // it connects: the server pushed a range and the gateway
+        let env: HashMap<String, String> = [
+            ("route_network_1", "203.0.113.0"),
+            ("route_netmask_1", "255.255.255.128"),
+            ("foreign_option_1", "dhcp-option DNS 203.0.113.129"),
+        ]
+        .iter()
+        .map(|(a, b)| (a.to_string(), b.to_string()))
+        .collect();
+        *now.lock().unwrap() = (Some(pushed_from_env(&env, true)), true);
+        let st = m.status().unwrap();
+        assert_eq!(st["office"]["state"], json!("up"));
+        assert_eq!(st["office"]["handshake_age"], json!(7));
+        assert_eq!(
+            st["office"]["routes"],
+            json!(["203.0.113.0/25", "0.0.0.0/0"])
+        );
+        assert_eq!(st["office"]["dns"], json!(["203.0.113.129"]));
+        assert!(m.take_dirty() && !m.take_dirty());
+        cmds.lock().unwrap().clear();
+        m.sync_sessions(&sessions, 2);
+        assert_eq!(
+            cmds.lock().unwrap()[..7].to_vec(),
+            vec![
+                format!("ip route flush table {t}"),
+                format!("ip route replace blackhole 203.0.113.0/25 table {t} metric 4096"),
+                format!("ip route replace 203.0.113.0/25 dev smxvoffice table {t}"),
+                format!("ip route replace blackhole 198.51.100.0/24 table {t} metric 4096"),
+                format!("ip route replace 198.51.100.0/24 dev smxvoffice table {t}"),
+                format!("ip route replace blackhole 0.0.0.0/0 table {t} metric 4096"),
+                format!("ip route replace 0.0.0.0/0 dev smxvoffice table {t}"),
+            ]
+        );
+        let doc = m.device_doc("phone");
+        assert_eq!(
+            doc["vpns"][0]["cidrs"],
+            json!(["198.51.100.0/24", "203.0.113.0/25", "0.0.0.0/0"])
+        );
+        assert_eq!(
+            doc["vpns"][0]["dns"],
+            json!(["198.51.100.1", "203.0.113.129"])
+        );
+        assert_eq!(doc["vpns"][0]["exit"], json!(true));
+        assert_eq!(
+            m.report()["office"]["routes"],
+            json!(["203.0.113.0/25", "0.0.0.0/0"])
+        );
+        // a new label keeps the tunnel and what it learned
+        let mut renamed = relay_ovpn("office", &["198.51.100.0/24"], &[], None);
+        renamed["label"] = json!("HQ");
+        assert!(m.configure(&[renamed]));
+        assert_eq!(m.device_doc("phone")["vpns"][0]["exit"], json!(true));
+    }
+
+    #[test]
+    fn the_test_backend_reports_pushes() {
+        let v = parse_vpn(&relay_ovpn(
+            "office",
+            &[],
+            &[
+                "route 203.0.113.0 255.255.255.128",
+                "dhcp-option DNS 203.0.113.1",
+            ],
+            None,
+        ))
+        .unwrap();
+        let s = TestLink::for_vpn(&v, "smxvoffice").status();
+        let p = s.pushed.unwrap();
+        assert_eq!(
+            (strs(&p.routes), p.dns),
+            (
+                vec!["203.0.113.0/25".to_string()],
+                vec!["203.0.113.1".to_string()]
+            )
+        );
+    }
+
+    #[test]
+    fn missing_openvpn_is_named() {
+        let v = parse_vpn(&relay_ovpn("office", &[], &[], None)).unwrap();
+        let e = OpenVpnLink::new(&v, "smxvoffice", "/nonexistent/openvpn")
+            .err()
+            .unwrap();
+        assert_eq!(e, "openvpn is not installed");
+    }
+
+    /// A real openvpn against a server already running (tests/ovpn_real.py starts one in a
+    /// container): needs root, /dev/net/tun, openvpn in PATH and SATMUX_OVPN_TEST=1 with the
+    /// client config in SATMUX_OVPN_CONFIG and its sign-in in SATMUX_OVPN_USER / _PASSWORD.
+    #[test]
+    fn real_openvpn() {
+        if std::env::var("SATMUX_OVPN_TEST").is_err() {
+            return;
+        }
+        let env = |k: &str| std::env::var(k).unwrap();
+        let config = std::fs::read_to_string(env("SATMUX_OVPN_CONFIG")).unwrap();
+        let raw = json!({"id": "rust", "label": "Rust", "type": "openvpn", "devices": [],
+                         "interface": {"dns": [], "domains": []},
+                         "peer": {"endpoint": "127.0.0.1:11940", "allowed_ips": []},
+                         "openvpn": {"config": config, "username": env("SATMUX_OVPN_USER"),
+                                     "password": env("SATMUX_OVPN_PASSWORD")}});
+        let v = parse_vpn(&raw).unwrap();
+        let mut link = OpenVpnLink::new(&v, "smxvrust", "openvpn").unwrap();
+        link.up().unwrap();
+        let mut s = link.status();
+        for _ in 0..100 {
+            if s.state == "up" && s.ready {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(200));
+            s = link.status();
+        }
+        assert_eq!((s.state, s.ready, s.error.clone()), ("up", true, None));
+        let p = s.pushed.unwrap();
+        assert_eq!(
+            strs(&p.routes),
+            vec!["203.0.113.128/25", "203.0.113.0/25", "0.0.0.0/0"]
+        );
+        assert_eq!(p.dns, vec!["198.51.100.1"]);
+        let addr = Command::new("ip")
+            .args(["-4", "addr", "show", "dev", "smxvrust"])
+            .output()
+            .unwrap();
+        assert!(String::from_utf8_lossy(&addr.stdout).contains("inet 198.51.100."));
+        let routes = Command::new("ip")
+            .args(["-4", "route", "show", "table", "main"])
+            .output()
+            .unwrap();
+        let routes = String::from_utf8_lossy(&routes.stdout);
+        assert!(
+            !routes.contains("203.0.113.0/25") && !routes.contains("smxvrust proto static"),
+            "{routes}"
+        );
+        link.down();
+        assert_eq!(link.status().state, "error");
+        assert!(
+            !Path::new("/sys/class/net/smxvrust").exists(),
             "the interface goes with the process"
         );
     }

@@ -32,6 +32,9 @@ Cloud relays (optional):
   SATMUX_MAX_RELAYS     cloud relays allowed at once (default 2)
   SATMUX_MAX_HOURS      longest lifetime a relay may be given (default 48)
   SATMUX_VULTR_PLAN     instance plan (default vc2-1c-1gb)
+Automation (optional):
+  SATMUX_AUTOMATION_TOKEN  bearer token for /api/automation/ (pair, approve, check and remove servers
+                        without the login proxy); unset = off. At least 32 characters; never logged.
 """
 
 from __future__ import annotations
@@ -39,6 +42,7 @@ from __future__ import annotations
 import argparse
 import base64
 import hashlib
+import hmac
 import ipaddress
 import json
 import logging
@@ -999,7 +1003,33 @@ VPN_MAX = 16
 VPN_CONF_MAX = 8192
 VPN_AWG_KEYS = {"jc": "jc", "jmin": "jmin", "jmax": "jmax", "s1": "s1", "s2": "s2", "s3": "s3", "s4": "s4",
                 "h1": "h1", "h2": "h2", "h3": "h3", "h4": "h4"}
-VPN_TYPE_NAMES = {"wireguard": "WireGuard", "amneziawg": "AmneziaWG"}
+VPN_TYPE_NAMES = {"wireguard": "WireGuard", "amneziawg": "AmneziaWG", "openvpn": "OpenVPN"}
+# OpenVPN profiles (.ovpn) run as an `openvpn` process on the server, never inside the apps (GPL).
+# Only these options go to the server (satmux.py OVPN_OPTIONS, the relay checks the same list); the
+# relay sets the interface, the routes and the management socket itself. Certificates must be inline.
+OVPN_CONF_MAX = 32768
+OVPN_CRED_MAX = 256
+OVPN_OPTIONS = frozenset("""
+client tls-client pull nobind float remote proto port rport lport bind resolv-retry remote-random
+remote-random-hostname connect-retry connect-retry-max connect-timeout server-poll-timeout persist-key
+persist-tun persist-remote-ip remote-cert-tls remote-cert-ku remote-cert-eku ns-cert-type verify-x509-name
+peer-fingerprint cipher data-ciphers data-ciphers-fallback ncp-ciphers ncp-disable auth tls-version-min
+tls-version-max tls-cipher tls-ciphersuites tls-groups ecdh-curve key-direction tls-timeout hand-window
+reneg-sec reneg-bytes reneg-pkts tran-window replay-window mute-replay-warnings tls-exit comp-lzo compress
+allow-compression comp-noadapt tun-mtu tun-mtu-extra link-mtu mssfix fragment mtu-disc sndbuf rcvbuf
+txqueuelen fast-io ping ping-restart ping-exit ping-timer-rem keepalive inactive explicit-exit-notify
+single-session auth-nocache auth-retry auth-user-pass push-peer-info route route-ipv6 route-gateway
+route-metric route-nopull redirect-gateway redirect-private dhcp-option pull-filter topology ifconfig-nowarn
+""".split())
+OVPN_INLINE = frozenset({"ca", "cert", "key", "tls-auth", "tls-crypt", "tls-crypt-v2", "extra-certs", "pkcs12"})
+# Meaningless on a server (Windows-only, logging, privileges, files): left out without a word.
+OVPN_QUIET = frozenset("""
+dev dev-type dev-node block-outside-dns register-dns ip-win32 route-method route-delay win-sys dhcp-renew
+dhcp-release verb mute status status-version log log-append writepid daemon user group chroot cd
+persist-local-ip machine-readable-output suppress-timestamps tun-ipv6 ignore-unknown-option key-method
+""".split())
+OVPN_PROTOS = {"udp": "udp", "udp4": "udp", "udp6": "udp", "tcp": "tcp", "tcp-client": "tcp", "tcp4": "tcp",
+               "tcp6": "tcp", "tcp4-client": "tcp", "tcp6-client": "tcp"}
 
 
 def _wg_key(value: str, error: str) -> str:
@@ -1103,6 +1133,191 @@ def parse_wg_conf(text: str) -> dict:
                      "allowed_ips": allowed, "keepalive": 25 if keepalive is None else keepalive}}
 
 
+def ovpn_words(line: str) -> list:
+    """One OpenVPN config line as OpenVPN splits it: whitespace, "double quotes" with backslash escapes,
+    'single quotes' as they are."""
+    words, cur, quote, esc, has = [], [], None, False, False
+    for ch in line:
+        if esc:
+            cur.append(ch)
+            esc = False
+        elif ch == "\\" and quote != "'":
+            esc, has = True, True
+        elif quote:
+            if ch == quote:
+                quote = None
+            else:
+                cur.append(ch)
+        elif ch in "\"'":
+            quote, has = ch, True
+        elif ch.isspace():
+            if cur or has:
+                words.append("".join(cur))
+            cur, has = [], False
+        else:
+            cur.append(ch)
+    if quote or esc:
+        raise CloudError("Profile not valid.")
+    if cur or has:
+        words.append("".join(cur))
+    return words
+
+
+def ovpn_quote(word: str) -> str:
+    if word and re.fullmatch(r"[A-Za-z0-9_.:/@+=,\[\]-]+", word):
+        return word
+    return '"' + word.replace("\\", "\\\\").replace('"', '\\"') + '"'
+
+
+def ovpn_cred(value, error: str) -> str:
+    value = str(value or "")
+    if not value or len(value) > OVPN_CRED_MAX or any(c in value for c in "\r\n\0"):
+        raise CloudError(error)
+    return value
+
+
+def parse_ovpn(text: str) -> dict:
+    """An OpenVPN client profile (.ovpn) -> {type, interface, peer, openvpn, removed}. TUN only, every
+    certificate inline. Options that run scripts or are not on the list (OVPN_OPTIONS) are removed and
+    named in `removed`. `route` lines and redirect-gateway give what it reaches; the rest is pushed by
+    the server when it connects. A username and password inside the profile are kept apart from it."""
+    text = str(text or "")
+    if len(text) > OVPN_CONF_MAX:
+        raise CloudError("File is too large.")
+    lines = text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    out, blocks, removed = [], {}, []
+    remotes, routes, dns, domains = [], [], [], []
+    exit_ = login = client = False
+    proto, port, i = "udp", 1194, 0
+    while i < len(lines):
+        line = lines[i].strip()
+        i += 1
+        if not line or line[0] in "#;":
+            continue
+        tag = re.fullmatch(r"<([A-Za-z0-9-]+)>", line)
+        if tag:
+            name, body = tag.group(1).lower(), []
+            while i < len(lines) and lines[i].strip().lower() != f"</{name}>":
+                body.append(lines[i].strip())
+                i += 1
+            if i >= len(lines):
+                raise CloudError("Profile not valid.")
+            i += 1
+            if name == "connection":
+                raise CloudError("Connection blocks are not supported.")
+            if name not in OVPN_INLINE and name != "auth-user-pass":
+                removed.append(name)
+                continue
+            if name in blocks:
+                raise CloudError("Profile not valid.")
+            blocks[name] = "\n".join(b for b in body if b)
+            continue
+        if line.startswith("<"):
+            raise CloudError("Profile not valid.")
+        words = ovpn_words(line)
+        name, args = words[0].lower().lstrip("-"), words[1:]
+        if name in ("dev", "dev-type") and args and args[0].lower().startswith("tap"):
+            raise CloudError("TAP profiles are not supported.")
+        if name == "secret":
+            raise CloudError("Static key profiles are not supported.")
+        if name in OVPN_INLINE:
+            if args and args[0] != "[inline]":
+                raise CloudError("Certificates must be inside the profile.")
+            if name == "tls-auth" and len(args) > 1 and args[1] in ("0", "1"):
+                out.append(f"key-direction {args[1]}")
+            continue
+        if name in OVPN_QUIET:
+            continue
+        if name not in OVPN_OPTIONS:
+            removed.append(name)
+            continue
+        if name == "auth-user-pass":
+            login = True
+            out.append("auth-user-pass")   # a file named here is not sent; the sheet asks instead
+            continue
+        if name in ("client", "tls-client"):
+            client = True
+        elif name == "remote":
+            if not args:
+                raise CloudError("Server not valid.")
+            host = args[0].strip("[]")
+            try:
+                host = str(ipaddress.ip_address(host))
+            except ValueError:
+                if not HOST_RE.match(host.rstrip(".")):
+                    raise CloudError("Server not valid.") from None
+            if len(args) > 1 and not (args[1].isdigit() and 0 < int(args[1]) < 65536):
+                raise CloudError("Server not valid.")
+            remotes.append((host, int(args[1]) if len(args) > 1 else None,
+                            OVPN_PROTOS.get(args[2].lower()) if len(args) > 2 else None))
+        elif name in ("port", "rport") and args and args[0].isdigit() and 0 < int(args[0]) < 65536:
+            port = int(args[0])
+        elif name == "proto" and args:
+            if args[0].lower() not in OVPN_PROTOS:
+                raise CloudError("Protocol not valid.")
+            proto = OVPN_PROTOS[args[0].lower()]
+        elif name == "route" and args:
+            try:
+                net = ipaddress.ip_network(f"{args[0]}/{args[1] if len(args) > 1 and args[1] != 'default' else '255.255.255.255'}",
+                                           strict=False)
+            except ValueError:
+                net = None   # a host name: the server's report names it once connected
+            if net is not None and not (len(args) > 2 and args[2] == "net_gateway"):
+                routes.append(str(net))
+        elif name == "redirect-gateway":
+            exit_ = True
+        elif name == "dhcp-option" and len(args) > 1:
+            kind = args[0].upper()
+            if kind == "DNS":
+                try:
+                    dns.append(str(ipaddress.ip_address(args[1])))
+                except ValueError:
+                    raise CloudError("DNS not valid.") from None
+            elif kind in ("DOMAIN", "DOMAIN-SEARCH", "ADAPTER_DOMAIN_SUFFIX") and HOST_RE.match(args[1].strip(".")):
+                domains.append(args[1].strip(".").lower())
+        out.append(" ".join([name] + [ovpn_quote(a) for a in args]))
+    if not client:
+        raise CloudError("Not an OpenVPN client profile.")
+    if not remotes:
+        raise CloudError("Profile has no server.")
+    if "ca" not in blocks and "pkcs12" not in blocks:
+        raise CloudError("Profile has no CA certificate.")
+    if "ENCRYPTED" in blocks.get("key", "") or "ENCRYPTED" in blocks.get("pkcs12", ""):
+        raise CloudError("Encrypted keys are not supported.")
+    username = password = None
+    creds = blocks.pop("auth-user-pass", None)
+    if creds is not None:
+        parts = creds.split("\n")
+        if len(parts) >= 2:
+            username = ovpn_cred(parts[0], "Username not valid.")
+            password = ovpn_cred(parts[1], "Password not valid.")
+            login = True
+    for name in ("ca", "cert", "key", "extra-certs", "pkcs12", "tls-auth", "tls-crypt", "tls-crypt-v2"):
+        if name in blocks:
+            out += [f"<{name}>", blocks[name], f"</{name}>"]
+    host, rport, rproto = remotes[0]
+    allowed = list(dict.fromkeys(routes + (["0.0.0.0/0"] if exit_ else [])))
+    return {"type": "openvpn", "interface": {"dns": list(dict.fromkeys(dns)), "domains": list(dict.fromkeys(domains))},
+            "peer": {"endpoint": join_addr(host, rport or port), "proto": rproto or proto, "allowed_ips": allowed},
+            "openvpn": {"config": "\n".join(out) + "\n", "login": login, "username": username, "password": password},
+            "removed": list(dict.fromkeys(removed))}
+
+
+def looks_like_wg(text: str) -> bool:
+    return bool(re.search(r"^\s*\[(interface|peer)\]", str(text or ""), re.I | re.M))
+
+
+def looks_like_ovpn(text: str) -> bool:
+    return bool(re.search(r"^\s*(client|remote\s|<ca>)", str(text or ""), re.I | re.M))
+
+
+def parse_vpn_conf(text: str) -> dict:
+    """A WireGuard, AmneziaWG or OpenVPN profile, by what it holds."""
+    if not looks_like_wg(text) and looks_like_ovpn(text):
+        return parse_ovpn(text)
+    return parse_wg_conf(text)
+
+
 def vpn_is_exit(v: dict) -> bool:
     """Reaches everything (0.0.0.0/0 or ::/0): offered as an exit. Any other VPN never is."""
     return any(ipaddress.ip_network(c).prefixlen == 0 for c in v["peer"]["allowed_ips"])
@@ -1121,10 +1336,46 @@ def vpn_overlaps(vpns) -> list:
 
 
 def vpn_preview(conf: dict) -> dict:
-    """What the page shows of a profile: never a key."""
-    return {"type": conf["type"], "type_name": VPN_TYPE_NAMES[conf["type"]], "endpoint": conf["peer"]["endpoint"],
-            "addresses": conf["peer"]["allowed_ips"], "dns": conf["interface"]["dns"],
-            "domains": conf["interface"]["domains"], "exit": vpn_is_exit(conf)}
+    """What the page shows of a profile: never a key, a username or a password. For OpenVPN also
+    whether the server sets what it reaches, whether it needs a username and password (and has them),
+    and the options that were removed."""
+    out = {"type": conf["type"], "type_name": VPN_TYPE_NAMES[conf["type"]], "endpoint": conf["peer"]["endpoint"],
+           "addresses": conf["peer"]["allowed_ips"], "dns": conf["interface"]["dns"],
+           "domains": conf["interface"]["domains"], "exit": vpn_is_exit(conf)}
+    if conf["type"] == "openvpn":
+        o = conf["openvpn"]
+        out.update(proto=conf["peer"].get("proto", "udp"), set_by_server=not conf["peer"]["allowed_ips"],
+                   login=bool(o.get("login")), has_login=bool(o.get("username") and o.get("password")),
+                   removed=conf.get("removed", []))
+    return out
+
+
+def vpn_learned(conf: dict, report) -> dict:
+    """The profile with what the server reported once connected (OpenVPN: routes and DNS it pushed)
+    added to what it reaches. What is pushed to the server stays the profile alone."""
+    if conf.get("type") != "openvpn" or not isinstance(report, dict):
+        return conf
+    def valid(items, check, cap=64):
+        out = []
+        for x in (items if isinstance(items, list) else [])[:cap]:
+            try:
+                out.append(check(x))
+            except (TypeError, ValueError):
+                continue
+        return out
+    routes = valid(report.get("routes"), lambda c: str(ipaddress.ip_network(c, strict=False)))
+    dns = valid(report.get("dns"), lambda d: str(ipaddress.ip_address(d)), 8)
+    def domain(d):
+        if not isinstance(d, str) or not HOST_RE.match(d.strip(".")):
+            raise ValueError(d)
+        return d.strip(".").lower()
+    domains = valid(report.get("domains"), domain, 8)
+    if not (routes or dns or domains):
+        return conf
+    peer = dict(conf["peer"], allowed_ips=list(dict.fromkeys(conf["peer"]["allowed_ips"] + routes)))
+    iface = dict(conf["interface"], dns=list(dict.fromkeys(conf["interface"]["dns"] + dns)),
+                 domains=list(dict.fromkeys(conf["interface"]["domains"] + domains)))
+    return dict(conf, peer=peer, interface=iface)
 
 
 def vpn_param(server: str, vid: str, label: str, exit_: bool, cidrs) -> str:
@@ -1577,10 +1828,13 @@ class Authority:
             self._save_vpns(vpns)
             return found[0]
 
-    def add_vpn(self, label: str, conf: str, server: str, devices=()) -> dict:
-        """Imports a profile to run on one of your servers. Returns the stored entry."""
+    def add_vpn(self, label: str, conf: str, server: str, devices=(), username=None, password=None) -> dict:
+        """Imports a profile to run on one of your servers. Returns the stored entry. An OpenVPN profile
+        that needs a username and password takes them here unless it holds them itself."""
         label = clean_label(label)
-        parsed = parse_wg_conf(conf)
+        parsed = parse_vpn_conf(conf)
+        if parsed["type"] == "openvpn" and parsed["openvpn"]["login"] and (username or password or not parsed["openvpn"]["username"]):
+            parsed["openvpn"].update(self._vpn_login(username, password))
         server = self._vpn_server(server)
         devices = self._vpn_devices(list(devices))
         with self._servers_lock:
@@ -1616,6 +1870,24 @@ class Authority:
         self._edit_vpn(vid, lambda v: v.update(on=on))
         return on
 
+    @staticmethod
+    def _vpn_login(username, password) -> dict:
+        if not username or not password:
+            raise CloudError("Enter a username and password.")
+        return {"username": ovpn_cred(username, "Username not valid."), "password": ovpn_cred(password, "Password not valid.")}
+
+    def set_vpn_login(self, vid: str, login) -> bool:
+        """A new username and password for an OpenVPN profile that needs them."""
+        login = login if isinstance(login, dict) else {}
+        creds = self._vpn_login(login.get("username"), login.get("password"))
+
+        def change(v):
+            if v["conf"]["type"] != "openvpn" or not v["conf"]["openvpn"].get("login"):
+                raise CloudError("This VPN has no sign-in.")
+            v["conf"]["openvpn"].update(creds)
+        self._edit_vpn(vid, change)
+        return True
+
     def remove_vpn(self, vid: str) -> bool:
         with self._servers_lock:
             vpns = self.vpns()
@@ -1629,21 +1901,43 @@ class Authority:
         """What the push to one server carries: the VPNs that are on and run there, keys included,
         with the devices that may use them. Never another server's."""
         known = self.devices()
-        return [{"id": v["id"], "label": v["label"], "type": v["conf"]["type"],
-                 "devices": [d for d in v.get("devices", []) if d in known],
-                 "interface": {k: x for k, x in v["conf"]["interface"].items() if x is not None},
-                 "peer": {k: x for k, x in v["conf"]["peer"].items() if x is not None}}
-                for v in self.vpns() if v.get("on", True) and v.get("server") == relay_name]
+        out = []
+        for v in self.vpns():
+            if not v.get("on", True) or v.get("server") != relay_name:
+                continue
+            c = v["conf"]
+            entry = {"id": v["id"], "label": v["label"], "type": c["type"],
+                     "devices": [d for d in v.get("devices", []) if d in known],
+                     "interface": {k: x for k, x in c["interface"].items() if x is not None},
+                     "peer": {k: x for k, x in c["peer"].items() if x is not None}}
+            if c["type"] == "openvpn":   # the config and its sign-in, for this server only
+                entry["openvpn"] = {k: c["openvpn"][k] for k in ("config", "username", "password") if c["openvpn"].get(k)}
+            out.append(entry)
+        return out
+
+    def vpn_report(self, v: dict):
+        """What the server a VPN runs on said about it in its last report (or None)."""
+        if v.get("server") == self.base:
+            report = self.last_report
+        else:
+            report = self.server_status.get(v.get("server"), {}).get("last_report")
+        vpns = (report or {}).get("vpns")
+        return vpns.get(v["id"]) if isinstance(vpns, dict) else None
+
+    def vpn_conf(self, v: dict) -> dict:
+        """The profile with what its server learned when it connected (OpenVPN pushes)."""
+        return vpn_learned(v["conf"], self.vpn_report(v))
 
     def device_vpns(self, name: str) -> list:
         """The `vpn` profile parameters for a device: the VPNs it may use on servers its profile lists."""
         listed = {self.base} | {s["name"] for s in self.extra_servers() if s.get("pin")}
-        return [vpn_param(v["server"], v["id"], v["label"], vpn_is_exit(v["conf"]), v["conf"]["peer"]["allowed_ips"])
-                for v in self.vpns() if v.get("on", True) and name in v.get("devices", []) and v.get("server") in listed]
+        return [vpn_param(v["server"], v["id"], v["label"], vpn_is_exit(c), c["peer"]["allowed_ips"])
+                for v in self.vpns() if v.get("on", True) and name in v.get("devices", []) and v.get("server") in listed
+                for c in [self.vpn_conf(v)]]
 
     def vpn_overlaps(self) -> dict:
         """id -> the labels of the other VPNs on the same server whose ranges overlap it."""
-        vpns = [dict(v["conf"], id=v["id"], server=v["server"], label=v["label"]) for v in self.vpns() if v.get("on", True)]
+        vpns = [dict(self.vpn_conf(v), id=v["id"], server=v["server"], label=v["label"]) for v in self.vpns() if v.get("on", True)]
         by_id = {v["id"]: v for v in vpns}
         out: dict = {}
         for a, b, _, _ in vpn_overlaps(vpns):
@@ -1815,8 +2109,10 @@ class Console:
     every request must carry the user header the proxy sets (and the route strips from clients)."""
 
     def __init__(self, authority: "Authority", cloud: "CloudRelays | None", user_header: str = "Remote-User",
-                 auto: "AutoRegions | None" = None, control: "RegionControl | None" = None):
+                 auto: "AutoRegions | None" = None, control: "RegionControl | None" = None,
+                 automation_token: str = ""):
         self.auth, self.cloud, self.user_header, self.auto, self.control = authority, cloud, user_header, auto, control
+        self.automation_token = automation_token   # "" = /api/automation/ is off
         self.lock = threading.Lock()
 
     def state(self) -> dict:
@@ -1891,7 +2187,7 @@ class Console:
                 err = mine.get("error") if state == "failing" else None
             out.append({"id": v["id"], "label": v["label"], "server": v.get("server"),
                         "server_label": srv.get("label") or v.get("server"), "devices": v.get("devices", []),
-                        "on": v.get("on", True), **vpn_preview(v["conf"]), "state": state, "error": err,
+                        "on": v.get("on", True), **vpn_preview(vpn_learned(v["conf"], mine)), "state": state, "error": err,
                         "handshake_age": (mine or {}).get("handshake_age"), "rx": (mine or {}).get("rx"),
                         "tx": (mine or {}).get("tx"), "overlaps": overlaps.get(v["id"], [])})
         return out
@@ -1955,10 +2251,11 @@ class Console:
                     msg = f"not reached yet ({e})"
                 return 200, {"name": entry["name"], "push": msg}
             if method == "POST" and parts == ["api", "vpns", "parse"]:
-                return 200, vpn_preview(parse_wg_conf(body.get("conf")))
+                return 200, vpn_preview(parse_vpn_conf(body.get("conf")))
             if method == "POST" and parts == ["api", "vpns"]:
                 entry = self.auth.add_vpn(str(body.get("label") or ""), body.get("conf"), body.get("server"),
-                                          body.get("devices") if isinstance(body.get("devices"), list) else [])
+                                          body.get("devices") if isinstance(body.get("devices"), list) else [],
+                                          body.get("username"), body.get("password"))
                 return 200, {"id": entry["id"], "overlaps": self.auth.vpn_overlaps().get(entry["id"], []),
                              "push": push_quietly(self.auth)}
             if len(parts) == 4 and parts[:2] == ["api", "vpns"] and method == "POST":
@@ -1968,7 +2265,8 @@ class Console:
                         return 404, {"error": "VPN not found."}
                     return 200, {"removed": vid, "push": push_quietly(self.auth)}
                 setters = {"rename": ("label", self.auth.rename_vpn), "server": ("server", self.auth.set_vpn_server),
-                           "devices": ("devices", self.auth.set_vpn_devices), "on": ("on", self.auth.set_vpn_on)}
+                           "devices": ("devices", self.auth.set_vpn_devices), "on": ("on", self.auth.set_vpn_on),
+                           "login": ("login", self.auth.set_vpn_login)}
                 if what in setters:
                     key, setter = setters[what]
                     value = setter(vid, body.get(key))
@@ -2022,7 +2320,81 @@ class Console:
         return 404, {"error": "not found"}
 
 
+AUTOMATION_MIN_TOKEN = 32
+AUTOMATION_MAX_FAILS = 10       # failed tries per source address per minute...
+AUTOMATION_LOCKOUT_S = 600      # ...then 429 for ten minutes
+
+
+def automation_token_from_env() -> str:
+    """SATMUX_AUTOMATION_TOKEN, or "" (automation off). A short token is refused, never logged."""
+    token = os.environ.get("SATMUX_AUTOMATION_TOKEN", "").strip()
+    if token and len(token) < AUTOMATION_MIN_TOKEN:
+        log.warning("SATMUX_AUTOMATION_TOKEN is shorter than %d characters: automation stays off", AUTOMATION_MIN_TOKEN)
+        return ""
+    return token
+
+
+class AutomationGate:
+    """Bearer-token check for /api/automation/ and the per-address limit on failed tries."""
+
+    def __init__(self, token: str, clock=time.monotonic):
+        self.token, self.clock = token.encode(), clock
+        self.fails: dict = {}      # address -> times of recent failures
+        self.blocked: dict = {}    # address -> blocked until
+        self.lock = threading.Lock()
+
+    def is_blocked(self, addr: str) -> bool:
+        with self.lock:
+            until = self.blocked.get(addr)
+            if until is None:
+                return False
+            if self.clock() < until:
+                return True
+            del self.blocked[addr]
+            return False
+
+    def check(self, header: str) -> bool:
+        scheme, _, given = (header or "").strip().partition(" ")
+        if scheme.lower() != "bearer" or not given.strip():
+            return False
+        return hmac.compare_digest(given.strip().encode(), self.token)
+
+    def failed(self, addr: str) -> None:
+        with self.lock:
+            now = self.clock()
+            recent = [t for t in self.fails.get(addr, []) if now - t < 60] + [now]
+            if len(recent) >= AUTOMATION_MAX_FAILS:
+                self.blocked[addr] = now + AUTOMATION_LOCKOUT_S
+                self.fails.pop(addr, None)
+            else:
+                self.fails[addr] = recent
+            if len(self.fails) > 4096:   # many addresses: forget the oldest
+                for k in sorted(self.fails, key=lambda k: self.fails[k][-1])[:1024]:
+                    del self.fails[k]
+
+
+def automation_route(console: "Console", method: str, path: str, body: dict) -> tuple[int, dict]:
+    """The automation API: server pairing, approval, state and removal only. Each call goes to the
+    page's own handler, so both follow the same rules."""
+    parts = path.strip("/").split("/")[2:]   # after api/automation
+    if method == "GET" and parts == ["state"]:
+        with console.lock:
+            return 200, {"servers": console.servers(),
+                         "pairing": [{k: r[k] for k in ("id", "code", "label", "name", "addr")}
+                                     for r in console.auth.pending_pairings()]}
+    if method == "POST" and parts == ["servers", "pair"]:
+        return console.handle("POST", "/api/servers/pair", {"label": body.get("label")})
+    if method == "POST" and len(parts) == 3 and parts[1] and (
+            (parts[0] == "pairing" and parts[2] in ("approve", "decline"))
+            or (parts[0] == "servers" and parts[2] == "remove")):
+        return console.handle("POST", "/api/" + "/".join(parts), {})
+    return 404, {"error": "not found"}
+
+
 def serve_health(port: int, name: str, state: State, interval: int, console: "Console | None" = None) -> ThreadingHTTPServer:
+    token = getattr(console, "automation_token", "") if console is not None else ""
+    gate = AutomationGate(token) if token else None
+
     class Handler(BaseHTTPRequestHandler):
         def _send(self, code: int, body: bytes, ctype: str, extra: dict | None = None):
             self.send_response(code)
@@ -2047,8 +2419,46 @@ def serve_health(port: int, name: str, state: State, interval: int, console: "Co
                 return False
             return True
 
+        def _automation(self, method: str, path: str):
+            """/api/automation/: the bearer token only, never the login header."""
+            addr = self.client_address[0]
+            if gate is None:
+                return self._send(404, b"not found\n", "text/plain")
+            code, doc = 0, {}
+            if gate.is_blocked(addr):
+                code, doc = 429, {"error": "Too many tries. Try again later."}
+            elif self.headers.get(console.user_header) is not None or self.headers.get("Remote-User") is not None:
+                code, doc = 403, {"error": "Not with the login header."}
+            elif not gate.check(self.headers.get("Authorization", "")):
+                gate.failed(addr)
+                code, doc = 401, {"error": "Wrong token."}
+            body: dict = {}
+            if not code and method == "POST":
+                try:
+                    n = int(self.headers.get("Content-Length") or 0)
+                except ValueError:
+                    n = -1
+                if n < 0 or n > 16384:
+                    code, doc = 413, {"error": "too large"}
+                else:
+                    try:
+                        raw = json.loads(self.rfile.read(n) or b"{}")
+                        body = raw if isinstance(raw, dict) else {}
+                    except ValueError:
+                        code, doc = 400, {"error": "bad JSON"}
+            if not code:
+                try:
+                    code, doc = automation_route(console, method, path, body)
+                except (CloudError, DNSError, ValueError) as e:
+                    code, doc = 400, {"error": str(e)}
+            log.info("automation %s %s -> %d from %s", method, path, code, addr)
+            extra = {"WWW-Authenticate": "Bearer"} if code == 401 else None
+            return self._send(code, json.dumps(doc).encode(), "application/json", extra)
+
         def do_GET(self):
             path = self.path.split("?")[0]
+            if path == "/api/automation" or path.startswith("/api/automation/"):
+                return self._automation("GET", path)
             if path == "/healthz":
                 snap = state.snapshot(name)
                 fresh = snap["last_ok"] is not None and time.time() - snap["last_ok"] < 3 * interval + 60
@@ -2069,6 +2479,8 @@ def serve_health(port: int, name: str, state: State, interval: int, console: "Co
 
         def do_POST(self):
             path = self.path.split("?")[0]
+            if path == "/api/automation" or path.startswith("/api/automation/"):
+                return self._automation("POST", path)
             if not path.startswith("/api/"):
                 return self._send(404, b"not found\n", "text/plain")
             if not self._console_allowed():
@@ -2076,7 +2488,7 @@ def serve_health(port: int, name: str, state: State, interval: int, console: "Co
             if self.headers.get("X-Satmux") != "1":   # cross-site forms cannot set it
                 return self._json(403, {"error": "missing X-Satmux header"})
             n = int(self.headers.get("Content-Length") or 0)
-            if n > 16384:   # a VPN profile is the largest body
+            if n > 65536:   # a VPN profile is the largest body (OpenVPN: certificates inside)
                 return self._json(413, {"error": "too large"})
             try:
                 body = json.loads(self.rfile.read(n) or b"{}")
@@ -2138,6 +2550,7 @@ def settings_view() -> dict:
             out[key] = {"set": bool(value), "hint": ("…" + value[-4:]) if len(value) >= 12 else ""}
         else:
             out[key] = {"value": value}
+    out["SATMUX_AUTOMATION_TOKEN"] = {"set": bool(automation_token_from_env())}   # environment only; never its value
     return out
 
 
@@ -2490,7 +2903,9 @@ def cmd_ddns(args) -> int:
                          daemon=True).start()
     if port:
         console = Console(authority, cloud, os.environ.get("SATMUX_UI_USER_HEADER", "Remote-User"), auto,
-                          control) if authority else None
+                          control, automation_token_from_env()) if authority else None
+        if console is not None and console.automation_token:
+            log.info("automation API on: /api/automation/ (bearer token)")
         serve_health(port, cf.base, state, interval, console)
     while not stop.is_set():
         failed = sync_once(cf, cf.base, ip_urls, state) == "failed"

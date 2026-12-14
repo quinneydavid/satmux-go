@@ -65,7 +65,7 @@ flowchart LR
 | satmuxctl → region relay | TCP 8444 to the VM's address | same signature; `--admin-from` is your home IP | keyring for the region's name; answer: carriers connected | every 15 s while it runs |
 | satmuxctl → Vultr | HTTPS API | API key | create/delete instances (tags `satmux-region-<key>`, `satmux-expires-<t>`), firewall group | on request; public `/v2/regions` once a day |
 | satmuxctl → Cloudflare | HTTPS API | API token (one zone, DNS edit) | A record for the home relay; `<region>.<name>` for regions | every 5 min, and on region start/stop |
-| Your server → a VPN | UDP to the VPN profile's `Endpoint`, from wireguard-go or amneziawg-go on the server | the VPN's keys (in the server's memory only) | the packets of devices that chose it | while the VPN is On |
+| Your server → a VPN | UDP to the VPN profile's `Endpoint`, from wireguard-go, amneziawg-go or openvpn on the server (OpenVPN: UDP or TCP to its `remote`) | the VPN's keys (in the server's memory only) | the packets of devices that chose it | while the VPN is On |
 | Device → AmneziaWG | UDP to the profile's `Endpoint` | AmneziaWG keys; the server accepts only the peer's own address | the VPN's Reaches (longest prefix wins), or everything as the exit | direct; inside the carriers as `FT_IP` UDP when no handshake within 10 s |
 
 ## Starting a region

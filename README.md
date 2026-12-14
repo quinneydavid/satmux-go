@@ -141,9 +141,9 @@ Relays you run besides the home one, each with a name people see (`Parents’ Ho
 
 ### VPNs
 
-- **On your servers:** import a WireGuard or AmneziaWG profile on the control page, pick the server it
-  **Runs On** and the devices that may use it. Keys stay in the server's memory only (wireguard-go or
-  amneziawg-go, under either relay). A VPN that reaches everything
+- **On your servers:** import a WireGuard, AmneziaWG or OpenVPN profile on the control page, pick the
+  server it **Runs On** and the devices that may use it. Keys stay in the server's memory only
+  (wireguard-go, amneziawg-go or openvpn, under either relay). A VPN that reaches everything
   is an exit choice; any other reaches its ranges whenever it is on.
 - **On the device (Apple apps):** WireGuard and AmneziaWG profiles next to satmux, several at once,
   routed by the most specific match. Their UDP rides inside the carriers where UDP is blocked.

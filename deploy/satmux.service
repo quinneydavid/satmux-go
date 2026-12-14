@@ -19,6 +19,8 @@ NoNewPrivileges=yes
 ProtectSystem=strict
 ReadWritePaths=/var/lib/satmux /proc/sys/net
 # Control sockets of the VPNs from satmuxctl (wireguard-go, amneziawg-go), gone when the relay stops.
+# OpenVPN's management sockets live in the private /tmp (PrivateTmp); its config and sign-in never
+# touch a file.
 RuntimeDirectory=wireguard amneziawg
 RuntimeDirectoryMode=0700
 ProtectHome=yes

@@ -226,20 +226,59 @@ How pairing stays safe: [SECURITY.md](SECURITY.md#pairing-a-new-server).
 
 ## VPNs
 
-A WireGuard or AmneziaWG profile can run on one of your servers. Devices then choose it as their exit
-(a profile that reaches everything), or reach its ranges whenever it is on.
+A WireGuard, AmneziaWG or OpenVPN profile can run on one of your servers. Devices then choose it as
+their exit (a profile that reaches everything), or reach its ranges whenever it is on.
 
-1. The server needs `wireguard-go` (WireGuard) or `amneziawg-go` (AmneziaWG, also WireGuard) in its
-   PATH. `ground-relay.sh install` tries to install `wireguard-go`; for AmneziaWG, install
+1. The server needs `wireguard-go` (WireGuard), `amneziawg-go` (AmneziaWG, also WireGuard) or
+   `openvpn` (OpenVPN) in its PATH. `ground-relay.sh install` tries to install `wireguard-go` and
+   `openvpn` (Debian packages); for AmneziaWG, install
    [amneziawg-go](https://github.com/amnezia-vpn/amneziawg-go) yourself.
-2. On the page, open **VPNs** › **Add VPN** and choose, drop or paste the `.conf` file. Reaches fills
-   in from the profile.
+2. On the page, open **VPNs** › **Add VPN** and choose, drop or paste the `.conf` or `.ovpn` file.
+   Reaches fills in from the profile. An OpenVPN profile that asks for a username and password shows
+   **Username** and **Password**.
 3. Pick **Runs On** and the **Devices** that may use it, then click **Add VPN**. Within 15 seconds the
    VPN reads **Connected**.
 4. Devices get the VPN in their link (`vpn=` parameter): send the link again after adding one.
 
 **Server Needs Update** means the server runs an older relay: update it. Profiles with more than one
-peer are not supported. How the keys are kept: [SECURITY.md](SECURITY.md#vpn-keys).
+peer are not supported.
+
+OpenVPN profiles:
+
+- TUN only (`dev tap` is refused), certificates and keys inside the profile (`<ca>`, `<cert>`,
+  `<key>`, `<tls-crypt>`…), no encrypted keys, no `<connection>` blocks.
+- Options that run scripts (`up`, `down`, `script-security`, `plugin`…) and others the server does
+  not take are removed; the sheet lists them under **Removed**.
+- **Set by Server** under Reaches: the profile names no ranges, the OpenVPN server pushes them when
+  it connects. The page then shows what the server reported, and devices get it in `/vpn.json` (and
+  in their link the next time you send it).
+- The address the OpenVPN server gives yours must not fall in the relay's tunnel network
+  (`--tun-net`).
+- OpenVPN runs on your server only, never in the apps. How the keys are kept: [SECURITY.md](SECURITY.md#vpn-keys).
+
+## Automation
+
+For tests that pair servers without a browser. Set a token in satmuxctl's environment, from your
+secret store:
+
+```bash
+-e SATMUX_AUTOMATION_TOKEN="$(openssl rand -hex 32)"
+```
+
+At least 32 characters. Settings shows only whether it is set. Every call carries
+`Authorization: Bearer <token>`:
+
+| Call | Body | Answer |
+|---|---|---|
+| `POST /api/automation/servers/pair` | `{"label": "Cabin"}` | `{code, label, name, expires, command}` |
+| `GET /api/automation/state` | | `{servers, pairing}` |
+| `POST /api/automation/pairing/<id>/approve` | | `{name, push}` |
+| `POST /api/automation/pairing/<id>/decline` | | `{declined}` |
+| `POST /api/automation/servers/<name>/remove` | | `{removed}` |
+
+The home server can't be removed. Anything else under `/api/automation/` answers 404, and a request
+with the login header is refused. Expose only `/api/automation/` without the login proxy; keep the
+rest of the page behind it. Limits: [SECURITY.md](SECURITY.md#automation-token).
 
 ## Travel router
 

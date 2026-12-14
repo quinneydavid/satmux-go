@@ -142,6 +142,8 @@ input[type=checkbox].tick{width:20px;height:20px;margin:0;accent-color:var(--acc
 <div class="row"><label for="SATMUX_IDLE_MINUTES">Turn Off After</label><span class="unit"><input type="number" id="SATMUX_IDLE_MINUTES" min="5" max="240" placeholder="15">min</span></div>
 <div class="row"><label for="SATMUX_MAX_HOURS">Longest Run</label><span class="unit"><input type="number" id="SATMUX_MAX_HOURS" min="1" max="168" placeholder="48">h</span></div>
 </div>
+<h2>Automation</h2>
+<div class="card"><div class="row"><span>Token</span><span class="val" id="autotoken"></span></div></div>
 </div>
 </div>
 </section>
@@ -207,10 +209,10 @@ input[type=checkbox].tick{width:20px;height:20px;margin:0;accent-color:var(--acc
 <div class="sheet" id="vpnsheet" hidden role="dialog" aria-modal="true" aria-labelledby="vpntitle"><div class="panel">
 <div class="bar"><button class="plain" id="vpncancel">Cancel</button><b id="vpntitle">Add VPN</b><span></span></div>
 <div id="vpnfile">
-<div class="drop" id="vpndrop"><span class="sub">WireGuard or AmneziaWG Profile</span>
+<div class="drop" id="vpndrop"><span class="sub">WireGuard, AmneziaWG or OpenVPN Profile</span>
 <div class="btns"><button id="vpnchoose">Choose File</button><button id="vpnpaste">Paste</button></div>
-<input type="file" id="vpnfileinput" accept=".conf,text/plain" hidden></div>
-<textarea id="vpntext" hidden placeholder="[Interface]" spellcheck="false" autocomplete="off" aria-label="Profile"></textarea>
+<input type="file" id="vpnfileinput" accept=".conf,.ovpn,text/plain" hidden></div>
+<textarea id="vpntext" hidden placeholder="Profile" spellcheck="false" autocomplete="off" aria-label="Profile"></textarea>
 </div>
 <div id="vpnform" hidden>
 <div class="card">
@@ -218,6 +220,10 @@ input[type=checkbox].tick{width:20px;height:20px;margin:0;accent-color:var(--acc
 <div class="row"><span>Type</span><span class="val" id="vpntype"></span></div>
 <div class="row"><span>Server</span><span class="val" id="vpnendpoint"></span></div>
 <div class="row" id="vpnonrow"><label for="vpnon">On</label><input type="checkbox" class="switch" id="vpnon"></div>
+</div>
+<div class="card mt" id="vpnlogin" hidden>
+<div class="row"><label for="vpnuser">Username</label><input type="text" id="vpnuser" maxlength="256" autocomplete="off" spellcheck="false"></div>
+<div class="row"><label for="vpnpass">Password</label><input type="password" id="vpnpass" maxlength="256" autocomplete="new-password"></div>
 </div>
 <h2>Reaches</h2>
 <div class="card">
@@ -274,6 +280,7 @@ async function load(){$("err").textContent="";
  const st=await api("/api/state"),cfg=await api("/api/settings");
  SETTINGS.forEach(k=>{const f=$(k),v=cfg[k]||{};if(f.type==="checkbox")f.checked=(v.value||"").match(/^(1|on|yes|true)$/i)!=null;
   else if(f.type==="password"){f.value="";f.placeholder=v.set?`Set ${v.hint||""}`.trim():"Not set"}else f.value=v.value||""});
+ $("autotoken").textContent=(cfg.SATMUX_AUTOMATION_TOKEN||{}).set?"Set":"Not Set";
  if(st.setup){state=null;$("keyblock").hidden=true;$("savenote").textContent="Enter your domain details, then Save.";show();return}
  state=st;$("keyblock").hidden=false;$("pub").textContent=st.home.admin_pubkey;
  const h=st.relay_health,problems=h?h.problems:[];
@@ -350,7 +357,7 @@ $("editremove").onclick=async()=>{if(!confirm(`Remove ${server.label}? Devices c
 // ---- VPNs on your servers
 const VPN_STATE={connected:["on","Connected"],connecting:["starting","Connecting…"],waiting:["starting","Waiting"],off:["off","Off"],
  failing:["failing","Not Connected"],unreachable:["failing","Server Not Reached"],unsupported:["failing","Server Needs Update"]};
-function reaches(x){return x.exit?"Everything":x.addresses.length>1?`${x.addresses[0]} +${x.addresses.length-1}`:x.addresses[0]||"—"}
+function reaches(x){return x.exit?"Everything":x.addresses.length>1?`${x.addresses[0]} +${x.addresses.length-1}`:x.addresses[0]||(x.set_by_server?"Set by Server":"—")}
 function devNames(ids){const all=state.devices.length,n=ids.length;if(!n)return"None";if(n===all)return"All";
  if(n===1){const d=state.devices.find(d=>d.name===ids[0]);return d?d.label:ids[0]}return`${n} Devices`}
 function drawVpns(list){const box=$("vpns");box.replaceChildren();
@@ -366,7 +373,9 @@ function drawVpns(list){const box=$("vpns");box.replaceChildren();
   if(x.overlaps.length)card.append(el("p",{class:"warn"},`Overlaps with ${x.overlaps.join(", ")}.`));
   box.append(card)})}
 function vpnFields(p,x){$("vpntype").textContent=p.type_name;$("vpnendpoint").textContent=p.endpoint;
- $("vpnaddrs").textContent=p.exit?"Everything":p.addresses.join(", ");$("vpndns").textContent=[...p.dns,...p.domains].join(", ")||"—";
+ $("vpnaddrs").textContent=p.exit?"Everything":p.addresses.join(", ")||(p.set_by_server?"Set by Server":"—");
+ $("vpnlogin").hidden=!(p.login&&(x||!p.has_login));$("vpnuser").value="";$("vpnpass").value="";
+ $("vpnuser").placeholder=$("vpnpass").placeholder=x?"Saved":"Required";$("vpndns").textContent=[...p.dns,...p.domains].join(", ")||"—";
  const sel=$("vpnserver");sel.replaceChildren(...state.servers.map(s=>el("option",{value:s.name},s.label)));sel.value=x?x.server:state.servers[0].name;
  const box=$("vpndevices");box.replaceChildren();
  if(!state.devices.length)box.append(el("div",{class:"row"},el("span",{class:"sub"},"No Devices")));
@@ -376,22 +385,23 @@ function vpnDevices(){return[...$("vpndevices").querySelectorAll("input")].filte
 function vpnMode(edit){$("vpnfile").hidden=edit;$("vpnform").hidden=!edit;$("vpnonrow").hidden=!edit;$("vpngo").hidden=edit;$("vpneditbtns").hidden=!edit}
 async function vpnLoad(text,file){if(!text.trim())return;
  try{const p=await api("/api/vpns/parse",{conf:text});vpnConf=text;$("err").textContent="";
-  if(!$("vpnlabel").value&&file)$("vpnlabel").value=file.replace(/\.conf$/i,"").replace(/[-_]+/g," ").trim().slice(0,40);
-  vpnFields(p,null);$("vpnfile").hidden=true;$("vpnform").hidden=false;$("vpnlabel").focus()}catch(e){fail(e)}}
+  if(!$("vpnlabel").value&&file)$("vpnlabel").value=file.replace(/\.(conf|ovpn)$/i,"").replace(/[-_]+/g," ").trim().slice(0,40);
+  vpnFields(p,null);$("vpnwarn").textContent=p.removed&&p.removed.length?`Removed: ${p.removed.join(", ")}.`:"";$("vpnfile").hidden=true;$("vpnform").hidden=false;$("vpnlabel").focus()}catch(e){fail(e)}}
 async function vpnFile(f){if(f)await vpnLoad(await f.text(),f.name)}
 $("addvpn").onclick=()=>{vpn=null;vpnConf="";$("vpntitle").textContent="Add VPN";$("vpnlabel").value="";$("vpntext").value="";$("vpntext").hidden=true;
  $("vpnwarn").textContent="";$("vpnfileinput").value="";vpnMode(false);$("vpnform").hidden=true;$("vpnsheet").hidden=false;$("vpnchoose").focus()};
-$("vpncancel").onclick=()=>{$("vpnsheet").hidden=true;vpn=null;vpnConf="";$("vpntext").value=""};
+$("vpncancel").onclick=()=>{$("vpnsheet").hidden=true;vpn=null;vpnConf="";$("vpntext").value="";$("vpnuser").value="";$("vpnpass").value=""};
 $("vpnchoose").onclick=()=>$("vpnfileinput").click();
 $("vpnfileinput").onchange=e=>vpnFile(e.target.files[0]).catch(fail);
 $("vpndrop").ondragover=e=>{e.preventDefault();$("vpndrop").classList.add("over")};
 $("vpndrop").ondragleave=()=>$("vpndrop").classList.remove("over");
 $("vpndrop").ondrop=e=>{e.preventDefault();$("vpndrop").classList.remove("over");vpnFile(e.dataTransfer.files[0]).catch(fail)};
 $("vpnpaste").onclick=async()=>{$("vpntext").hidden=false;$("vpntext").focus();
- try{const t=await navigator.clipboard.readText();if(t.includes("[Interface]")){$("vpntext").value=t;await vpnLoad(t,"")}}catch(e){}};
-$("vpntext").oninput=()=>{clearTimeout(vpnTimer);vpnTimer=setTimeout(()=>{if($("vpntext").value.includes("[Peer]"))vpnLoad($("vpntext").value,"")},400)};
+ try{const t=await navigator.clipboard.readText();if(/\[Interface\]|^\s*(client|remote\s)/im.test(t)){$("vpntext").value=t;await vpnLoad(t,"")}}catch(e){}};
+$("vpntext").oninput=()=>{clearTimeout(vpnTimer);vpnTimer=setTimeout(()=>{if(/\[Peer\]|<\/ca>/i.test($("vpntext").value))vpnLoad($("vpntext").value,"")},400)};
 $("vpngo").onclick=async()=>{const label=$("vpnlabel").value.trim();if(!label||!vpnConf)return;
- try{$("vpngo").disabled=true;await api("/api/vpns",{label,conf:vpnConf,server:$("vpnserver").value,devices:vpnDevices()});
+ const login=$("vpnlogin").hidden?{}:{username:$("vpnuser").value,password:$("vpnpass").value};
+ try{$("vpngo").disabled=true;await api("/api/vpns",{label,conf:vpnConf,server:$("vpnserver").value,devices:vpnDevices(),...login});
   $("vpncancel").onclick();await load()}catch(e){fail(e)}finally{$("vpngo").disabled=false}};
 function openVpn(x){vpn=x;$("vpntitle").textContent=x.label;$("vpnlabel").value=x.label;$("vpnon").checked=x.on;vpnFields(x,x);
  $("vpnwarn").textContent=x.overlaps.length?`Overlaps with ${x.overlaps.join(", ")}.`:"";vpnMode(true);$("vpnsheet").hidden=false;$("vpnlabel").focus()}
@@ -400,6 +410,7 @@ $("vpnsave").onclick=async()=>{const id=encodeURIComponent(vpn.id),label=$("vpnl
   if(srv!==vpn.server)await api(`/api/vpns/${id}/server`,{server:srv});
   if(devices.join()!==[...vpn.devices].sort().join())await api(`/api/vpns/${id}/devices`,{devices});
   if(on!==vpn.on)await api(`/api/vpns/${id}/on`,{on});
+  if(!$("vpnlogin").hidden&&($("vpnuser").value||$("vpnpass").value))await api(`/api/vpns/${id}/login`,{login:{username:$("vpnuser").value,password:$("vpnpass").value}});
   $("vpncancel").onclick();await load()}catch(e){fail(e)}};
 $("vpnremove").onclick=async()=>{if(!confirm(`Remove ${vpn.label}?`))return;
  try{await api(`/api/vpns/${encodeURIComponent(vpn.id)}/remove`,{});$("vpncancel").onclick();await load()}catch(e){fail(e)}};

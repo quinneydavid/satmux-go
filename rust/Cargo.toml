@@ -3,7 +3,7 @@ resolver = "2"
 members = ["satmux-core", "satmux-probe", "satmux-client", "satmux-relay", "satmux-tunnel", "satmux-routerapi", "satmux-android", "satmux-windows"]
 
 [workspace.package]
-version = "0.9.1"
+version = "0.9.2"
 edition = "2021"
 license = "MIT"
 

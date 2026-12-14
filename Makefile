@@ -20,7 +20,7 @@ test: uv
 # neither is there.
 RUST_TESTED = -p satmux-relay -p satmux-tunnel -p satmux-routerapi -p satmux-android -p satmux-client -p satmux-windows
 RELAY_TESTS = tests/test_protocol.py tests/test_v5.py tests/test_keyring_push.py tests/test_stats.py \
-  tests/test_authority.py tests/test_pairing.py tests/test_client_e2e.py tests/test_vpns.py
+  tests/test_authority.py tests/test_pairing.py tests/test_client_e2e.py tests/test_vpns.py tests/test_openvpn.py
 test-rust-relay: uv
 	@if command -v cargo >/dev/null; then cd rust && cargo test -q --locked $(RUST_TESTED) && cargo build -q --locked --release $(RUST_TESTED); \
 	elif command -v docker >/dev/null; then $(MAKE) -s rust-image && $(RUST_RUN) sh -c 'cargo test -q --locked $(RUST_TESTED) && cargo build -q --locked --release $(RUST_TESTED)'; \

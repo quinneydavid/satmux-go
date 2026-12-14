@@ -123,6 +123,7 @@ pub struct Args {
     pub vpn_backend: String,
     pub vpn_wireguard_go: String,
     pub vpn_amneziawg_go: String,
+    pub vpn_openvpn: String,
     pub verbose: bool,
 }
 
@@ -186,6 +187,7 @@ impl Default for Args {
             vpn_backend: "wg".into(),
             vpn_wireguard_go: "wireguard-go".into(),
             vpn_amneziawg_go: "amneziawg-go".into(),
+            vpn_openvpn: "openvpn".into(),
             verbose: false,
         }
     }
@@ -284,6 +286,7 @@ pub fn parse<I: IntoIterator<Item = String>>(argv: I) -> Result<Args, String> {
             }
             "--vpn-wireguard-go" => a.vpn_wireguard_go = val()?,
             "--vpn-amneziawg-go" => a.vpn_amneziawg_go = val()?,
+            "--vpn-openvpn" => a.vpn_openvpn = val()?,
             "-v" | "--verbose" => a.verbose = true,
             // Pairing is a one-time step at install, done by `satmux.py pair` next to either relay
             // (deploy/ground-relay.sh install --pair); the Rust relay only answers pairing requests.
