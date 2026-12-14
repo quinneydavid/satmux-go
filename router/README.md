@@ -226,8 +226,8 @@ loss; `replay flight.csv` plays them back on the hotspot.
 Lab (`scripts/lab/router-lab.sh`): transparent TCP through the relay, QUIC refused, an uplink lost
 mid-download. The API runs against a fake router in `tests/test_routerapi.py`, both of them
 (`SATMUX_ROUTERAPI=<binary>` for the Rust one, in `make test`); the accounting rules
-load in nftables 1.0.6. Not yet tested on a real Mango 2: GL.iNet's wireless section names, the
-serial path, `iwinfo` scan output and Python speed on the MT7621 are to be checked there, and so are
-GL.iNet's switch handler calling `gl-switch.d/satmux.sh`, the `listen 8089` in `gl-conf.d` and the
-Can't Connect redirect. Still to
+load in nftables 1.0.6. On a real Mango 2 (GL.iNet 4.x): Wi-Fi and USB-phone uplinks, joining 2.4
+and 5 GHz plane networks, airline login pages, outage detection, the -home network and Forget This
+Network are tested. Still to check there: GL.iNet's switch handler calling `gl-switch.d/satmux.sh`
+(Airplane Mode), the `listen 8089` in `gl-conf.d` and the Can't Connect redirect. Still to
 come: AmneziaWG for the router's kernel, signed automatic updates.
