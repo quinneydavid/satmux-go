@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Docs: README refreshed with screenshots.
+
 ## 0.9.0 (2026-12-13)
 
 - **Apps: new design (iPhone, iPad, Mac).** Home shows the status, the exit ("Automatic · Singapore
