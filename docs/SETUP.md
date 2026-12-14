@@ -238,9 +238,8 @@ A WireGuard or AmneziaWG profile can run on one of your servers. Devices then ch
    VPN reads **Connected**.
 4. Devices get the VPN in their link (`vpn=` parameter): send the link again after adding one.
 
-**Server Needs Update** means the server runs the Rust relay or an older one: VPNs need `satmux.py`
-0.9 or later (remove `/opt/satmux/satmux-relay` and restart). Profiles with more than one peer are not
-supported. How the keys are kept: [SECURITY.md](SECURITY.md#vpn-keys).
+**Server Needs Update** means the server runs an older relay: update it. Profiles with more than one
+peer are not supported. How the keys are kept: [SECURITY.md](SECURITY.md#vpn-keys).
 
 ## Travel router
 

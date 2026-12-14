@@ -23,6 +23,7 @@ public struct RelayEndpoint: Equatable, Codable {
 /// `srv=<name>:<port>~<pin>~<label>` (repeatable): a server the user runs besides the home relay
 /// (label percent-encoded). `vpn=<server>~<id>~<label>~<exit 0|1>~<cidrs>` (repeatable): a VPN that
 /// one of the user's servers runs (see `RelayVPN`). Malformed `srv` and `vpn` values are skipped.
+/// `plan=1`: the Satmux regions come with a plan (set only by a hosted service).
 public struct Profile: Equatable, Codable {
     public var host: String
     public var port: UInt16
@@ -40,6 +41,8 @@ public struct Profile: Equatable, Codable {
     public var servers: [OwnServer] = []
     /// VPNs the user's servers run (`vpn=`).
     public var relayVPNs: [RelayVPN] = []
+    /// The Satmux regions come with a plan (`plan=1`).
+    public var plan = false
 
     public enum ParseError: Error, Equatable {
         case notSatmuxURI
@@ -53,7 +56,7 @@ public struct Profile: Equatable, Codable {
 
     public init(host: String, port: UInt16 = 8444, psk: Data, pin: Data, name: String = "", proto: UInt8 = 4,
                 altPorts: [UInt16] = [], relays: [RelayEndpoint] = [], keyDerivation: Bool = false,
-                servers: [OwnServer] = [], relayVPNs: [RelayVPN] = []) {
+                servers: [OwnServer] = [], relayVPNs: [RelayVPN] = [], plan: Bool = false) {
         self.host = host
         self.port = port
         self.psk = psk
@@ -65,6 +68,7 @@ public struct Profile: Equatable, Codable {
         self.keyDerivation = keyDerivation
         self.servers = servers
         self.relayVPNs = relayVPNs
+        self.plan = plan
     }
 
     public init(uri: String) throws {
@@ -98,8 +102,12 @@ public struct Profile: Equatable, Codable {
             alt.append(port)
         }
         self.init(host: host, port: UInt16(comps.port ?? 8444), psk: psk, pin: pin, name: query["name"] ?? "", proto: proto,
-                  altPorts: alt, relays: relays, keyDerivation: query["kd"] == "1", servers: servers, relayVPNs: relayVPNs)
+                  altPorts: alt, relays: relays, keyDerivation: query["kd"] == "1", servers: servers, relayVPNs: relayVPNs,
+                  plan: query["plan"] == "1")
     }
+
+    /// The footer under the Satmux regions: only when they come with a plan.
+    public var regionsFooter: String? { plan ? "Included with your plan." : nil }
 
     /// `host:port~pin`, with `[v6]:port~pin` for IPv6.
     static func parseRelay(_ value: String) throws -> RelayEndpoint {
@@ -155,7 +163,7 @@ public struct Profile: Equatable, Codable {
     /// The profile port first, then the fallbacks.
     public var ports: [UInt16] { [port] + altPorts }
 
-    enum CodingKeys: String, CodingKey { case host, port, psk, pin, name, proto, altPorts, relays, keyDerivation, servers, relayVPNs }
+    enum CodingKeys: String, CodingKey { case host, port, psk, pin, name, proto, altPorts, relays, keyDerivation, servers, relayVPNs, plan }
 
     public init(from decoder: Decoder) throws {
         let kc = try decoder.container(keyedBy: CodingKeys.self)
@@ -167,7 +175,8 @@ public struct Profile: Equatable, Codable {
                   relays: try kc.decodeIfPresent([RelayEndpoint].self, forKey: .relays) ?? [],
                   keyDerivation: try kc.decodeIfPresent(Bool.self, forKey: .keyDerivation) ?? false,
                   servers: try kc.decodeIfPresent([OwnServer].self, forKey: .servers) ?? [],
-                  relayVPNs: try kc.decodeIfPresent([RelayVPN].self, forKey: .relayVPNs) ?? [])
+                  relayVPNs: try kc.decodeIfPresent([RelayVPN].self, forKey: .relayVPNs) ?? [],
+                  plan: try kc.decodeIfPresent(Bool.self, forKey: .plan) ?? false)
     }
 
     /// TLS ALPN the carrier offers: v5 looks like an ordinary HTTPS client.

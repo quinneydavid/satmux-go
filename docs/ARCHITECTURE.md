@@ -162,7 +162,8 @@ flowchart LR
   address; the kernel picks the longest prefix. NAT onto the VPN's address is the relay's existing
   rule. A VPN that is down blackholes its ranges.
 - Devices choose through the tunnel gateway (`/vpn.json`, `/vpn/select`): [PROTOCOL.md](PROTOCOL.md) 3.5.
-- satmux.py only. The Rust relay ignores VPNs; the page then says the server needs an update.
+- Both relays (satmux.py and the Rust relay) run them. An older relay ignores VPNs; the page then
+  says the server needs an update.
 
 See [HOW-IT-WORKS.md](HOW-IT-WORKS.md) for the details behind each box, [PROTOCOL.md](PROTOCOL.md)
 for the wire format and [SECURITY.md](SECURITY.md) for the threat model.

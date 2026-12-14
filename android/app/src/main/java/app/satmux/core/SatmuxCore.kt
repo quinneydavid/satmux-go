@@ -6,6 +6,12 @@ package app.satmux.core
  */
 object SatmuxCore {
     init {
+        // amneziawg-go first (the core opens it by name); absent in JVM tests
+        try {
+            System.loadLibrary("satmuxawg")
+        } catch (e: UnsatisfiedLinkError) {
+            // the VPNs on this device stay off (awgAvailable)
+        }
         System.loadLibrary("satmux_android")
     }
 
@@ -42,4 +48,29 @@ object SatmuxCore {
 
     /** Stops the tunnel; no event comes after it returns. */
     external fun free(handle: Long)
+
+    // The VPNs on this device (amneziawg-go, libsatmuxawg.so)
+
+    /** True when the VPNs on this device can run (amneziawg-go loads). */
+    external fun awgAvailable(): Boolean
+
+    /**
+     * Runs the VPNs on this device next to the tunnel: [DeviceVPNPlan.json]. The same plan again
+     * changes nothing. {"failed": {"<id>": "<why>"}} or {"error": ".."}.
+     */
+    external fun vpns(handle: Long, plan: String): String
+
+    /** {"<id>": "up" | "carried" | "connecting" | "error"}. */
+    external fun vpnStates(handle: Long): String
+
+    /** Names under a rule's domains go to its resolvers: [DeviceVPNPlan.dnsJson]. */
+    external fun dns(handle: Long, rules: String): Boolean
+
+    /** One VPN alone on the TUN (Can't Connect › Use <VPN>), no Satmux. Throws when it does not start. */
+    external fun direct(fd: Int, id: String, config: String): Long
+
+    /** "up", "connecting" or "error". */
+    external fun directState(direct: Long): String
+
+    external fun directFree(direct: Long)
 }

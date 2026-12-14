@@ -159,7 +159,7 @@ pub fn ed25519_verify(pubkey: &[u8; 32], message: &[u8], sig: &[u8]) -> bool {
         .is_ok()
 }
 
-fn base64_decode(s: &str) -> Option<Vec<u8>> {
+pub(crate) fn base64_decode(s: &str) -> Option<Vec<u8>> {
     let val = |c: u8| -> Option<u32> {
         Some(match c {
             b'A'..=b'Z' => (c - b'A') as u32,

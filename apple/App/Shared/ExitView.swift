@@ -21,7 +21,7 @@ struct ExitView: View {
                 } header: {
                     Text("Satmux")
                 } footer: {
-                    Text("Included with your plan.")
+                    if let footer = controller.profile?.regionsFooter { Text(footer) }
                 }
             }
             let servers = controller.serverExits
@@ -68,7 +68,7 @@ struct AllRegionsView: View {
             Section {
                 ForEach(satmux) { ExitRow(option: $0, fastest: $0.id == ExitView.fastest(satmux)) }
             } footer: {
-                Text("Included with your plan.")
+                if let footer = controller.profile?.regionsFooter { Text(footer) }
             }
         }
         .formStyle(.grouped)

@@ -5,7 +5,8 @@ same as `satmux.py` (checked against `tests/vectors/v4.json`). It will carry the
 client first, then the relay, Windows, Android and the Apple apps.
 
 `satmux-relay`: the relay, a drop-in for `satmux.py server` (same flags, wire protocol, keyring
-pushes, stats file and pages). The relay suites run against it too (`make test-rust-relay`). The
+pushes, stats file and pages, and VPNs on your servers: wireguard-go or amneziawg-go, keys in
+memory only). The relay suites run against it too (`make test-rust-relay`). The
 legacy v3 carrier stays in `satmux.py`. It answers pairing requests from new servers like
 `satmux.py` does; sending one (`--pair`) is a one-time step at install that `satmux.py pair` does
 next to either relay (`deploy/ground-relay.sh install --pair`), so the Rust relay refuses `--pair`

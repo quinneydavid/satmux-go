@@ -197,6 +197,103 @@ pub extern "system" fn Java_app_satmux_core_SatmuxCore_reconnect(_: JNIEnv, _: J
     }
 }
 
+/// True when amneziawg-go (libsatmuxawg.so) loads: the VPNs on this device can run.
+#[no_mangle]
+pub extern "system" fn Java_app_satmux_core_SatmuxCore_awgAvailable(
+    _: JNIEnv,
+    _: JObject,
+) -> jboolean {
+    if crate::awg::available() {
+        JNI_TRUE
+    } else {
+        JNI_FALSE
+    }
+}
+
+/// Runs the VPNs on this device next to the tunnel (see `vpns::VpnSet::start` for the plan).
+/// {"failed": {"<id>": "<why>"}} or {"error": ".."}.
+#[no_mangle]
+pub extern "system" fn Java_app_satmux_core_SatmuxCore_vpns(
+    mut env: JNIEnv,
+    _: JObject,
+    h: jlong,
+    plan: JString,
+) -> jstring {
+    let plan = text(&mut env, &plan);
+    let v = match unsafe { tunnel(h) }.map(|t| t.set_vpns(&plan)) {
+        Some(Ok(failed)) => serde_json::json!({ "failed": failed }),
+        Some(Err(e)) => serde_json::json!({ "error": e }),
+        None => serde_json::json!({ "error": "no tunnel" }),
+    };
+    out(&mut env, &v.to_string())
+}
+
+/// {"<id>": "up" | "carried" | "connecting" | "error"}.
+#[no_mangle]
+pub extern "system" fn Java_app_satmux_core_SatmuxCore_vpnStates(
+    mut env: JNIEnv,
+    _: JObject,
+    h: jlong,
+) -> jstring {
+    let s = unsafe { tunnel(h) }.map_or_else(|| "{}".to_string(), |t| t.vpn_states().to_string());
+    out(&mut env, &s)
+}
+
+/// {"resolvers": [..], "rules": [{"domains": [..], "servers": [..]}]}: names under a rule's
+/// domains go to its servers.
+#[no_mangle]
+pub extern "system" fn Java_app_satmux_core_SatmuxCore_dns(
+    mut env: JNIEnv,
+    _: JObject,
+    h: jlong,
+    rules: JString,
+) -> jboolean {
+    let rules = text(&mut env, &rules);
+    match unsafe { tunnel(h) }.map(|t| t.set_dns(&rules)) {
+        Some(Ok(())) => JNI_TRUE,
+        _ => JNI_FALSE,
+    }
+}
+
+/// One VPN alone on the TUN descriptor `fd` (Can't Connect › Use <VPN>); a handle for
+/// `directState` and `directFree`.
+#[no_mangle]
+pub extern "system" fn Java_app_satmux_core_SatmuxCore_direct(
+    mut env: JNIEnv,
+    _: JObject,
+    fd: jint,
+    id: JString,
+    config: JString,
+) -> jlong {
+    let id = text(&mut env, &id);
+    let config = text(&mut env, &config);
+    match crate::vpns::Direct::start(fd, &id, &config) {
+        Ok(d) => Box::into_raw(Box::new(d)) as jlong,
+        Err(e) => {
+            throw(&mut env, &e);
+            0
+        }
+    }
+}
+
+/// "up", "connecting" or "error".
+#[no_mangle]
+pub extern "system" fn Java_app_satmux_core_SatmuxCore_directState(
+    mut env: JNIEnv,
+    _: JObject,
+    d: jlong,
+) -> jstring {
+    let s = unsafe { (d as *const crate::vpns::Direct).as_ref() }.map_or("error", |d| d.state());
+    out(&mut env, s)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_app_satmux_core_SatmuxCore_directFree(_: JNIEnv, _: JObject, d: jlong) {
+    if d != 0 {
+        drop(unsafe { Box::from_raw(d as *mut crate::vpns::Direct) });
+    }
+}
+
 /// Stops and frees the tunnel; no event comes after it returns.
 #[no_mangle]
 pub extern "system" fn Java_app_satmux_core_SatmuxCore_free(_: JNIEnv, _: JObject, h: jlong) {

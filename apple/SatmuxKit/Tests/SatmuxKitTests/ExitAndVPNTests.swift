@@ -31,6 +31,19 @@ final class ProfileServersTests: XCTestCase {
         XCTAssertEqual(roundTrip, profile)
     }
 
+    /// `plan=1` (only from a hosted service) puts "Included with your plan." under the regions.
+    func testPlanShowsRegionsFooter() throws {
+        let base = "satmux://\(psk)@vpn.example.com:8444?pin=\(pin)&relay=sg.vpn.example.com:8444~\(pin2)"
+        let own = try Profile(uri: base)
+        XCTAssertFalse(own.plan)
+        XCTAssertNil(own.regionsFooter)
+        XCTAssertNil(try Profile(uri: base + "&plan=0").regionsFooter)
+        let hosted = try Profile(uri: base + "&plan=1")
+        XCTAssertTrue(hosted.plan)
+        XCTAssertEqual(hosted.regionsFooter, "Included with your plan.")
+        XCTAssertEqual(try JSONDecoder().decode(Profile.self, from: JSONEncoder().encode(hosted)), hosted)
+    }
+
     func testMalformedSrvAndVpnAreSkipped() throws {
         let base = "satmux://\(psk)@vpn.example.com:8444?pin=\(pin)"
         for bad in ["srv=nohost~\(pin)~x", "srv=h.example:0~\(pin)~x", "srv=h.example:8444~00~x", "srv=:8444~\(pin)~x",

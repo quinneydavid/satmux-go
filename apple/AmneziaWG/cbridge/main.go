@@ -1,5 +1,7 @@
-// Package main is the C interface of satmuxawg for the satmux tunnel extension (Swift). Build it as
-// a static library: go build -buildmode=c-archive (scripts/build-awg.sh makes the xcframework).
+// Package main is the C interface of satmuxawg for the satmux tunnel extension (Swift) and the
+// Android app. Apple: a static library, go build -buildmode=c-archive (scripts/build-awg.sh makes
+// the xcframework). Android: a shared library, go build -buildmode=c-shared
+// (scripts/build-awg-android.sh makes libsatmuxawg.so for each ABI).
 package main
 
 /*
@@ -124,6 +126,17 @@ func awg_last_handshake(h C.int) C.int64_t {
 		return 0
 	}
 	return C.int64_t(hs.Unix())
+}
+
+// awg_listen_port returns the local UDP port of the direct socket (0: not open).
+//
+//export awg_listen_port
+func awg_listen_port(h C.int) C.int {
+	t := get(h)
+	if t == nil {
+		return 0
+	}
+	return C.int(t.Bind.Port())
 }
 
 // awg_endpoint returns the server's "ip:port" (free with awg_free).

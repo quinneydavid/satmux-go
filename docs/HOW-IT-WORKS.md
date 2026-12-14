@@ -307,8 +307,9 @@ A VPN with `0.0.0.0/0` is an exit: a device that chooses it sends everything thr
 VPN reaches its ranges whenever the device turns it on. For each device address with a choice, the
 relay fills table `1000000 + host number` with the VPN routes (`dev smxv<id>`, `blackhole` while that
 VPN is down, `throw` for the tunnel network) and adds `ip rule from <address> lookup <table>
-priority 5200`. The relay's NAT rule (`-s <tun net> ! -o satmux0 -j MASQUERADE`) puts the VPN's
-address on the packets. Wire format and the device API: [PROTOCOL.md](PROTOCOL.md) 3.5.
+priority 5200`. The Rust relay also puts a `blackhole` route with metric 4096 under each VPN route,
+so a VPN whose process ends drops its packets until it runs again. The relay's NAT rule
+(`-s <tun net> ! -o satmux0 -j MASQUERADE`) puts the VPN's address on the packets. Wire format and the device API: [PROTOCOL.md](PROTOCOL.md) 3.5.
 
 ## Build the apps
 

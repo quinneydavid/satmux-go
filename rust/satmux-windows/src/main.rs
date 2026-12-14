@@ -25,11 +25,13 @@ mod app {
     use std::sync::mpsc;
     use std::time::{Duration, Instant};
 
+    use satmux_windows::device_vpns::{self, Spec};
     use satmux_windows::exits::{self, ExitChoice, Region};
     use satmux_windows::menu::{self, Action, Item, Mark, Status, View};
     use satmux_windows::relay_vpns::{self, Doc};
     use satmux_windows::settings::{DeviceVpn, Settings};
-    use satmux_windows::win::{self, Hold, Outcome, Tunnel};
+    use satmux_windows::win::{self, Hold, Outcome, Plane, Tunnel};
+    use satmux_windows::wireguard::RunConfig;
     use satmux_windows::{http, parse_link, plan, Link};
     use serde_json::Value;
     use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
@@ -73,6 +75,11 @@ mod app {
         let _ = std::fs::write(p, data);
     }
 
+    /// (id, name, config) of VPNs on this PC to run.
+    type Configs = Vec<(String, String, RunConfig)>;
+    /// (name, why) of VPNs that can't run.
+    type Failures = Vec<(String, String)>;
+
     // MARK: Things only the outer message loop does (they run modal loops of their own)
 
     enum Ui {
@@ -105,6 +112,20 @@ mod app {
             manual: bool,
             answered: bool,
         },
+        /// The VPNs on this PC started (those that didn't, with why).
+        DeviceVpns {
+            generation: u64,
+            failed: Vec<(String, String)>,
+        },
+        /// Use <VPN>: it runs alone, or why not.
+        Alone {
+            id: String,
+            result: Result<(), String>,
+        },
+        /// While a VPN runs alone: the default route is another one.
+        NetworkChanged(bool),
+        /// The servers' addresses, looked up before connecting.
+        Known(HashMap<String, Ipv4Addr>),
     }
 
     struct App {
@@ -127,7 +148,17 @@ mod app {
         vpn_states: HashMap<String, String>,
         vpn_session: String,
         vpn_checked: Instant,
+        /// The server VPNs' (domains, resolvers) and the exit server VPN's resolvers.
+        server_rules: Vec<(Vec<String>, Vec<String>)>,
+        server_exit_dns: Vec<Ipv4Addr>,
+        /// The Name Resolution Policy rules in place.
         dns_rules: Vec<(Vec<String>, Vec<String>)>,
+        /// VPNs on this PC: their state by id, which start is the latest, the one that runs alone.
+        device_states: HashMap<String, String>,
+        device_generation: u64,
+        alone: Option<String>,
+        /// VPN servers' addresses, looked up before Can't Connect held traffic.
+        known: HashMap<String, Ipv4Addr>,
         hold_since: Instant,
         probing: bool,
         tx: mpsc::Sender<Done>,
@@ -180,7 +211,13 @@ mod app {
                 vpn_states: HashMap::new(),
                 vpn_session: String::new(),
                 vpn_checked: Instant::now(),
+                server_rules: vec![],
+                server_exit_dns: vec![],
                 dns_rules: vec![],
+                device_states: HashMap::new(),
+                device_generation: 0,
+                alone: None,
+                known: HashMap::new(),
                 hold_since: Instant::now(),
                 probing: false,
                 tx,
@@ -215,6 +252,8 @@ mod app {
                 rtt_ms: self.rtt,
                 vpn_support: &self.vpn_support,
                 vpn_states: &self.vpn_states,
+                device_states: &self.device_states,
+                alone: self.alone.as_deref(),
             }
         }
 
@@ -234,6 +273,20 @@ mod app {
             let regions = self.regions.clone();
             self.note(format!("connect, exit {}", exit.raw()));
             let tx = self.tx.clone();
+            // Use <VPN> at Can't Connect needs its server's address while names may not resolve
+            let servers: Vec<String> = self
+                .settings
+                .device_vpns
+                .iter()
+                .filter(|v| v.full_tunnel)
+                .map(|v| v.server.clone())
+                .collect();
+            if !servers.is_empty() {
+                let tx = tx.clone();
+                std::thread::spawn(move || {
+                    let _ = tx.send(Done::Known(device_vpns::lookup(&servers)));
+                });
+            }
             std::thread::spawn(move || {
                 let out = match parse_link(&text) {
                     Ok(link) => {
@@ -266,10 +319,135 @@ mod app {
                 self.dns_rules.clear();
                 std::thread::spawn(|| win::apply_dns_rules(relay_vpns::nrpt_commands(&[])));
             }
+            self.server_rules.clear();
+            self.server_exit_dns.clear();
             self.status = Status::Disconnected;
             self.rtt = None;
             self.vpn_session.clear();
             self.vpn_states.clear();
+            self.device_states.clear();
+            self.device_generation += 1;
+            self.alone = None;
+        }
+
+        // MARK: VPNs on this PC
+
+        /// A VPN's config, decrypted.
+        fn device_config(&self, id: &str) -> Result<RunConfig, String> {
+            let sealed = std::fs::read(app_dir().join("vpns").join(format!("{id}.conf.dpapi")))
+                .map_err(|_| "Add this VPN again.".to_string())?;
+            let text = unprotect(&sealed).ok_or("Add this VPN again.")?;
+            RunConfig::parse(&String::from_utf8_lossy(&text))
+        }
+
+        /// (id, name, config) of the VPNs that run now; those whose config can't be read are
+        /// returned as (name, why).
+        fn device_specs(&self) -> (Configs, Failures) {
+            let exit = match &self.settings.exit {
+                ExitChoice::DeviceVpn(id) => Some(id.as_str()),
+                _ => None,
+            };
+            let (mut ok, mut failed) = (vec![], vec![]);
+            for v in device_vpns::chosen(&self.settings.device_vpns, exit) {
+                match self.device_config(&v.id) {
+                    Ok(c) => ok.push((v.id.clone(), v.name.clone(), c)),
+                    Err(e) => failed.push((v.name.clone(), e)),
+                }
+            }
+            (ok, failed)
+        }
+
+        /// Runs the VPNs that are on (and the exit VPN) next to the tunnel, in place of those before.
+        fn apply_device_vpns(&mut self) {
+            let Some(t) = &self.tunnel else {
+                return;
+            };
+            let plane: std::sync::Arc<Plane> = t.vpns();
+            let exit = match &self.settings.exit {
+                ExitChoice::DeviceVpn(id) => Some(id.clone()),
+                _ => None,
+            };
+            let (configs, mut failed) = self.device_specs();
+            self.device_generation += 1;
+            let generation = self.device_generation;
+            let known = self.known.clone();
+            let tx = self.tx.clone();
+            std::thread::spawn(move || {
+                let mut specs = Vec::new();
+                for (id, name, config) in configs {
+                    match device_vpns::resolve(&config, &known) {
+                        Ok(endpoint) => specs.push(Spec {
+                            id,
+                            name,
+                            config,
+                            endpoint,
+                        }),
+                        Err(e) => failed.push((name, e)),
+                    }
+                }
+                failed.extend(plane.apply(specs, exit.as_deref()));
+                let _ = tx.send(Done::DeviceVpns { generation, failed });
+            });
+        }
+
+        /// The DNS servers and Name Resolution Policy rules for the VPNs: an exit VPN's resolvers
+        /// answer every name (a server's, else this PC's); each split VPN's domains go to its own.
+        fn apply_dns(&mut self) {
+            let (device_exit, device_rules) = match &self.tunnel {
+                Some(t) => t.vpns().dns(),
+                None => (vec![], vec![]),
+            };
+            let exit_dns = if self.server_exit_dns.is_empty() {
+                device_exit
+            } else {
+                self.server_exit_dns.clone()
+            };
+            if let Some(t) = &self.tunnel {
+                t.set_dns(&exit_dns);
+            }
+            let mut rules = self.server_rules.clone();
+            rules.extend(device_rules);
+            if rules != self.dns_rules {
+                self.dns_rules = rules.clone();
+                std::thread::spawn(move || win::apply_dns_rules(relay_vpns::nrpt_commands(&rules)));
+            }
+        }
+
+        /// Can't Connect › Use <VPN>: that VPN takes the held traffic, no Satmux connection.
+        fn use_alone(&mut self, id: String) {
+            let Some(h) = &self.hold else {
+                return;
+            };
+            let plane = h.vpns();
+            let name = self
+                .settings
+                .device_vpns
+                .iter()
+                .find(|v| v.id == id)
+                .map(|v| v.name.clone())
+                .unwrap_or_default();
+            let config = self.device_config(&id);
+            let known = self.known.clone();
+            let tx = self.tx.clone();
+            std::thread::spawn(move || {
+                let result = config.and_then(|config| {
+                    if config.own_address().is_none() {
+                        return Err(format!("{name} has no address."));
+                    }
+                    let endpoint = device_vpns::resolve(&config, &known)?;
+                    let spec = Spec {
+                        id: id.clone(),
+                        name: name.clone(),
+                        config,
+                        endpoint,
+                    };
+                    match plane.apply(vec![spec], Some(&id)).pop() {
+                        Some((_, why)) => Err(why),
+                        None => Ok(()),
+                    }
+                });
+                let _ = tx.send(Done::Alone { id, result });
+            });
         }
 
         fn reconnect(&mut self) {
@@ -310,6 +488,7 @@ mod app {
                             self.tunnel = Some(t);
                             self.status = Status::Connected;
                             self.vpn_session.clear();
+                            self.apply_device_vpns();
                         }
                         Outcome::CantConnect(h) => {
                             self.note("can't connect: the internet works, no relay answers; holding traffic");
@@ -347,6 +526,8 @@ mod app {
                         if let Some(mut h) = self.hold.take() {
                             h.stop();
                         }
+                        self.alone = None;
+                        self.device_states.clear();
                         close_cant_connect();
                         self.status = Status::Disconnected;
                         self.connect();
@@ -354,6 +535,54 @@ mod app {
                         post(Ui::CantConnect(self.standby_vpns()));
                     }
                 }
+                Done::DeviceVpns { generation, failed } => {
+                    if generation != self.device_generation || self.tunnel.is_none() {
+                        return;
+                    }
+                    if let Some(t) = &self.tunnel {
+                        for line in t.vpns().describe() {
+                            self.note(format!("vpn {line}"));
+                        }
+                    }
+                    self.apply_dns();
+                    for (name, why) in failed {
+                        self.note(format!("vpn {name} off: {why}"));
+                        post(Ui::Alert(format!("Can’t turn on {name}.\n\n{why}")));
+                    }
+                }
+                Done::Alone { id, result } => {
+                    if self.hold.is_none() {
+                        return;
+                    }
+                    match result {
+                        Ok(()) => {
+                            self.note(format!("{id} alone, no Satmux connection"));
+                            self.alone = Some(id);
+                            self.status = Status::Connected;
+                            self.hold_since = Instant::now();
+                        }
+                        Err(e) => {
+                            self.note(format!("{id} alone didn't start: {e}"));
+                            post(Ui::Alert(e));
+                            post(Ui::CantConnect(self.standby_vpns()));
+                        }
+                    }
+                }
+                Done::NetworkChanged(changed) => {
+                    self.probing = false;
+                    self.hold_since = Instant::now();
+                    if changed && self.alone.is_some() {
+                        self.note("another network: trying Satmux again");
+                        if let Some(mut h) = self.hold.take() {
+                            h.stop();
+                        }
+                        self.alone = None;
+                        self.device_states.clear();
+                        self.status = Status::Disconnected;
+                        self.connect();
+                    }
+                }
+                Done::Known(k) => self.known.extend(k),
             }
         }
 
@@ -367,11 +596,8 @@ mod app {
                     }
                     self.status = Status::Disconnected;
                 }
-                // TODO: with VPNs on this PC, run that VPN alone until the network changes.
-                Choice::UseVpn(id) => {
-                    self.note(format!("{id} alone isn't available yet"));
-                    self.probe_hold(true);
-                }
+                // that VPN alone, until the network changes
+                Choice::UseVpn(id) => self.use_alone(id),
             }
         }
 
@@ -383,6 +609,15 @@ mod app {
                 return;
             }
             self.probing = true;
+            if self.alone.is_some() {
+                let before = h.route();
+                let tx = self.tx.clone();
+                std::thread::spawn(move || {
+                    let changed = win::current_route().is_some_and(|r| r != before);
+                    let _ = tx.send(Done::NetworkChanged(changed));
+                });
+                return;
+            }
             let (addrs, ports) = h.targets();
             let tx = self.tx.clone();
             std::thread::spawn(move || {
@@ -451,8 +686,8 @@ mod app {
             if let Some(s) = relay_vpns::supported(status) {
                 self.vpn_support.insert(server.to_string(), s);
             }
-            let rules = if status == Some(404) {
-                vec![]
+            let (rules, dns) = if status == Some(404) {
+                (vec![], vec![])
             } else {
                 let (Some(200), Some(doc)) = (status, Doc::parse(body)) else {
                     return;
@@ -481,15 +716,11 @@ mod app {
                     .iter()
                     .filter_map(|d| d.parse().ok())
                     .collect();
-                if let Some(t) = &self.tunnel {
-                    t.set_dns(&dns);
-                }
-                doc.dns_rules()
+                (doc.dns_rules(), dns)
             };
-            if rules != self.dns_rules {
-                self.dns_rules = rules.clone();
-                std::thread::spawn(move || win::apply_dns_rules(relay_vpns::nrpt_commands(&rules)));
-            }
+            self.server_rules = rules;
+            self.server_exit_dns = dns;
+            self.apply_dns();
         }
 
         // MARK: Every 250 ms
@@ -550,7 +781,11 @@ mod app {
                         });
                     }
                 }
+                self.device_states = t.vpns().statuses();
                 self.follow_vpns(&stats);
+            }
+            if let (Some(h), Some(_)) = (&self.hold, &self.alone) {
+                self.device_states = h.vpns().statuses();
             }
             if self.hold.is_some() && self.hold_since.elapsed() > HOLD_RETRY {
                 self.probe_hold(false);
@@ -567,11 +802,18 @@ mod app {
                     if self.settings.exit == choice {
                         return;
                     }
+                    let was_device = matches!(self.settings.exit, ExitChoice::DeviceVpn(_));
                     self.settings.exit = choice.clone();
                     self.save();
                     let (Some(t), Some(link)) = (&self.tunnel, &self.link) else {
                         return;
                     };
+                    // a VPN on this PC as the exit: the tunnel stays as it is
+                    if matches!(choice, ExitChoice::DeviceVpn(_)) {
+                        self.vpn_session.clear();
+                        self.apply_device_vpns();
+                        return;
+                    }
                     match plan(link, &choice, &self.latencies, &self.regions) {
                         // the same relay: only its VPN choice changes
                         Ok(order)
@@ -580,6 +822,9 @@ mod app {
                                 .is_some_and(|r| r.host.eq_ignore_ascii_case(t.relay())) =>
                         {
                             self.vpn_session.clear();
+                            if was_device {
+                                self.apply_device_vpns();
+                            }
                         }
                         Ok(_) => self.reconnect(),
                         Err(e) => post(Ui::Alert(e)),
@@ -598,10 +843,18 @@ mod app {
                     self.vpn_session.clear();
                 }
                 Action::DeviceVpn(id, on) => {
-                    if let Some(v) = self.settings.device_vpns.iter_mut().find(|v| v.id == id) {
-                        v.on = on;
+                    let Some(i) = self.settings.device_vpns.iter().position(|v| v.id == id) else {
+                        return;
+                    };
+                    if on {
+                        let v = &self.settings.device_vpns[i];
+                        if let Some(m) = device_vpns::conflict(v, &self.settings.device_vpns) {
+                            post(Ui::Toast(m));
+                        }
                     }
+                    self.settings.device_vpns[i].on = on;
                     self.save();
+                    self.apply_device_vpns();
                 }
                 Action::AddVpn => post(Ui::PickVpnFile),
                 Action::PasteLink => match clipboard().map(|c| c.trim().to_string()) {
@@ -648,24 +901,29 @@ mod app {
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_default();
             match DeviceVpn::from_config(&name, &text, &taken) {
-                Ok(v) => {
+                Ok(mut v) => {
+                    if let Err(e) = RunConfig::parse(&text) {
+                        return post(Ui::Alert(e));
+                    }
                     // the private key stays readable only by this Windows user
                     match protect(text.as_bytes()) {
                         Some(sealed) => write(&format!("vpns\\{}.conf.dpapi", v.id), &sealed),
                         None => return post(Ui::Alert("Can’t save this VPN.".into())),
                     }
                     self.note(format!("added VPN {} ({})", v.name, v.kind));
-                    let msg = if menu::DEVICE_VPNS_SUPPORTED {
-                        format!("Added {}.", v.name)
-                    } else {
-                        format!(
-                            "Added {}. VPNs on this PC aren’t available on Windows yet.",
-                            v.name
-                        )
-                    };
+                    // one that reaches part of the internet is on at once; one that carries
+                    // everything is chosen under Exit
+                    v.on = !v.full_tunnel;
+                    let mut msg = format!("Added {}.", v.name);
+                    if v.on {
+                        if let Some(m) = device_vpns::conflict(&v, &self.settings.device_vpns) {
+                            msg = format!("{msg}\n\n{m}");
+                        }
+                    }
                     self.settings.device_vpns.push(v);
                     self.save();
                     post(Ui::Alert(msg));
+                    self.apply_device_vpns();
                 }
                 Err(e) => post(Ui::Alert(e)),
             }
@@ -706,6 +964,23 @@ mod app {
                             .unwrap_or("-")
                     );
                 }
+            }
+            for v in &self.settings.device_vpns {
+                out += &format!(
+                    "  {} ({}, {}): {}\n",
+                    v.name,
+                    v.kind,
+                    v.server,
+                    if v.on { "on" } else { "off" }
+                );
+            }
+            let plane = match (&self.tunnel, &self.hold) {
+                (Some(t), _) => Some(t.vpns()),
+                (None, Some(h)) => Some(h.vpns()),
+                _ => None,
+            };
+            for line in plane.map(|p| p.describe()).unwrap_or_default() {
+                out += &format!("  Running: {line}\n");
             }
             if let Some(t) = &self.tunnel {
                 out += &format!(
@@ -872,6 +1147,37 @@ mod app {
             CryptProtectData(
                 &input,
                 std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null(),
+                0,
+                &mut out,
+            )
+        };
+        if ok == 0 || out.pbData.is_null() {
+            return None;
+        }
+        let v = unsafe { std::slice::from_raw_parts(out.pbData, out.cbData as usize).to_vec() };
+        unsafe { LocalFree(out.pbData as _) };
+        Some(v)
+    }
+
+    /// What [`protect`] sealed, back (only this Windows user can).
+    fn unprotect(data: &[u8]) -> Option<Vec<u8>> {
+        use windows_sys::Win32::Foundation::LocalFree;
+        use windows_sys::Win32::Security::Cryptography::{CryptUnprotectData, CRYPT_INTEGER_BLOB};
+        let input = CRYPT_INTEGER_BLOB {
+            cbData: data.len() as u32,
+            pbData: data.as_ptr() as *mut u8,
+        };
+        let mut out = CRYPT_INTEGER_BLOB {
+            cbData: 0,
+            pbData: std::ptr::null_mut(),
+        };
+        let ok = unsafe {
+            CryptUnprotectData(
+                &input,
+                std::ptr::null_mut(),
                 std::ptr::null(),
                 std::ptr::null(),
                 std::ptr::null(),

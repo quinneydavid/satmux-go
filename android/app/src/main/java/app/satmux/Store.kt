@@ -6,8 +6,11 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.update
 import org.json.JSONArray
 
-/** The link, the exit and the VPNs, on this device only (app-private storage, no backup). */
-class ProfileStore(context: Context) {
+/**
+ * The link, the exit and the VPNs, on this device only (app-private storage, no backup). The VPN
+ * configs are sealed with a key in Android Keystore ([Sealer]).
+ */
+class ProfileStore(context: Context, private val sealer: Sealer = Sealer.keystore) {
     private val prefs = context.applicationContext.getSharedPreferences("satmux", Context.MODE_PRIVATE)
     private val configs = context.applicationContext.getSharedPreferences("satmux-vpn-configs", Context.MODE_PRIVATE)
 
@@ -44,9 +47,16 @@ class ProfileStore(context: Context) {
         }.getOrDefault(emptyList())
         set(value) = prefs.edit().putString("vpns", JSONArray(value.map { it.toJson() }).toString()).apply()
 
-    fun vpnConfig(id: String): String? = configs.getString(id, null)
+    /** Null when there is none, or it does not open. An earlier version's plain config is sealed now. */
+    fun vpnConfig(id: String): String? {
+        val stored = configs.getString(id, null) ?: return null
+        val text = sealer.open(stored) ?: return null
+        if (!Sealer.isSealed(stored)) setVPNConfig(id, text)
+        return text
+    }
 
-    fun setVPNConfig(id: String, text: String?) = configs.edit().apply { if (text == null) remove(id) else putString(id, text) }.apply()
+    fun setVPNConfig(id: String, text: String?) =
+        configs.edit().apply { if (text == null) remove(id) else putString(id, sealer.seal(text)) }.apply()
 
     fun clear() {
         prefs.edit().clear().apply()
@@ -66,7 +76,7 @@ data class Status(
     val loginNeeded: Boolean = false,
 )
 
-/** What the tunnel learned from the server's gateway. */
+/** What the tunnel learned: from the server's gateway, and of the VPNs on this device. */
 data class ServerInfo(
     /** Server VPN state by key: "up", "connecting", "error". */
     val relayVPNStates: Map<String, String> = emptyMap(),
@@ -74,6 +84,8 @@ data class ServerInfo(
     val relayVPNSupport: Map<String, Boolean> = emptyMap(),
     val message: String? = null,
     val regions: RegionsInfo? = null,
+    /** The VPNs on this device, by id: "up", "carried", "connecting", "error" (the core's). */
+    val deviceVPNStates: Map<String, String> = emptyMap(),
 )
 
 object TunnelState {

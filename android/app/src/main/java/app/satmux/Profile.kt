@@ -63,7 +63,8 @@ data class RelayVPN(val server: String, val id: String, val label: String, val e
 
 /**
  * What the app reads from a satmux:// link besides what the core reads: the user's servers
- * (`srv=`), the VPNs they run (`vpn=`), and what it takes to build a relay for one of the servers.
+ * (`srv=`), the VPNs they run (`vpn=`), whether the regions come with a plan (`plan=1`, set only
+ * by a hosted service), and what it takes to build a relay for one of the servers.
  */
 data class LinkInfo(
     val host: String,
@@ -73,6 +74,7 @@ data class LinkInfo(
     val keyDerivation: Boolean,
     val servers: List<OwnServer>,
     val relayVPNs: List<RelayVPN>,
+    val plan: Boolean = false,
 ) {
     /** A server as the core takes a relay (JSON), with the key for that server. */
     fun relayJson(server: OwnServer): String = JSONObject()
@@ -124,6 +126,7 @@ data class LinkInfo(
                 keyDerivation = query["kd"] == "1",
                 servers = servers,
                 relayVPNs = vpns,
+                plan = query["plan"] == "1",
             )
         }
 
@@ -154,7 +157,12 @@ data class Profile(
     val servers: List<OwnServer>,
     val serverRelays: Map<String, String>,
     val relayVPNs: List<RelayVPN>,
+    /** The Satmux regions come with a plan (`plan=1`). */
+    val plan: Boolean = false,
 ) {
+    /** The footer under the Satmux regions: only when they come with a plan. */
+    val regionsFooter: String? get() = if (plan) "Included with your plan." else null
+
     /** The relay JSON for a host: the home relay, a region or one of the user's servers. */
     fun relay(host: String): String? = when {
         host.equals(this.host, ignoreCase = true) -> home
@@ -183,6 +191,7 @@ data class Profile(
                 servers = servers,
                 serverRelays = servers.associate { it.name to link!!.relayJson(it) },
                 relayVPNs = link?.relayVPNs.orEmpty(),
+                plan = link?.plan ?: false,
             )
         }
     }

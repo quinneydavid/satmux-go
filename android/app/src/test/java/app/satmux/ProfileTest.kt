@@ -95,4 +95,20 @@ class ProfileTest {
         assertEquals("Parents", p.serverLabel("parents.example"))
         assertFalse(p.relayVPNs.isEmpty())
     }
+
+    /** plan=1 (only from a hosted service) puts "Included with your plan." under the regions. */
+    @Test
+    fun planShowsRegionsFooter() {
+        val core = ProfileInfo(
+            "Phone", "home.example",
+            listOf("""{"host":"home.example","ports":[8444]}""", """{"host":"sg.relay.example","ports":[443]}"""),
+        )
+        val base = "satmux://$psk@home.example?pin=$pin&relay=sg.relay.example:443~$pin2"
+        assertFalse(LinkInfo.parse(base)!!.plan)
+        assertNull(Profile.of(core, LinkInfo.parse(base)).regionsFooter)
+        assertNull(Profile.of(core, LinkInfo.parse("$base&plan=0")).regionsFooter)
+        assertNull(Profile.of(core, null).regionsFooter)
+        assertTrue(LinkInfo.parse("$base&plan=1")!!.plan)
+        assertEquals("Included with your plan.", Profile.of(core, LinkInfo.parse("$base&plan=1")).regionsFooter)
+    }
 }

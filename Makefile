@@ -20,7 +20,7 @@ test: uv
 # neither is there.
 RUST_TESTED = -p satmux-relay -p satmux-tunnel -p satmux-routerapi -p satmux-android -p satmux-client -p satmux-windows
 RELAY_TESTS = tests/test_protocol.py tests/test_v5.py tests/test_keyring_push.py tests/test_stats.py \
-  tests/test_authority.py tests/test_pairing.py tests/test_client_e2e.py
+  tests/test_authority.py tests/test_pairing.py tests/test_client_e2e.py tests/test_vpns.py
 test-rust-relay: uv
 	@if command -v cargo >/dev/null; then cd rust && cargo test -q --locked $(RUST_TESTED) && cargo build -q --locked --release $(RUST_TESTED); \
 	elif command -v docker >/dev/null; then $(MAKE) -s rust-image && $(RUST_RUN) sh -c 'cargo test -q --locked $(RUST_TESTED) && cargo build -q --locked --release $(RUST_TESTED)'; \
@@ -129,9 +129,15 @@ rust-router: rust-image
 # Android app (android/): the Rust core for Android (cargo-ndk), then Gradle, in Docker.
 ANDROID_IMAGE ?= satmux-android:dev
 GRADLE_CACHE ?= $(HOME)/.cache/satmux-gradle
+GO_CACHE ?= $(HOME)/.cache/satmux-go
 ANDROID_DOCKER = docker run --rm -u "$$(id -u):$$(id -g)" -e HOME=/tmp -e GRADLE_USER_HOME=/gradle \
-  -v "$(CURDIR)":/repo -v "$(CARGO_CACHE)":/usr/local/cargo/registry -v "$(GRADLE_CACHE)":/gradle -w /repo
-ANDROID_RUN = mkdir -p "$(CARGO_CACHE)" "$(GRADLE_CACHE)" && $(ANDROID_DOCKER) $(ANDROID_IMAGE)
+  -e GOMODCACHE=/gocache/mod -e GOCACHE=/gocache/build \
+  -v "$(CURDIR)":/repo -v "$(CARGO_CACHE)":/usr/local/cargo/registry -v "$(GRADLE_CACHE)":/gradle \
+  -v "$(GO_CACHE)":/gocache -w /repo
+ANDROID_RUN = mkdir -p "$(CARGO_CACHE)" "$(GRADLE_CACHE)" "$(GO_CACHE)" && $(ANDROID_DOCKER) $(ANDROID_IMAGE)
+# The Rust core and amneziawg-go (libsatmuxawg.so) for both ABIs, into android/app/src/main/jniLibs.
+ANDROID_NATIVE = cd rust && cargo ndk --platform 26 -t arm64-v8a -t x86_64 -o ../android/app/src/main/jniLibs \
+  build --locked --release -p satmux-android && cd .. && scripts/build-awg-android.sh
 GRADLE = gradle --no-daemon -q -p android
 
 android-image:
@@ -145,8 +151,7 @@ windows: rust-image
 
 # Debug APK: android/app/build/outputs/apk/debug/app-debug.apk
 android: android-image
-	$(ANDROID_RUN) sh -c 'cd rust && cargo ndk --platform 26 -t arm64-v8a -t x86_64 -o ../android/app/src/main/jniLibs \
-	  build --locked --release -p satmux-android && cd .. && $(GRADLE) assembleDebug'
+	$(ANDROID_RUN) sh -c '$(ANDROID_NATIVE) && $(GRADLE) assembleDebug'
 	@ls -l android/app/build/outputs/apk/debug/app-debug.apk
 
 # The debug APK on a clean emulator in the lab's android-lab service, over a 600 ms / 1% loss link.
@@ -156,10 +161,9 @@ android-lab: android
 # Play bundle: android/app/build/outputs/bundle/release/app-release.aab. Signed with the upload key
 # when SATMUX_UPLOAD_KEYSTORE (+ _STORE_PASSWORD, _KEY_ALIAS, _KEY_PASSWORD) is set, else unsigned.
 android-release: android-image
-	mkdir -p "$(CARGO_CACHE)" "$(GRADLE_CACHE)" && $(ANDROID_DOCKER) $(if $(SATMUX_UPLOAD_KEYSTORE),-v "$(SATMUX_UPLOAD_KEYSTORE)":/upload.jks:ro \
+	mkdir -p "$(CARGO_CACHE)" "$(GRADLE_CACHE)" "$(GO_CACHE)" && $(ANDROID_DOCKER) $(if $(SATMUX_UPLOAD_KEYSTORE),-v "$(SATMUX_UPLOAD_KEYSTORE)":/upload.jks:ro \
 	  -e SATMUX_UPLOAD_KEYSTORE=/upload.jks -e SATMUX_UPLOAD_STORE_PASSWORD -e SATMUX_UPLOAD_KEY_ALIAS -e SATMUX_UPLOAD_KEY_PASSWORD) $(ANDROID_IMAGE) \
-	  sh -c 'cd rust && cargo ndk --platform 26 -t arm64-v8a -t x86_64 -o ../android/app/src/main/jniLibs \
-	  build --locked --release -p satmux-android && cd .. && $(GRADLE) bundleRelease'
+	  sh -c '$(ANDROID_NATIVE) && $(GRADLE) bundleRelease'
 	@ls -l android/app/build/outputs/bundle/release/app-release.aab
 
 # The app against a throwaway relay on a lab emulator: connects, then DNS, packets and HTTPS
@@ -167,14 +171,15 @@ android-release: android-image
 # debug signature.
 android-lab-connect: android-image rust-image
 	$(RUST_RUN) sh -c 'cargo build -q --locked --release -p satmux-relay'
-	$(ANDROID_RUN) sh -c 'cd rust && cargo ndk --platform 26 -t arm64-v8a -t x86_64 -o ../android/app/src/main/jniLibs \
-	  build --locked --release -p satmux-android && cd .. && $(GRADLE) assembleDebug assembleDebugAndroidTest'
+	$(ANDROID_RUN) sh -c '$(ANDROID_NATIVE) && $(GRADLE) assembleDebug assembleDebugAndroidTest'
 	scripts/android-lab-connect.sh
 
 # The JNI layer and the app's unit tests with the core built for this machine, then the core
 # through JNI and through a descriptor against a real relay.
 android-test: android-image
-	$(ANDROID_RUN) sh -c 'cd rust && cargo test -q --locked -p satmux-android && cargo build -q --locked --release -p satmux-android \
+	$(ANDROID_RUN) sh -c 'scripts/build-awg-android.sh --host && cd rust \
+	  && SATMUX_AWG_LIB=/repo/rust/target/awg/libsatmuxawg.so SATMUX_REQUIRE_AWG=1 cargo test -q --locked -p satmux-android \
+	  && cargo build -q --locked --release -p satmux-android \
 	  && cd .. && SATMUX_REQUIRE_CORE=1 $(GRADLE) testDebugUnitTest --rerun'
 	mkdir -p .pytest-tmp
 	TMPDIR=$(CURDIR)/.pytest-tmp python3 tests/probe_harness.py rust/target/release/satmux-android-probe --profile '{profile}' --relay '{relay}'

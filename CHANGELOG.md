@@ -1,8 +1,31 @@
 # Changelog
 
-## Unreleased
+## 0.9.1 (2026-12-14)
 
 - Docs: README refreshed with screenshots.
+- Apps: "Included with your plan." under the Satmux regions only when the profile has `plan=1`.
+- Rust relay: VPNs on your servers, like `satmux.py` (docs/PROTOCOL.md 3.5): the signed `vpns` list,
+  keys in memory only, wireguard-go or amneziawg-go, routes per device, `vpns` in the push report,
+  and `/vpn.json` and `POST /vpn/select` on the tunnel gateway. A VPN whose process ends drops its
+  packets until it runs again.
+- **Android: Your VPNs work.** WireGuard and AmneziaWG profiles run on the phone inside Satmux's
+  VPN interface (amneziawg-go, built with the NDK as `libsatmuxawg.so`, the Rust core routes to
+  it): each destination goes to the VPN whose Reaches match it most specifically, the exit VPN
+  takes the rest. Each VPN's UDP goes direct, or inside the carriers where UDP is blocked. With a
+  VPN as the exit and no relay answering, Use <VPN> runs it alone. On by default
+  (`-Psatmux.deviceVPNs=false` turns it off). Configs are sealed with AES-GCM under an Android
+  Keystore key; earlier plain ones are sealed on first read.
+- Android: DNS by domain. Names under a server VPN's domains, or a search domain in a VPN's DNS
+  field (`corp.example`), go to that VPN's resolvers.
+- AmneziaWG glue: `awg_listen_port` (the direct socket's port).
+- **Windows: VPNs on this PC.** WireGuard and AmneziaWG VPNs added with Add VPN… now run, in the
+  app on the Satmux adapter (BoringTun's WireGuard, no extra driver). Each destination goes to the
+  VPN whose AllowedIPs match it most specifically; a VPN that carries everything is an exit under
+  Exit ▸ Your VPNs and is offered at Can't Connect (Use <VPN> runs it alone). Its UDP goes straight
+  to its server, and inside Satmux when UDP is blocked. An exit VPN's DNS becomes the adapter's; a
+  split VPN's domains go to its DNS through the Name Resolution Policy. The menu shows each one's
+  state (Connected, Connecting…, Not Reachable). Two VPNs on one range: "Office and Lab both use
+  198.51.100.0/24." libc 0.2.180 in every crate (BoringTun needs it).
 
 ## 0.9.0 (2026-12-13)
 

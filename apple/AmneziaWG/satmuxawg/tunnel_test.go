@@ -169,6 +169,9 @@ func TestDirectAndCarriedBothReachTheServer(t *testing.T) {
 	if tnl.LastHandshake().IsZero() {
 		t.Error("a handshake should be recorded")
 	}
+	if tnl.Bind.Port() == 0 {
+		t.Error("the direct socket's port should be known")
+	}
 	srvTUN.Inject(ipv4UDP([4]byte{198, 51, 100, 1}, [4]byte{198, 51, 100, 2}, "direct-down"))
 	waitPacket(t, cliOut, "direct-down")
 

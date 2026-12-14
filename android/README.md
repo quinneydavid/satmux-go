@@ -15,28 +15,39 @@ Kotlin and Jetpack Compose on the Rust app core. Android 8.0 or later (API 26), 
   TCP packets inside the tunnel and takes the answer out before the TUN.
 - Screens: first run (Scan QR Code, Paste Link; `satmux://` links open the app too), Home, Exit,
   Settings, the VPN pages, Statistics, Diagnostics, Control Page, About.
-- VPNs on this device: profiles, routing and screens behind `-Psatmux.deviceVPNs` (off); no packet
-  path yet.
+- VPNs on this device (WireGuard and AmneziaWG): Android allows one VPN interface, so they run
+  inside Satmux's. amneziawg-go (`apple/AmneziaWG`, the same code as the Apple apps) is built with
+  the NDK as `libsatmuxawg.so`; the core opens it and, in Rust (`rust/satmux-android/src/vpns.rs`),
+  sends each packet whose destination falls in a VPN's Reaches to that VPN (longest prefix wins; the
+  exit VPN takes the rest). Packets leave from the VPN's own address and replies come back to
+  Satmux's. Each VPN's UDP goes straight to its server; with no handshake within 10 s (UDP blocked)
+  it rides inside the carriers, and goes direct again after a network change. With a VPN as the exit
+  and no relay answering, that VPN runs alone instead of Can't Connect. Their configs are stored
+  sealed with AES-GCM under a key in Android Keystore. Off with `-Psatmux.deviceVPNs=false`.
+- DNS by domain: names under a server VPN's `domains`, or under a search domain in a device VPN's
+  DNS (`DNS = 198.51.100.53, corp.example`), go to that VPN's resolvers. The core readdresses the
+  question and puts the system resolver's address back on the answer.
 
-Not yet: Fast Web (the local HTTPS proxy), Connect On Demand, DNS by domain for server VPNs,
-WireGuard on the device.
+Not yet: Fast Web (the local HTTPS proxy), Connect On Demand.
 
 ## Build
 
-Everything runs in Docker (`android/Dockerfile`: Rust nightly, cargo-ndk, JDK 17, Gradle, SDK 35,
-NDK r27).
+Everything runs in Docker (`android/Dockerfile`: Rust nightly, cargo-ndk, Go, JDK 17, Gradle, SDK
+35, NDK r27). `scripts/build-awg-android.sh` builds `libsatmuxawg.so` for both ABIs (16 KB pages);
+`--host` builds it for the test machine.
 
 | | |
 |---|---|
 | `make android` | debug APK: `android/app/build/outputs/apk/debug/app-debug.apk` |
-| `make android-test` | Rust and Kotlin unit tests, then the core through JNI and through a descriptor against a relay |
+| `make android-test` | Rust and Kotlin unit tests (the VPN path against a second amneziawg-go on loopback, direct and carried), then the core through JNI and through a descriptor against a relay |
 | `make android-lab` | the debug APK on a clean lab emulator: launch, screenshots, crash check |
 | `make android-lab-connect` | the app against a throwaway relay on a lab emulator |
 
-`make test` runs the JNI crate's tests and `satmux-android-probe` against a relay too.
+`make test` runs the JNI crate's tests and `satmux-android-probe` against a relay too (the VPN
+tests skip there: no `SATMUX_AWG_LIB`).
 
-In Android Studio, open `android/` after `make android` once (it puts the core in
-`app/src/main/jniLibs`).
+In Android Studio, open `android/` after `make android` once (it puts the core and
+`libsatmuxawg.so` in `app/src/main/jniLibs`).
 
 ## Play Store
 

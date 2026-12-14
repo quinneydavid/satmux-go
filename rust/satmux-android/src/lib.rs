@@ -2,10 +2,13 @@
 //! packets then move between it and the core (`satmux-tunnel`, through its C interface) without
 //! passing through the JVM. Events (config, ready, error) go to the app as JSON. `jni` holds the
 //! Java entry points (`app.satmux.core.SatmuxCore`).
+//!
+//! The VPNs on this device (`vpns`, amneziawg-go through `awg`) share the TUN: packets for their
+//! ranges go to them instead of the relay, and names under their domains to their resolvers.
 
 use std::ffi::{c_char, c_void, CStr, CString};
 use std::os::fd::RawFd;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
 use std::sync::{mpsc, Arc, Mutex, RwLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -14,8 +17,11 @@ use satmux_core::Profile;
 use satmux_tunnel::ffi::*;
 use serde_json::{json, Value};
 
+pub mod awg;
 pub mod gateway;
+pub mod ip;
 pub mod jni;
+pub mod vpns;
 
 /// A profile link as the app uses it: {"name": display name, "host", "relays": [relay JSON, ..]},
 /// the profile's own relay first; each relay JSON is what `Tunnel::new` takes.
@@ -94,6 +100,48 @@ struct Ctx {
     events: Box<dyn Events>,
     /// A gateway request in progress: its answers go here instead of to the TUN.
     tap: Mutex<Option<(gateway::Flow, mpsc::Sender<Vec<u8>>)>>,
+    /// The engine (set once it exists).
+    engine: AtomicPtr<SatmuxTunnel>,
+    /// The VPNs on this device.
+    vpns: RwLock<Option<Arc<vpns::VpnSet>>>,
+    dns: vpns::DnsRedirect,
+}
+
+impl Ctx {
+    /// A packet for the system: DNS answers readdressed back, then to the TUN.
+    fn write(&self, packet: &mut [u8]) {
+        self.dns.restore(packet);
+        let fd = self.fd.read().unwrap();
+        if *fd >= 0 {
+            // a full TUN queue drops the packet, as a full link would
+            unsafe { libc::write(*fd, packet.as_ptr().cast(), packet.len()) };
+        }
+    }
+
+    fn send_to_relay(&self, packets: &[&[u8]]) {
+        let engine = self.engine.load(Ordering::SeqCst);
+        if engine.is_null() || packets.is_empty() {
+            return;
+        }
+        let ptrs: Vec<*const u8> = packets.iter().map(|p| p.as_ptr()).collect();
+        let lens: Vec<usize> = packets.iter().map(|p| p.len()).collect();
+        unsafe { satmux_tunnel_send_packets(engine, ptrs.as_ptr(), lens.as_ptr(), packets.len()) };
+    }
+}
+
+/// The VPNs' way to the TUN and the relay.
+struct CtxPath(*const Ctx);
+// Ctx outlives every VPN set (dropped first in Tunnel::drop); its parts are thread-safe.
+unsafe impl Send for CtxPath {}
+unsafe impl Sync for CtxPath {}
+
+impl vpns::Path for CtxPath {
+    fn to_system(&self, packet: &mut Vec<u8>) {
+        unsafe { &*self.0 }.write(packet);
+    }
+    fn to_relay(&self, packet: Vec<u8>) {
+        unsafe { &*self.0 }.send_to_relay(&[&packet]);
+    }
 }
 
 extern "C" fn on_packets(
@@ -103,23 +151,34 @@ extern "C" fn on_packets(
     count: usize,
 ) {
     let ctx = unsafe { &*(ctx as *const Ctx) };
-    let fd = ctx.fd.read().unwrap();
-    if *fd < 0 || packets.is_null() || lens.is_null() {
+    let fd = *ctx.fd.read().unwrap();
+    if fd < 0 || packets.is_null() || lens.is_null() {
         return;
     }
     let ptrs = unsafe { std::slice::from_raw_parts(packets, count) };
     let lens = unsafe { std::slice::from_raw_parts(lens, count) };
     let tap = ctx.tap.lock().unwrap().clone();
+    let vpns = ctx.vpns.read().unwrap().clone();
     for (p, l) in ptrs.iter().zip(lens) {
+        let pkt = unsafe { std::slice::from_raw_parts(*p, *l) };
         if let Some((flow, tx)) = &tap {
-            let pkt = unsafe { std::slice::from_raw_parts(*p, *l) };
             if flow.matches(pkt) {
                 let _ = tx.send(pkt.to_vec());
                 continue;
             }
         }
-        // a full TUN queue drops the packet, as a full link would
-        unsafe { libc::write(*fd, p.cast(), *l) };
+        if let Some(v) = &vpns {
+            if v.take_carried(pkt) {
+                continue;
+            }
+        }
+        if ctx.dns.active() {
+            let mut owned = pkt.to_vec();
+            ctx.write(&mut owned);
+        } else {
+            // a full TUN queue drops the packet, as a full link would
+            unsafe { libc::write(fd, p.cast(), *l) };
+        }
     }
 }
 
@@ -165,6 +224,9 @@ impl Tunnel {
             fd: RwLock::new(-1),
             events,
             tap: Mutex::new(None),
+            engine: AtomicPtr::new(std::ptr::null_mut()),
+            vpns: RwLock::new(None),
+            dns: vpns::DnsRedirect::default(),
         }));
         let mut err: *mut c_char = std::ptr::null_mut();
         let handle = unsafe {
@@ -190,6 +252,7 @@ impl Tunnel {
             };
             return Err(msg);
         }
+        unsafe { &*ctx }.engine.store(handle, Ordering::SeqCst);
         Ok(Self {
             handle,
             ctx,
@@ -216,10 +279,10 @@ impl Tunnel {
         }
         let stop = Arc::new(AtomicBool::new(false));
         let flag = stop.clone();
-        let handle = Handle(self.handle);
+        let ctx = CtxPath(self.ctx);
         let thread = std::thread::Builder::new()
             .name("satmux-tun".into())
-            .spawn(move || read_loop(own, handle, &flag))
+            .spawn(move || read_loop(own, ctx, &flag))
             .map_err(|e| e.to_string())?;
         self.reader = Some(Reader { stop, thread });
         Ok(())
@@ -282,6 +345,46 @@ impl Tunnel {
 
     pub fn reconnect(&self) {
         unsafe { satmux_tunnel_reconnect(self.handle) };
+        if let Some(v) = self.ctx().vpns.read().unwrap().as_ref() {
+            v.network_changed();
+        }
+    }
+
+    /// Runs the VPNs on this device as `plan` says (see [`vpns::VpnSet::start`]); the same plan
+    /// again changes nothing. Returns {"<id>": "<why>"} for the VPNs that did not start.
+    pub fn set_vpns(&self, plan: &str) -> Result<Value, String> {
+        if let Some(v) = self.ctx().vpns.read().unwrap().as_ref() {
+            if v.plan == plan {
+                return Ok(failed_json(v));
+            }
+        }
+        let old = self.ctx().vpns.write().unwrap().take();
+        drop(old); // stopped before the new ones start (ports, sessions)
+        let parsed: Value = serde_json::from_str(plan).map_err(|e| e.to_string())?;
+        if parsed["vpns"].as_array().is_none_or(|a| a.is_empty()) {
+            return Ok(json!({}));
+        }
+        let set = vpns::VpnSet::start(plan, Arc::new(CtxPath(self.ctx)))?;
+        let failed = failed_json(&set);
+        *self.ctx().vpns.write().unwrap() = Some(Arc::new(set));
+        Ok(failed)
+    }
+
+    /// {"<id>": "up" | "carried" | "connecting" | "error"} for the VPNs on this device.
+    pub fn vpn_states(&self) -> Value {
+        self.ctx()
+            .vpns
+            .read()
+            .unwrap()
+            .as_ref()
+            .map_or_else(|| json!({}), |v| v.states())
+    }
+
+    /// Which resolvers answer which names (see [`vpns::DnsRules::from_json`]).
+    pub fn set_dns(&self, rules: &str) -> Result<(), String> {
+        let v: Value = serde_json::from_str(rules).map_err(|e| e.to_string())?;
+        self.ctx().dns.set(vpns::DnsRules::from_json(&v));
+        Ok(())
     }
 
     fn ctx(&self) -> &Ctx {
@@ -296,9 +399,23 @@ impl Tunnel {
     }
 }
 
+fn failed_json(set: &vpns::VpnSet) -> Value {
+    Value::Object(
+        set.failed
+            .iter()
+            .map(|(id, why)| (id.clone(), json!(why)))
+            .collect(),
+    )
+}
+
 impl Drop for Tunnel {
     fn drop(&mut self) {
         self.stop_reader();
+        let vpns = self.ctx().vpns.write().unwrap().take();
+        drop(vpns);
+        self.ctx()
+            .engine
+            .store(std::ptr::null_mut(), Ordering::SeqCst);
         unsafe { satmux_tunnel_free(self.handle) };
         let ctx = unsafe { Box::from_raw(self.ctx) };
         let fd = *ctx.fd.read().unwrap();
@@ -310,12 +427,16 @@ impl Drop for Tunnel {
 
 const BATCH: usize = 64;
 
-fn read_loop(fd: RawFd, handle: Handle, stop: &AtomicBool) {
+fn read_loop(fd: RawFd, ctx: CtxPath, stop: &AtomicBool) {
+    let ctx = unsafe { &*ctx.0 };
     let mut bufs = vec![vec![0u8; 65536]; BATCH];
     let mut lens = vec![0usize; BATCH];
+    // readdressed DNS questions (their own buffers), by batch slot
+    let mut changed: Vec<Option<Vec<u8>>> = vec![None; BATCH];
     while !stop.load(Ordering::SeqCst) {
         let mut n = 0;
         let mut wait = 250;
+        let vpns = ctx.vpns.read().unwrap().clone();
         while n < BATCH {
             let mut pfd = libc::pollfd {
                 fd,
@@ -333,13 +454,23 @@ fn read_loop(fd: RawFd, handle: Handle, stop: &AtomicBool) {
             if r <= 0 {
                 break;
             }
-            lens[n] = r as usize;
-            n += 1;
             wait = 0;
+            let len = r as usize;
+            let redirected = ctx.dns.redirect(&bufs[n][..len]);
+            let pkt = redirected.as_deref().unwrap_or(&bufs[n][..len]);
+            if vpns.as_ref().is_some_and(|v| v.take(pkt)) {
+                continue;
+            }
+            lens[n] = len;
+            changed[n] = redirected;
+            n += 1;
         }
         if n > 0 {
-            let ptrs: Vec<*const u8> = bufs[..n].iter().map(|b| b.as_ptr()).collect();
-            unsafe { satmux_tunnel_send_packets(handle.0, ptrs.as_ptr(), lens.as_ptr(), n) };
+            let packets: Vec<&[u8]> = (0..n)
+                .map(|i| changed[i].as_deref().unwrap_or(&bufs[i][..lens[i]]))
+                .collect();
+            ctx.send_to_relay(&packets);
+            changed[..n].iter_mut().for_each(|c| *c = None);
         }
     }
 }

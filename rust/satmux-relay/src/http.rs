@@ -356,6 +356,26 @@ async fn apply_push<S: AsyncRead + Unpin>(
             relay.log("regions document refused: bad signature");
         }
     }
+    let mut vpns = None;
+    if let (Some(list), Some(vsig)) = (
+        doc.get("vpns").and_then(Value::as_array),
+        doc.get("vpns_sig").and_then(Value::as_str),
+    ) {
+        let ok = hex::decode(vsig)
+            .map(|vs| {
+                tls::ed25519_verify(
+                    &admin.pubkey,
+                    &signed_message(crate::vpn::VPNS_LABEL, doc, &["relay", "serial", "vpns"]),
+                    &vs,
+                )
+            })
+            .unwrap_or(false);
+        if ok {
+            vpns = Some(list.clone()); // kept in memory only (VpnManager); never written below
+        } else {
+            relay.log("VPN list refused: bad signature");
+        }
+    }
     let path = &relay.args.keyring;
     let unchanged = std::fs::read_to_string(path)
         .map(|t| t == keyring)
@@ -377,6 +397,9 @@ async fn apply_push<S: AsyncRead + Unpin>(
     *admin.serial.lock().unwrap() = serial as u64;
     std::fs::write(&admin.serial_path, serial.to_string()).map_err(|e| e.to_string())?;
     relay.inc("keyring_pushes");
+    if let Some(v) = vpns {
+        relay.vpn_push(v);
+    }
     if !unchanged {
         relay.log(&format!("keyring push {serial} applied"));
         relay.reload_keys();
@@ -421,7 +444,8 @@ fn admin_report(relay: &Relay, tun: Option<Value>) -> Value {
     let wants: Vec<Value> = std::mem::take(&mut *relay.region_wants.lock().unwrap());
     json!({"relay": {"city": r.get("city"), "country": r.get("country"), "loc": r.get("loc")},
            "exits": exits, "health": health_report(relay, tun), "wants": wants,
-           "devices": relay.device_report(), "pairing": relay.pairing.lock().unwrap().report()})
+           "devices": relay.device_report(), "pairing": relay.pairing.lock().unwrap().report(),
+           "vpns": relay.vpns.report()})
 }
 
 fn health_report(relay: &Relay, tun: Option<Value>) -> Value {
@@ -499,6 +523,36 @@ async fn handle_health(relay: Arc<Relay>, s: TcpStream) {
             return;
         }
         let (c, answer) = region_wish(&relay, device.as_deref(), path, &b);
+        code = c;
+        (answer.to_string().into_bytes(), "application/json")
+    } else if path == "/vpn.json" || (method == "POST" && path == "/vpn/select") {
+        let mut b = vec![0u8; if method == "POST" { length } else { 0 }];
+        if !b.is_empty() && tokio::time::timeout(t, r.read_exact(&mut b)).await.is_err() {
+            return;
+        }
+        extra = "Cache-Control: no-store\r\n";
+        let (c, answer) = match device.clone() {
+            None => ("403 Forbidden", json!({"error": "only through the tunnel"})),
+            Some(d) => {
+                let m = relay.vpns.clone();
+                let post = method == "POST";
+                let res = tokio::task::spawn_blocking(move || {
+                    if post {
+                        m.select(Some(&d), &b)
+                    } else {
+                        ("200 OK", m.device_doc(&d))
+                    }
+                })
+                .await;
+                let Ok((c, answer)) = res else {
+                    return;
+                };
+                if post && c.starts_with("200") {
+                    relay.vpn_sync();
+                }
+                (c, answer)
+            }
+        };
         code = c;
         (answer.to_string().into_bytes(), "application/json")
     } else if path == "/regions.json" {

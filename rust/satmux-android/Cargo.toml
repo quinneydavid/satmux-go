@@ -17,5 +17,5 @@ satmux-core = { path = "../satmux-core" }
 satmux-tunnel = { path = "../satmux-tunnel" }
 hex.workspace = true
 serde_json.workspace = true
-libc = "=0.2.169"
+libc = "=0.2.180"
 jni = { version = "=0.21.1", default-features = false }

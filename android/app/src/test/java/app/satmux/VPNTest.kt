@@ -51,7 +51,85 @@ class VPNTest {
         assertEquals(listOf("198.51.100.0/24"), CidrList.parse("198.51.100.1/24", hosts = false))
         assertNull(CidrList.parse("198.51.100.1", hosts = false))
         assertEquals(listOf("192.0.2.53", "2001:db8::53"), CidrList.parse("192.0.2.53, 2001:db8::53", hosts = true))
-        assertNull(CidrList.parse("dns.example", hosts = true))
+        assertEquals(listOf("192.0.2.53", "corp.example"), CidrList.parse("192.0.2.53, Corp.Example.", hosts = true))
+        assertNull(CidrList.parse("dns_example", hosts = true))
+        assertNull(CidrList.parse("192.0.2", hosts = true))
+    }
+
+    @Test
+    fun serversAndDomains() {
+        val v = vpn("home", listOf("198.51.100.0/24")).copy(dns = listOf("198.51.100.53", "corp.example", "2001:db8::53"))
+        assertEquals(listOf("198.51.100.53", "2001:db8::53"), v.dnsServers)
+        assertEquals(listOf("corp.example"), v.domains)
+    }
+
+    @Test
+    fun configAsItRuns() {
+        val text = wg.replace("[Peer]", "MTU = 1380\nJc = 4\n[Peer]")
+        val c = WireGuardConfig.parse(text)!!
+        assertEquals(1380, c.mtu)
+        assertEquals("192.0.2.2", c.ownAddress)
+        assertEquals(listOf("192.0.2.2" to 32), c.ipv4Addresses)
+        val out = WireGuardConfig.rewriting(text, listOf("198.51.100.0/24"), listOf("198.51.100.53"))
+        val again = WireGuardConfig.parse(out)!!
+        assertEquals(listOf("198.51.100.0/24"), again.allowedIPs)
+        assertEquals(listOf("198.51.100.53"), again.dns)
+        assertTrue(again.isAmnezia)
+        assertTrue(out.contains("Endpoint = vpn.example.com:51820"))
+        assertTrue(out.contains("PrivateKey = test-private-key"))
+        assertEquals(c.dns, WireGuardConfig.parse(WireGuardConfig.rewriting(text, listOf("0.0.0.0/0"), null))!!.dns)
+    }
+
+    private val configs = mapOf(
+        "home" to wg.replace("Address = 192.0.2.2/32, fd00::2/128", "Address = 198.51.100.2/32"),
+        "work" to wg.replace("Address = 192.0.2.2/32, fd00::2/128", "Address = 203.0.113.2/32"),
+        "all" to wg,
+    )
+
+    @Test
+    fun planRoutesEachVPNAndTheExit() {
+        val home = vpn("home", listOf("198.51.100.0/24")).copy(dns = listOf("198.51.100.53", "home.example"))
+        val work = vpn("work", listOf("203.0.113.0/24")).copy(dns = listOf("192.0.2.99", "corp.example"))
+        val all = vpn("all", listOf("0.0.0.0/0")).copy(fullTunnel = true, dns = listOf("192.0.2.1"))
+        val noConfig = vpn("lost", listOf("192.0.2.128/25"))
+        val vpns = listOf(home, work, all, noConfig)
+
+        val plan = DeviceVPNPlan.of(vpns, configs::get, ExitChoice.Automatic)
+        assertEquals(listOf("home", "work"), plan.entries.map { it.profile.id }) // "all" only as the exit
+        assertEquals(listOf("198.51.100.0/24"), WireGuardConfig.parse(plan.entries[0].config)!!.allowedIPs)
+        assertEquals("198.51.100.2", plan.entries[0].own)
+        // a resolver inside what its VPN reaches serves the device; one outside does not
+        assertEquals(listOf("198.51.100.53"), plan.dnsServers)
+        assertEquals(
+            listOf(DNSRules.Rule(listOf("home.example"), listOf("198.51.100.53")), DNSRules.Rule(listOf("corp.example"), listOf("192.0.2.99"))),
+            plan.dnsRules,
+        )
+        assertEquals(listOf("198.51.100.0/24", "203.0.113.0/24"), plan.keep)
+        val json = JSONObject(plan.json("100.64.0.2", 24))
+        assertEquals("100.64.0.2", json.getString("address"))
+        assertEquals("203.0.113.0/24", json.getJSONArray("vpns").getJSONObject(1).getJSONArray("routes").getString(0))
+
+        val exit = DeviceVPNPlan.of(vpns, configs::get, ExitChoice.Vpn("all"))
+        assertEquals("all", exit.exitId)
+        val e = exit.entries.first { it.profile.id == "all" }
+        assertEquals(listOf("0.0.0.0/0"), e.routes)
+        assertEquals(listOf("192.0.2.1"), exit.dnsServers) // the exit's resolvers answer everything
+        assertEquals(listOf("198.51.100.0/24", "203.0.113.0/24"), exit.keep)
+
+        // a VPN without its config can't be the exit
+        assertNull(DeviceVPNPlan.of(vpns, configs::get, ExitChoice.Vpn("lost")).exitId)
+        assertTrue(DeviceVPNPlan.of(emptyList(), configs::get, ExitChoice.Automatic).isEmpty)
+    }
+
+    @Test
+    fun dnsRulesAndStates() {
+        val json = JSONObject(DeviceVPNPlan.dnsJson(listOf("100.64.0.1"), listOf(DNSRules.Rule(listOf("corp.example"), listOf("198.51.100.53")))))
+        assertEquals("100.64.0.1", json.getJSONArray("resolvers").getString(0))
+        assertEquals("corp.example", json.getJSONArray("rules").getJSONObject(0).getJSONArray("domains").getString(0))
+        assertEquals("Connected", DeviceVPNPlan.statusText("carried"))
+        assertEquals("Connecting…", DeviceVPNPlan.statusText("connecting"))
+        assertEquals("Not Reachable", DeviceVPNPlan.statusText("error"))
+        assertNull(DeviceVPNPlan.statusText(null))
     }
 
     private fun vpn(id: String, reaches: List<String>, on: Boolean = true) =

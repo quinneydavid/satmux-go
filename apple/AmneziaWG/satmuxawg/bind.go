@@ -21,6 +21,7 @@ type SwitchBind struct {
 	mu          sync.Mutex
 	open        bool
 	closed      chan struct{}
+	port        atomic.Uint32
 }
 
 type carriedPacket struct {
@@ -35,6 +36,9 @@ func NewSwitchBind() *SwitchBind {
 // SetCarried picks the sending path (true: through satmux).
 func (b *SwitchBind) SetCarried(on bool) { b.carried.Store(on) }
 func (b *SwitchBind) Carried() bool      { return b.carried.Load() }
+
+// Port is the local UDP port of the direct socket (0 before it opens).
+func (b *SwitchBind) Port() uint16 { return uint16(b.port.Load()) }
 
 // DeliverCarried hands a datagram that came back through satmux to AmneziaWG.
 func (b *SwitchBind) DeliverCarried(data []byte, from netip.AddrPort) bool {
@@ -59,6 +63,7 @@ func (b *SwitchBind) Open(port uint16) ([]conn.ReceiveFunc, uint16, error) {
 	if err != nil {
 		return nil, 0, err
 	}
+	b.port.Store(uint32(actual))
 	b.mu.Lock()
 	b.open = true
 	b.closed = make(chan struct{})

@@ -46,8 +46,7 @@ def test_add_device_pushes_and_the_profile_works(home):
     prof = satmux.parse_profile_uri(uri)
     assert prof["kd"] and prof["host"] == "home.example" and prof["port"] == 8444 and prof["alt_ports"] == [993, 443]
     assert prof["pin"] == relay.pin, "pin learned on first contact"
-    # "vpns" only from satmux.py: the Rust relay ignores VPNs (satmuxctl shows "Server Needs Update")
-    assert set(auth.last_report) - {"vpns"} == {"relay", "exits", "health", "wants", "devices", "pairing"}, "exits, health, devices"
+    assert set(auth.last_report) == {"vpns", "relay", "exits", "health", "wants", "devices", "pairing"}, "exits, health, devices"
     assert [r["host"] for r in prof["relays"]] == ["nl.home.example", "sg.home.example"]
     eps = satmux.profile_endpoints(prof)
     deadline = time.time() + 5

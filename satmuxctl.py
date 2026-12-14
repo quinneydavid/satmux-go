@@ -1669,7 +1669,7 @@ class Authority:
             doc["regions"] = regions
             doc["regions_sig"] = self._sign(REGIONS_LABEL + json.dumps(
                 {"relay": relay_name, "serial": serial, "regions": regions}, sort_keys=True, separators=(",", ":")).encode())
-        if vpns is not None:   # relays from 0.9 run them; older ones (and the Rust relay) ignore them
+        if vpns is not None:   # relays that run VPNs use them; older ones ignore them
             doc["vpns"] = vpns
             doc["vpns_sig"] = self._sign(VPNS_LABEL + json.dumps(
                 {"relay": relay_name, "serial": serial, "vpns": vpns}, sort_keys=True, separators=(",", ":")).encode())
@@ -1883,7 +1883,7 @@ class Console:
             elif report is None:
                 state = "waiting"
             elif "vpns" not in report:
-                state = "unsupported"   # an older relay, or the Rust relay: it ignores VPNs
+                state = "unsupported"   # an older relay: it ignores VPNs
             elif not isinstance(mine, dict):
                 state = "waiting"
             else:

@@ -18,6 +18,7 @@ mod server;
 mod stats;
 mod tls;
 mod tun;
+mod vpn;
 
 use tokio::signal::unix::{signal, SignalKind};
 

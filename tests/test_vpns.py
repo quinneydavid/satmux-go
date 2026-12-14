@@ -1,6 +1,7 @@
 """VPNs on your own servers: profiles imported on the page, pushed (signed, keys in memory only) to the
 server they run on, and chosen by devices through the tunnel gateway. The WireGuard layer is replaced
-by satmux.TestLink (or a fake) here: no wireguard-go is needed."""
+by satmux.TestLink (or a fake) here: no wireguard-go is needed. With SATMUX_RELAY the real-relay tests
+run against the Rust relay (make test-rust-relay)."""
 import asyncio
 import base64
 import ipaddress
@@ -8,6 +9,8 @@ import json
 import os
 import time
 import types
+import urllib.error
+import urllib.request
 
 import pytest
 
@@ -23,6 +26,11 @@ def fake_key(n: int) -> str:
 
 
 PRIV, PUB, PSK = fake_key(1), fake_key(2), fake_key(3)
+
+# Tests of satmux.py's own VpnManager and Server code; the Rust relay has the same tests in
+# rust/satmux-relay/src/vpn.rs.
+python_relay_only = pytest.mark.skipif(bool(os.environ.get("SATMUX_RELAY")),
+                                       reason="satmux.py internals (the Rust relay's are in rust/satmux-relay/src/vpn.rs)")
 
 WG_CONF = f"""# Office VPN
 [Interface]
@@ -214,6 +222,7 @@ def relay_vpn(vid, cidrs, devices=("phone",), label=None, kind="wireguard"):
             "peer": {"public_key": PUB, "endpoint": "198.51.100.7:51820", "allowed_ips": list(cidrs)}}
 
 
+@python_relay_only
 def test_longest_prefix_wins_and_equal_prefixes_go_to_the_first():
     vpns = {v["id"]: satmux.parse_vpn(v) for v in [relay_vpn("exit", ["0.0.0.0/0", "::/0"]), relay_vpn("office", ["198.51.100.0/24"]),
                                                    relay_vpn("lab", ["198.51.100.128/25", "198.51.100.0/24"])]}
@@ -258,6 +267,7 @@ def manager():
     return m
 
 
+@python_relay_only
 def test_configure_brings_vpns_up_and_down(manager):
     assert manager.configure([relay_vpn("office", ["198.51.100.0/24"]), relay_vpn("bad id!", ["198.51.100.0/24"]),
                               relay_vpn("broken", ["203.0.113.0/26"], label="broken")])
@@ -277,6 +287,7 @@ def test_configure_brings_vpns_up_and_down(manager):
     assert all(link.state == "down" for link in FakeLink.made) and manager.vpns == {} and manager.links == {}
 
 
+@python_relay_only
 def test_device_choice_through_the_gateway_api(manager):
     manager.configure([relay_vpn("exit", ["0.0.0.0/0"], ["phone"]), relay_vpn("office", ["198.51.100.0/24"], ["phone", "laptop"]),
                        relay_vpn("lab", ["198.51.100.128/25"], ["phone"])])
@@ -304,6 +315,7 @@ def test_device_choice_through_the_gateway_api(manager):
     assert sel("phone", {"exit": None})[1]["exit"] is None and "phone" not in manager.choice
 
 
+@python_relay_only
 def test_routes_per_device_address(manager):
     manager.configure([relay_vpn("exit", ["0.0.0.0/0"]), relay_vpn("office", ["198.51.100.0/24"]),
                        relay_vpn("down", ["203.0.113.0/26"], label="broken")])
@@ -334,6 +346,7 @@ def make_server():
     return satmux.Server(args, satmux.Keyring("", "00" * 32))
 
 
+@python_relay_only
 def test_the_egress_policy_widens_only_for_installed_vpn_routes(manager):
     srv = make_server()
     srv.vpns = manager
@@ -360,6 +373,7 @@ def test_the_egress_policy_widens_only_for_installed_vpn_routes(manager):
     assert len(sent) == 1 and srv.metrics.c["tun_drops_policy"] == 3
 
 
+@python_relay_only
 def test_uapi_request():
     raw = relay_vpn("office", ["198.51.100.0/24"])
     raw["peer"].update(preshared_key=PSK, keepalive=21)
@@ -381,6 +395,7 @@ def test_uapi_request():
         satmux.parse_vpn(dict(relay_vpn("x", ["198.51.100.0/24"]), type="openvpn"))
 
 
+@python_relay_only
 def test_gateway_api_over_http(manager):
     """GET /vpn.json and POST /vpn/select on the tunnel gateway, the device known by its tunnel address."""
     srv = make_server()
@@ -489,6 +504,15 @@ def test_a_vpn_push_with_a_bad_signature_is_ignored(vpn_home):
     wait_report(auth, v["id"], "up")
 
 
+def test_the_gateway_answers_only_through_the_tunnel(vpn_home):
+    _, relay = vpn_home("--tun", "--tun-backend", "loopback", "--vpn-backend", "test")
+    for req in [urllib.request.Request(f"http://127.0.0.1:{relay.health}/vpn.json"),
+                urllib.request.Request(f"http://127.0.0.1:{relay.health}/vpn/select", data=b'{"on":[]}', method="POST")]:
+        with pytest.raises(urllib.error.HTTPError) as e:
+            urllib.request.urlopen(req, timeout=3)
+        assert e.value.code == 403 and json.loads(e.value.read()) == {"error": "only through the tunnel"}
+
+
 # ---------------------------------------------------------------- the page
 def test_console_vpn_api(console):  # noqa: F811
     url, auth, relay = console
@@ -524,7 +548,7 @@ def test_page_states_for_servers_that_do_not_run_vpns(tmp_path):
     vid = auth.add_vpn("Office", WG_CONF, "home.example", ["phone"])["id"]
     assert con.vpns()[0]["state"] == "waiting"
     auth.last_push, auth.last_report = time.time(), {"health": {}}
-    assert con.vpns()[0]["state"] == "unsupported", "an older relay or the Rust relay"
+    assert con.vpns()[0]["state"] == "unsupported", "an older relay"
     auth.last_report = {"vpns": {vid: {"state": "error", "error": "amneziawg-go is not installed"}}}
     assert (con.vpns()[0]["state"], con.vpns()[0]["error"]) == ("failing", "amneziawg-go is not installed")
     auth.last_report = {"vpns": {vid: {"state": "up", "handshake_age": 30, "rx": 1, "tx": 2}}}
