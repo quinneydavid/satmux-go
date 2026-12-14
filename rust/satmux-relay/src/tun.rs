@@ -254,9 +254,11 @@ pub fn open(relay: &Arc<Relay>, c: &Arc<Carrier>, payload: &[u8]) -> Result<(), 
             "TUN_OPEN payload is not a JSON object".into(),
         ));
     }
+    let mut created = false;
     let (cfg, assigned_ip) = {
         let mut t = tun.write().unwrap();
         if !t.sessions.contains_key(&c.session_key) {
+            created = true;
             let Some(ip) = t.free.pop() else {
                 drop(t);
                 c.send_ctrl(
@@ -305,6 +307,9 @@ pub fn open(relay: &Arc<Relay>, c: &Arc<Carrier>, payload: &[u8]) -> Result<(), 
         }
         (cfg, assigned_ip)
     };
+    if created && relay.vpns.wants_sync() {
+        relay.vpn_sync();
+    }
     *c.tun_session.lock().unwrap() = Some(c.session_key.clone());
     c.tun_ip.store(u32::from(assigned_ip), Ordering::Release);
     c.send_ctrl(relay, FT_TUN_CONFIG, 0, cfg.to_string().as_bytes());
@@ -373,7 +378,7 @@ pub fn from_client(relay: &Arc<Relay>, c: &Arc<Carrier>, pkt: &[u8]) {
                 .fetch_add(1, Ordering::Relaxed);
             return;
         }
-    } else if !relay.policy.ip_allowed(dst.into()) {
+    } else if !relay.policy.ip_allowed(dst.into()) && !relay.vpns.installed(ip, dst) {
         relay
             .metrics
             .tun_drops_policy
@@ -548,6 +553,7 @@ pub fn expire(relay: &Relay) {
     let Some(tun) = relay.tun.as_ref() else {
         return;
     };
+    let mut freed = vec![];
     let mut t = tun.write().unwrap();
     let linger = relay.args.tun_session_linger;
     let gone: Vec<SessionKey> = t
@@ -565,11 +571,16 @@ pub fn expire(relay: &Relay) {
             t.by_ip.remove(&s.ip);
             t.ip_carriers.remove(&s.ip);
             t.free.push(s.ip);
+            freed.push(s.ip);
             relay
                 .metrics
                 .tun_sessions_expired
                 .fetch_add(1, Ordering::Relaxed);
         }
+    }
+    drop(t);
+    if freed.iter().any(|ip| relay.vpns.is_applied(*ip)) {
+        relay.vpn_sync();
     }
 }
 

@@ -120,6 +120,9 @@ pub struct Args {
     pub geoip_url: String,
     pub geoip_private: bool,
     pub ground_probe: bool,
+    pub vpn_backend: String,
+    pub vpn_wireguard_go: String,
+    pub vpn_amneziawg_go: String,
     pub verbose: bool,
 }
 
@@ -180,6 +183,9 @@ impl Default for Args {
             geoip_url: "https://ipinfo.io/{ip}/json".into(),
             geoip_private: false,
             ground_probe: true,
+            vpn_backend: "wg".into(),
+            vpn_wireguard_go: "wireguard-go".into(),
+            vpn_amneziawg_go: "amneziawg-go".into(),
             verbose: false,
         }
     }
@@ -270,6 +276,14 @@ pub fn parse<I: IntoIterator<Item = String>>(argv: I) -> Result<Args, String> {
             "--geoip-private" => a.geoip_private = true,
             "--ground-probe" => a.ground_probe = true,
             "--no-ground-probe" => a.ground_probe = false,
+            "--vpn-backend" => {
+                a.vpn_backend = val()?;
+                if !matches!(a.vpn_backend.as_str(), "wg" | "test") {
+                    return Err("--vpn-backend: wg or test".into());
+                }
+            }
+            "--vpn-wireguard-go" => a.vpn_wireguard_go = val()?,
+            "--vpn-amneziawg-go" => a.vpn_amneziawg_go = val()?,
             "-v" | "--verbose" => a.verbose = true,
             // Pairing is a one-time step at install, done by `satmux.py pair` next to either relay
             // (deploy/ground-relay.sh install --pair); the Rust relay only answers pairing requests.
@@ -315,6 +329,12 @@ mod tests {
         let a = p(&["--relay-args=x", "--geoip-url", ""].map(|s| s).as_slice()[1..]);
         assert_eq!(a.geoip_url, "");
         assert!(parse(["--nope".to_string()]).is_err());
+        let a = p(&["--vpn-backend", "test", "--vpn-amneziawg-go", "/opt/awg"]);
+        assert_eq!(
+            (a.vpn_backend.as_str(), a.vpn_amneziawg_go.as_str()),
+            ("test", "/opt/awg")
+        );
+        assert!(parse(["--vpn-backend".to_string(), "kernel".to_string()]).is_err());
         let e = parse(["--pair".to_string(), "K7XQ@vpn.example.com".to_string()]).unwrap_err();
         assert!(e.contains("satmux.py pair"));
     }

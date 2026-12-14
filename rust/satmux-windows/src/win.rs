@@ -1,22 +1,27 @@
 //! The Windows side: a Wintun adapter, its addresses and routes (netsh/route, run as admin), and
 //! the app core moving packets between them and the relay. Also Can't Connect's hold: the adapter
-//! takes all traffic and drops it until the user chooses.
+//! takes all traffic and drops it until the user chooses. The VPNs on this PC run on the same
+//! adapter's packets ([`Plane`]).
 
+use std::collections::HashMap;
 use std::net::Ipv4Addr;
 use std::os::windows::process::CommandExt;
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
+use satmux_tunnel::engine::Inner;
 use satmux_tunnel::{Engine, Options, Relay, Sink};
 use serde_json::Value;
 
+use crate::device_vpns::{DnsRule, Outputs, Spec, Timing, VpnSet};
 use crate::http::{self, NetworkCheck};
 use crate::{
-    default_route, dns_commands, down_commands, hold_commands, lan_commands, lan_down_commands,
-    local_subnets, measure, relay_ips, up_commands, DefaultRoute, TunnelConfig, ADAPTER, VERSION,
+    alone_commands, default_route, dns_commands, down_commands, hold_commands, lan_commands,
+    lan_down_commands, local_subnets, measure, mtu_command, mtu_with_vpns, relay_ips, relay_routes,
+    up_commands, vpn_routes, vpn_routes_down, DefaultRoute, TunnelConfig, ADAPTER, VERSION,
 };
 
 /// No console window flashes up for the helper commands.
@@ -58,6 +63,218 @@ fn network() -> Option<(String, DefaultRoute)> {
     let out = run(&["route".into(), "print".into(), "-4".into()]).ok()?;
     let r = default_route(&out)?;
     Some((out, r))
+}
+
+/// The default route now (the adapter's routes are /1 halves, so this is still the network's).
+pub fn current_route() -> Option<DefaultRoute> {
+    network().map(|(_, r)| r)
+}
+
+fn write_packet(session: &Arc<wintun::Session>, p: &[u8]) {
+    // a full ring drops the packet, as a full link would
+    if let Ok(mut pk) = session.allocate_send_packet(p.len() as u16) {
+        pk.bytes_mut().copy_from_slice(p);
+        session.send_packet(pk);
+    }
+}
+
+// MARK: VPNs on this PC
+
+/// Where the VPNs' packets go: decrypted ones to the adapter, carried ones to Satmux.
+struct VpnOut {
+    session: Arc<wintun::Session>,
+    engine: Option<Arc<Inner>>,
+}
+
+impl Outputs for VpnOut {
+    fn carried(&self, packet: &[u8]) -> bool {
+        match &self.engine {
+            Some(e) => {
+                e.send_packets(&[packet]);
+                true
+            }
+            None => false,
+        }
+    }
+
+    fn system(&self, packet: &[u8]) {
+        write_packet(&self.session, packet);
+    }
+}
+
+#[derive(Default)]
+struct Added {
+    endpoints: Vec<Ipv4Addr>,
+    prefixes: Vec<(Ipv4Addr, u8)>,
+}
+
+/// The VPNs on this PC on the adapter's packets: next to Satmux, or alone at Can't Connect.
+pub struct Plane {
+    session: Arc<wintun::Session>,
+    ifindex: u32,
+    gateway: Ipv4Addr,
+    /// Addresses that keep the original route already (the relays): left as they are.
+    keep: Vec<Ipv4Addr>,
+    set: RwLock<Option<Arc<VpnSet>>>,
+    engine: Mutex<Option<Arc<Inner>>>,
+    /// Satmux's tunnel address, prefix length and MTU; None while traffic is held.
+    local: Mutex<Option<(Ipv4Addr, u8, u32)>>,
+    added: Mutex<Added>,
+    /// Held while VPNs start or stop; true once the adapter goes away.
+    applying: Mutex<bool>,
+}
+
+impl Plane {
+    fn new(
+        session: Arc<wintun::Session>,
+        ifindex: u32,
+        gateway: Ipv4Addr,
+        keep: &[Ipv4Addr],
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            session,
+            ifindex,
+            gateway,
+            keep: keep.to_vec(),
+            set: RwLock::new(None),
+            engine: Mutex::new(None),
+            local: Mutex::new(None),
+            added: Mutex::new(Added::default()),
+            applying: Mutex::new(false),
+        })
+    }
+
+    fn takes(&self, p: &[u8]) -> bool {
+        self.set
+            .read()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|s| s.takes(p))
+    }
+
+    fn carried_back(&self, p: &[u8]) -> bool {
+        self.set
+            .read()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|s| s.carried_back(p))
+    }
+
+    /// Satmux's tunnel settings arrived or changed.
+    fn set_local(&self, cfg: &TunnelConfig) {
+        *self.local.lock().unwrap() = Some((cfg.ipv4, cfg.prefix, cfg.mtu));
+        if let Some(s) = &*self.set.read().unwrap() {
+            s.set_local(Some((cfg.ipv4, cfg.prefix)));
+            let mtu = mtu_with_vpns(cfg.mtu, s.mtu());
+            let _ = run(&mtu_command(self.ifindex, mtu));
+        }
+    }
+
+    /// Runs `specs` in place of what ran before; `exit` takes everything the others don't. Those
+    /// that don't start are returned (name, why).
+    pub fn apply(&self, specs: Vec<Spec>, exit: Option<&str>) -> Vec<(String, String)> {
+        let closed = self.applying.lock().unwrap();
+        self.clear_locked();
+        if specs.is_empty() || *closed {
+            return vec![];
+        }
+        let local = *self.local.lock().unwrap();
+        let mut endpoints: Vec<Ipv4Addr> = specs
+            .iter()
+            .map(|s| *s.endpoint.ip())
+            .filter(|a| !self.keep.contains(a))
+            .collect();
+        endpoints.sort();
+        endpoints.dedup();
+        // the servers keep the original route before the first handshake goes out
+        run_all(relay_routes(Some(self.gateway), &endpoints));
+        let out = Arc::new(VpnOut {
+            session: self.session.clone(),
+            engine: self.engine.lock().unwrap().clone(),
+        });
+        let (set, failed) = VpnSet::start(
+            specs,
+            exit,
+            local.map(|(a, p, _)| (a, p)),
+            out,
+            Timing::default(),
+        );
+        let prefixes: Vec<(Ipv4Addr, u8)> = set
+            .router()
+            .prefixes()
+            .into_iter()
+            .map(|(n, l)| (Ipv4Addr::from(n), l))
+            .collect();
+        run_all(vpn_routes(self.ifindex, &prefixes));
+        match (local, set.exit_config()) {
+            (Some((_, _, mtu)), _) => {
+                let _ = run(&mtu_command(self.ifindex, mtu_with_vpns(mtu, set.mtu())));
+            }
+            // alone: the adapter becomes the VPN's
+            (None, Some(c)) => {
+                if let Some(own) = c.own_address() {
+                    run_all(alone_commands(self.ifindex, own, &c.dns, c.mtu()));
+                }
+            }
+            _ => {}
+        }
+        *self.added.lock().unwrap() = Added {
+            endpoints,
+            prefixes,
+        };
+        *self.set.write().unwrap() = (!set.is_empty()).then_some(set);
+        failed
+    }
+
+    fn clear_locked(&self) {
+        let old = self.set.write().unwrap().take();
+        let ran = old.is_some();
+        if let Some(s) = old {
+            s.stop();
+        }
+        let a = std::mem::take(&mut *self.added.lock().unwrap());
+        run_all(vpn_routes_down(self.ifindex, &a.prefixes));
+        run_all(down_commands(&a.endpoints));
+        if let (true, Some((_, _, mtu))) = (ran, *self.local.lock().unwrap()) {
+            let _ = run(&mtu_command(self.ifindex, mtu));
+        }
+    }
+
+    /// The adapter goes away: every VPN stops, their routes go, and none start again (a start
+    /// still under way finishes first, then stops here).
+    fn close(&self) {
+        let mut closed = self.applying.lock().unwrap();
+        *closed = true;
+        self.clear_locked();
+    }
+
+    /// "Connected", "Connecting…" or "Not Reachable", by id.
+    pub fn statuses(&self) -> HashMap<String, String> {
+        self.set
+            .read()
+            .unwrap()
+            .as_ref()
+            .map(|s| s.statuses())
+            .unwrap_or_default()
+    }
+
+    /// A line for each running VPN, for Diagnostics.
+    pub fn describe(&self) -> Vec<String> {
+        self.set
+            .read()
+            .unwrap()
+            .as_ref()
+            .map(|s| s.describe())
+            .unwrap_or_default()
+    }
+
+    /// The exit VPN's resolvers and the split VPNs' (domains, resolvers).
+    pub fn dns(&self) -> (Vec<Ipv4Addr>, Vec<DnsRule>) {
+        match &*self.set.read().unwrap() {
+            Some(s) => (s.exit_dns(), s.dns_rules()),
+            None => (vec![], vec![]),
+        }
+    }
 }
 
 fn load_wintun() -> Result<wintun::Wintun, String> {
@@ -136,6 +353,7 @@ struct Shared {
     local_subnets: Vec<(Ipv4Addr, u8)>,
     ifindex: u32,
     failed: AtomicBool,
+    plane: Arc<Plane>,
 }
 
 struct ToAdapter(Arc<Shared>);
@@ -143,10 +361,9 @@ struct ToAdapter(Arc<Shared>);
 impl Sink for ToAdapter {
     fn packets(&self, packets: &[&[u8]]) {
         for p in packets {
-            // a full ring drops the packet, as a full link would
-            if let Ok(mut pk) = self.0.session.allocate_send_packet(p.len() as u16) {
-                pk.bytes_mut().copy_from_slice(p);
-                self.0.session.send_packet(pk);
+            // a VPN's datagram carried back is the VPN's
+            if !self.0.plane.carried_back(p) {
+                write_packet(&self.0.session, p);
             }
         }
     }
@@ -178,6 +395,7 @@ impl Sink for ToAdapter {
                 if !s.local_subnets.is_empty() {
                     run_all(lan_commands(&s.local_subnets, s.ifindex, s.route));
                 }
+                s.plane.set_local(&cfg);
                 *applied = Some(cfg);
             }
             Some("ready") => {
@@ -251,6 +469,7 @@ impl Tunnel {
             local_subnets: lan.to_vec(),
             ifindex,
             failed: AtomicBool::new(false),
+            plane: Plane::new(session.clone(), ifindex, route.gateway, bypass),
         });
         let opts = Options {
             client: format!("satmux-windows/{VERSION}"),
@@ -258,6 +477,7 @@ impl Tunnel {
             ..Options::default()
         };
         let engine = Engine::new(relay.clone(), opts, Arc::new(ToAdapter(shared.clone())))?;
+        *shared.plane.engine.lock().unwrap() = Some(engine.inner.clone());
         engine.start();
         // wait for the relay's tunnel settings (or a failure) before taking over the routes
         for _ in 0..450 {
@@ -287,7 +507,11 @@ impl Tunnel {
             std::thread::spawn(move || {
                 while !stop.load(Ordering::SeqCst) {
                     match shared.session.receive_blocking() {
-                        Ok(p) => inner.send_packets(&[p.bytes()]),
+                        Ok(p) => {
+                            if !shared.plane.takes(p.bytes()) {
+                                inner.send_packets(&[p.bytes()]);
+                            }
+                        }
                         Err(_) => break, // the session was shut down
                     }
                 }
@@ -354,8 +578,14 @@ impl Tunnel {
         run_all(dns_commands(self.shared.ifindex, &dns));
     }
 
+    /// The VPNs on this PC, next to this tunnel.
+    pub fn vpns(&self) -> Arc<Plane> {
+        self.shared.plane.clone()
+    }
+
     pub fn stop(&mut self) {
         self.stop.store(true, Ordering::SeqCst);
+        self.shared.plane.close();
         if let Some(mut e) = self.engine.take() {
             e.stop();
         }
@@ -388,6 +618,9 @@ pub struct Hold {
     bypass: Vec<Ipv4Addr>,
     probe: Vec<Ipv4Addr>,
     ports: Vec<u16>,
+    route: DefaultRoute,
+    /// Use <VPN>: that VPN takes the held traffic.
+    plane: Arc<Plane>,
 }
 
 impl Hold {
@@ -405,9 +638,15 @@ impl Hold {
                 .map_err(|e| e.to_string())?,
         );
         run_all(hold_commands(ifindex, Some(route.gateway), bypass));
+        let plane = Plane::new(session.clone(), ifindex, route.gateway, bypass);
         let reader = {
-            let session = session.clone();
-            std::thread::spawn(move || while session.receive_blocking().is_ok() {})
+            let (session, plane) = (session.clone(), plane.clone());
+            std::thread::spawn(move || {
+                // dropped, unless a VPN runs alone
+                while let Ok(p) = session.receive_blocking() {
+                    plane.takes(p.bytes());
+                }
+            })
         };
         let mut ports: Vec<u16> = order.iter().flat_map(|r| r.ports.clone()).collect();
         ports.sort();
@@ -419,6 +658,8 @@ impl Hold {
             bypass: bypass.to_vec(),
             probe: addresses(order),
             ports,
+            route,
+            plane,
         })
     }
 
@@ -427,7 +668,18 @@ impl Hold {
         (self.probe.clone(), self.ports.clone())
     }
 
+    /// The default route when traffic was held: another one means another network.
+    pub fn route(&self) -> DefaultRoute {
+        self.route
+    }
+
+    /// Use <VPN>: [`Plane::apply`] with that VPN as the exit gives it the held traffic.
+    pub fn vpns(&self) -> Arc<Plane> {
+        self.plane.clone()
+    }
+
     pub fn stop(&mut self) {
+        self.plane.close();
         let _ = self.session.shutdown();
         if let Some(r) = self.reader.take() {
             let _ = r.join();

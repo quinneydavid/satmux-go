@@ -150,7 +150,7 @@ fun ExitScreen(model: AppModel, open: (Screen) -> Unit, back: () -> Unit) {
         val satmux = model.satmuxExits
         if (satmux.isNotEmpty()) {
             val fastest = model.fastest(satmux)
-            Section(header = "Satmux", footer = "Included with your plan.") {
+            Section(header = "Satmux", footer = model.profile?.regionsFooter) {
                 Rows(satmux.take(3)) { ExitRow(model, it, fastest = it.id == fastest) }
                 if (satmux.size > 3) {
                     RowDivider()
@@ -179,7 +179,7 @@ fun AllRegionsScreen(model: AppModel, back: () -> Unit) {
     val satmux = model.satmuxExits
     val fastest = model.fastest(satmux)
     Page("Satmux", onBack = back) {
-        Section(footer = "Included with your plan.") { Rows(satmux) { ExitRow(model, it, fastest = it.id == fastest) } }
+        Section(footer = model.profile?.regionsFooter) { Rows(satmux) { ExitRow(model, it, fastest = it.id == fastest) } }
     }
 }
 

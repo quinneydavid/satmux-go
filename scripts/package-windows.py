@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """dist/satmux-windows-<version>.zip: satmux.exe, satmux-cli.exe, wintun.dll (checked against its
-published SHA-256), the manifest that asks for administrator rights, and both licences.
+published SHA-256), the manifest that asks for administrator rights, and the licences.
 Run by `make windows` after the cross-build."""
 import hashlib
 import os
@@ -40,6 +40,7 @@ def main():
             z.write(os.path.join(BUILD, exe), f"Satmux/{exe}")
         z.write(os.path.join(ROOT, "windows/satmux.exe.manifest"), "Satmux/satmux.exe.manifest")
         z.write(os.path.join(ROOT, "LICENSE"), "Satmux/LICENSE.txt")
+        z.write(os.path.join(ROOT, "windows/BORINGTUN-LICENSE.txt"), "Satmux/BORINGTUN-LICENSE.txt")
         z.writestr("Satmux/wintun.dll", wz.read("wintun/bin/amd64/wintun.dll"))
         z.writestr("Satmux/WINTUN-LICENSE.txt", wz.read("wintun/LICENSE.txt"))
     os.replace(out + ".part", out)

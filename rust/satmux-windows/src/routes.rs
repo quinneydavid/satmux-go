@@ -92,8 +92,9 @@ pub fn dns_commands(ifindex: u32, dns: &[Ipv4Addr]) -> Vec<Vec<String>> {
 }
 
 /// The relays' addresses through the original gateway, so carriers never loop into the adapter
-/// (Windows has no per-app exclusion like Android's) and latency is measured directly.
-fn relay_routes(gateway: Option<Ipv4Addr>, relays: &[Ipv4Addr]) -> Vec<Vec<String>> {
+/// (Windows has no per-app exclusion like Android's) and latency is measured directly. The same
+/// for the servers of the VPNs on this PC, so their UDP goes straight to them.
+pub fn relay_routes(gateway: Option<Ipv4Addr>, relays: &[Ipv4Addr]) -> Vec<Vec<String>> {
     let Some(gw) = gateway else {
         return vec![];
     };
@@ -155,6 +156,94 @@ pub fn down_commands(relays: &[Ipv4Addr]) -> Vec<Vec<String>> {
         .iter()
         .map(|r| strings(&["route", "delete", &r.to_string(), "mask", "255.255.255.255"]))
         .collect()
+}
+
+/// The ranges of the VPNs on this PC into the adapter, so they win over the local network's own
+/// routes where they are more specific (all IPv4 goes to the adapter anyway).
+pub fn vpn_routes(ifindex: u32, prefixes: &[(Ipv4Addr, u8)]) -> Vec<Vec<String>> {
+    prefixes
+        .iter()
+        .filter(|(_, l)| *l > 1)
+        .map(|(net, l)| {
+            strings(&[
+                "netsh",
+                "interface",
+                "ipv4",
+                "add",
+                "route",
+                &format!("{net}/{l}"),
+                &format!("interface={ifindex}"),
+                "metric=1",
+                "store=active",
+            ])
+        })
+        .collect()
+}
+
+/// What [`vpn_routes`] added.
+pub fn vpn_routes_down(ifindex: u32, prefixes: &[(Ipv4Addr, u8)]) -> Vec<Vec<String>> {
+    prefixes
+        .iter()
+        .filter(|(_, l)| *l > 1)
+        .map(|(net, l)| {
+            strings(&[
+                "netsh",
+                "interface",
+                "ipv4",
+                "delete",
+                "route",
+                &format!("{net}/{l}"),
+                &format!("interface={ifindex}"),
+            ])
+        })
+        .collect()
+}
+
+/// The adapter's MTU.
+pub fn mtu_command(ifindex: u32, mtu: u32) -> Vec<String> {
+    strings(&[
+        "netsh",
+        "interface",
+        "ipv4",
+        "set",
+        "subinterface",
+        &ifindex.to_string(),
+        &format!("mtu={mtu}"),
+        "store=active",
+    ])
+}
+
+/// The MTU while VPNs on this PC run next to Satmux: room for WireGuard's 80 bytes when a VPN's
+/// datagrams ride inside Satmux, and no more than the VPNs' own (`vpn_mtu`).
+pub fn mtu_with_vpns(tunnel_mtu: u32, vpn_mtu: u32) -> u32 {
+    tunnel_mtu.saturating_sub(80).min(vpn_mtu).max(576)
+}
+
+/// Can't Connect › Use <VPN>: the adapter takes the VPN's own address, DNS and MTU (everything
+/// already goes into the adapter).
+pub fn alone_commands(
+    ifindex: u32,
+    address: Ipv4Addr,
+    dns: &[Ipv4Addr],
+    mtu: u32,
+) -> Vec<Vec<String>> {
+    let mut out = vec![
+        strings(&[
+            "netsh",
+            "interface",
+            "ipv4",
+            "set",
+            "address",
+            &format!("name={ifindex}"),
+            "source=static",
+            &format!("address={address}"),
+            "mask=255.255.255.255",
+            "gateway=none",
+        ]),
+        mtu_command(ifindex, mtu),
+    ];
+    out.extend(dns_commands(ifindex, dns));
+    out
 }
 
 /// Can't Connect: everything into the adapter, where it is dropped, except the relays (so they can
@@ -391,5 +480,44 @@ mod tests {
         );
         assert_eq!(mask(24), Ipv4Addr::new(255, 255, 255, 0));
         assert_eq!(mask(0), Ipv4Addr::new(0, 0, 0, 0));
+    }
+
+    #[test]
+    fn vpns_on_this_pc() {
+        let p = [
+            (Ipv4Addr::new(198, 51, 100, 0), 24),
+            (Ipv4Addr::new(0, 0, 0, 0), 1),
+        ];
+        let up: Vec<String> = vpn_routes(9, &p).iter().map(|c| c.join(" ")).collect();
+        assert_eq!(
+            up,
+            ["netsh interface ipv4 add route 198.51.100.0/24 interface=9 metric=1 store=active"]
+        );
+        assert_eq!(
+            vpn_routes_down(9, &p)[0].join(" "),
+            "netsh interface ipv4 delete route 198.51.100.0/24 interface=9"
+        );
+        let endpoint = [Ipv4Addr::new(203, 0, 113, 4)];
+        assert_eq!(
+            relay_routes(Some(Ipv4Addr::new(192, 0, 2, 1)), &endpoint)[0].join(" "),
+            "route add 203.0.113.4 mask 255.255.255.255 192.0.2.1 metric 1"
+        );
+        assert_eq!(mtu_with_vpns(1380, 1420), 1300);
+        assert_eq!(mtu_with_vpns(1380, 1280), 1280);
+        let alone: Vec<String> = alone_commands(
+            9,
+            Ipv4Addr::new(192, 0, 2, 2),
+            &[Ipv4Addr::new(192, 0, 2, 1)],
+            1420,
+        )
+        .iter()
+        .map(|c| c.join(" "))
+        .collect();
+        assert_eq!(alone[0], "netsh interface ipv4 set address name=9 source=static address=192.0.2.2 mask=255.255.255.255 gateway=none");
+        assert_eq!(
+            alone[1],
+            "netsh interface ipv4 set subinterface 9 mtu=1420 store=active"
+        );
+        assert!(alone[2].contains("dnsservers name=9 source=static address=192.0.2.1"));
     }
 }

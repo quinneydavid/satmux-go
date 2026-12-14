@@ -150,6 +150,8 @@ satmux://<key hex>@<host>:<port>?pin=<cert sha256 hex>&name=<label>&proto=5&alt=
   hold `~` once decoded). `exit=1` exactly when the CIDRs include `0.0.0.0/0` or `::/0`. The parameter
   is a snapshot taken when the link was made; `/vpn.json` (3.5) is current. Apps that do not know
   `vpn` ignore it.
+- **`plan=1`** (reserved, set only by a hosted service): the Satmux regions come with a plan; apps
+  then show "Included with your plan." under them. satmuxctl never sets it.
 
 `satmux.py keygen --host <name> [--port 443] [--alt-port 8444] [--relay h:p~pin]` makes a device key.
 It keeps the device key in `devices.txt` next to the keyring and prints the profile.
@@ -301,7 +303,7 @@ The push report gains `vpns`, per id:
 ```
 
 `state` is `up` (handshake in the last 180 s), `connecting` or `error`. A report without `vpns` comes
-from a relay that does not run VPNs (an older one, or the Rust relay).
+from a relay that does not run VPNs (an older one).
 
 **Device side: the tunnel gateway.** Through the tunnel, on the gateway's stats port (`stats_url`,
 port 8445), the device is known by its tunnel address:
@@ -320,8 +322,8 @@ port 8445), the device is known by its tunnel address:
 - `POST /vpn/select` `{"exit": "<id>" | null, "on": ["<id>", ...]}`: sets the choice. A field left
   out stays as it is. `exit` must be a VPN with `exit: true`; `on` only VPNs with `exit: false`.
   Answers `200` with the same document as `/vpn.json`, `400 {"error": ...}` for an unknown id or the
-  wrong kind, `403` when not through the tunnel. A server without VPNs answers `404` (older relays,
-  the Rust relay): show nothing.
+  wrong kind, `403` when not through the tunnel. A server without VPNs answers `404` (older relays):
+  show nothing.
 
 The rules the server applies:
 

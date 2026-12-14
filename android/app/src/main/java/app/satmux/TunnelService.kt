@@ -35,6 +35,10 @@ import kotlin.concurrent.write
  *
  * Server VPNs: their state and this device's choice go through the relay's tunnel gateway
  * ([SatmuxCore.gateway]); the choice is sent again for every new tunnel session.
+ *
+ * VPNs on this device run inside the core on the same TUN ([SatmuxCore.vpns]): their ranges go to
+ * them, the rest to the relay. With one as the exit and no relay answering, it runs alone
+ * ([SatmuxCore.direct]) instead of holding traffic.
  */
 class TunnelService : VpnService() {
     private val worker = Executors.newSingleThreadScheduledExecutor()
@@ -54,6 +58,13 @@ class TunnelService : VpnService() {
     private var interfaceFd: ParcelFileDescriptor? = null
     private var config: TunnelConfig? = null
     private var exitDns: List<String> = emptyList()
+    private var serverDnsRules: List<DNSRules.Rule> = emptyList()
+    /** The resolvers on the VPN interface (where the system asks). */
+    private var resolvers: List<String> = emptyList()
+    @Volatile
+    private var plan = DeviceVPNPlan(emptyList(), null)
+    /** One VPN alone (Can't Connect with a VPN as the exit); under handleLock like [handle]. */
+    private var direct = 0L
     private var up = false
     private var holding = false
     private var holdTimer: ScheduledFuture<*>? = null
@@ -72,6 +83,7 @@ class TunnelService : VpnService() {
             ACTION_DISCONNECT -> worker.execute { disconnect() }
             ACTION_RETRY -> worker.execute { if (holding) retryHeld() else connect() }
             ACTION_SELECT -> gatewayWorker.execute { sendSelection() }
+            ACTION_VPNS -> worker.execute { vpnsChanged() }
             else -> worker.execute { connect() } // Connect, or always-on VPN
         }
         return START_NOT_STICKY
@@ -109,6 +121,7 @@ class TunnelService : VpnService() {
         profile = p
         exit = store.exit(p.host).let { if (it is ExitChoice.Vpn && !BuildConfig.DEVICE_VPNS) ExitChoice.Automatic else it }
         allowLocalNetwork = store.allowLocalNetwork
+        plan = devicePlan(store)
         val ordered = order(p, exit)
         relays = ordered.map { it.first }
         relayIndex = 0
@@ -187,6 +200,18 @@ class TunnelService : VpnService() {
         }
     }
 
+    /** The VPNs on this device that run next to Satmux (none when they can't run here). */
+    private fun devicePlan(store: ProfileStore): DeviceVPNPlan {
+        if (!BuildConfig.DEVICE_VPNS || !SatmuxCore.awgAvailable()) return DeviceVPNPlan(emptyList(), null)
+        return DeviceVPNPlan.of(store.vpns, store::vpnConfig, exit)
+    }
+
+    /** A VPN on this device was added, changed or removed. */
+    private fun vpnsChanged() {
+        plan = devicePlan(ProfileStore(this))
+        if (up && direct == 0L) config?.let { open(it) }
+    }
+
     /** Opens (or replaces) the TUN interface with the relay's settings and attaches the core. */
     private fun open(cfg: TunnelConfig) {
         config = cfg
@@ -194,13 +219,21 @@ class TunnelService : VpnService() {
             .setMtu(cfg.mtu)
             .addAddress(cfg.ipv4, cfg.prefix)
         routes(builder)
-        exitDns.ifEmpty { cfg.dns }.forEach { builder.addDnsServer(it) }
+        resolvers = exitDns.ifEmpty { plan.dnsServers }.ifEmpty { cfg.dns }
+        resolvers.forEach { builder.addDnsServer(it) }
         val fd = establish(builder)
         if (fd == null) {
             finish(getString(R.string.error_vpn))
             return
         }
-        val attached = handleLock.read { handle != 0L && SatmuxCore.attach(handle, fd.fd) }
+        // the VPNs and DNS rules first, so no packet for them reaches the relay
+        val attached = handleLock.read {
+            if (handle == 0L) return@read false
+            val result = runCatching { JSONObject(SatmuxCore.vpns(handle, plan.json(cfg.ipv4, cfg.prefix))) }.getOrNull()
+            if (result?.has("error") == true || (result?.optJSONObject("failed")?.length() ?: 0) > 0) Log.i(TAG, "vpns: $result")
+            pushDns()
+            SatmuxCore.attach(handle, fd.fd)
+        }
         if (!attached) {
             fd.close()
             finish(getString(R.string.error_vpn))
@@ -229,10 +262,16 @@ class TunnelService : VpnService() {
         )
         .also { b -> network?.let { b.setUnderlyingNetworks(arrayOf(it)) } }
 
-    /** Everything, or (Allow Local Network Access) all but the local ranges, with server VPNs' ranges kept. */
+    /** Everything, or (Allow Local Network Access) all but the local ranges, with the VPNs' ranges kept. */
     private fun routes(builder: Builder) {
-        val keep = profile?.relayVPNs.orEmpty().filter { !it.exit }.flatMap { it.cidrs }
+        val keep = profile?.relayVPNs.orEmpty().filter { !it.exit }.flatMap { it.cidrs } + plan.keep
         Routes.ipv4(allowLocalNetwork, keep).forEach { builder.addRoute(it.address, it.length) }
+    }
+
+    /** Names under a VPN's domains (server VPNs' and this device's) go to its resolvers. Caller holds handleLock. */
+    private fun pushDns() {
+        if (handle == 0L) return
+        SatmuxCore.dns(handle, DeviceVPNPlan.dnsJson(resolvers, serverDnsRules + plan.dnsRules))
     }
 
     private fun establish(builder: Builder): ParcelFileDescriptor? = try {
@@ -246,7 +285,11 @@ class TunnelService : VpnService() {
 
     /** No relay answered. A login page or no internet: stop. The internet works: hold traffic. */
     private fun noRelayAnswered() {
-        if (holding) return
+        if (holding) {
+            // Use <VPN> on Can't Connect: that VPN alone
+            (exit as? ExitChoice.Vpn)?.let { startDirect(it.id) }
+            return
+        }
         val check = checkNetwork()
         Log.i(TAG, "network check: $check")
         when {
@@ -262,6 +305,7 @@ class TunnelService : VpnService() {
 
     private fun hold() {
         freeEngine()
+        (exit as? ExitChoice.Vpn)?.let { if (startDirect(it.id)) return }
         val builder = base("Satmux").addAddress("10.255.255.2", 32).addDnsServer("1.1.1.1")
         routes(builder)
         val fd = establish(builder)
@@ -288,6 +332,40 @@ class TunnelService : VpnService() {
         relayIndex = 0
         stopEngine()
         tryRelay()
+    }
+
+    /** The exit VPN alone carries traffic, no Satmux. False when it can't run. */
+    private fun startDirect(id: String): Boolean {
+        if (!BuildConfig.DEVICE_VPNS || !SatmuxCore.awgAvailable()) return false
+        val store = ProfileStore(this)
+        val vpn = store.vpns.firstOrNull { it.id == id } ?: return false
+        val text = store.vpnConfig(id) ?: return false
+        val parsed = WireGuardConfig.parse(text) ?: return false
+        val full = vpn.fullTunnel || vpn.reachesEverything
+        val builder = base(vpn.name).setMtu(parsed.mtu)
+        val addresses = parsed.ipv4Addresses.ifEmpty { return false }
+        addresses.forEach { (a, n) -> builder.addAddress(a, n) }
+        val routes = if (full) Routes.ipv4(allowLocalNetwork) else vpn.routedPrefixes
+        routes.forEach { builder.addRoute(it.address, it.length) }
+        vpn.dnsServers.filter { IPv4Prefix.parseAddress(it) != null }.ifEmpty { listOf("1.1.1.1") }.forEach { builder.addDnsServer(it) }
+        val fd = establish(builder) ?: return false
+        val allowed = if (full) listOf("0.0.0.0/0") else vpn.routedPrefixes.map { it.toString() }
+        val d = try {
+            SatmuxCore.direct(fd.fd, id, WireGuardConfig.rewriting(text, allowed, null))
+        } catch (e: IllegalArgumentException) {
+            Log.i(TAG, "${vpn.name} alone: ${e.message}")
+            fd.close()
+            return false
+        }
+        handleLock.write { direct = d }
+        interfaceFd?.close()
+        interfaceFd = fd
+        endHold()
+        up = true
+        TunnelState.set(Phase.CONNECTED)
+        watchNetwork()
+        startGateway()
+        return true
     }
 
     private fun endHold() {
@@ -376,6 +454,7 @@ class TunnelService : VpnService() {
 
     /** Every 2 s: a new session gets the VPN choice again; otherwise their state every 30 s. */
     private fun followGateway() {
+        followDeviceVPNs()
         val stats = TunnelState.stats() ?: return
         val relay = stats.relay?.lowercase() ?: return
         if (stats.statsURL == null || stats.address == null || stats.carriersReady == 0) return
@@ -392,6 +471,20 @@ class TunnelService : VpnService() {
         } else if (System.currentTimeMillis() - vpnChecked > 30_000) {
             load(request("GET", "vpn.json", ""), relay)
         }
+    }
+
+    /** The state of the VPNs on this device, from the core. */
+    private fun followDeviceVPNs() {
+        val json = handleLock.read {
+            when {
+                direct != 0L -> (exit as? ExitChoice.Vpn)?.let { JSONObject().put(it.id, SatmuxCore.directState(direct)).toString() }
+                handle != 0L && !plan.isEmpty -> SatmuxCore.vpnStates(handle)
+                else -> null
+            }
+        } ?: return
+        val o = runCatching { JSONObject(json) }.getOrNull() ?: return
+        val states = o.keys().asSequence().associateWith { o.optString(it) }
+        if (states != TunnelState.server.value.deviceVPNStates) TunnelState.server { it.copy(deviceVPNStates = states) }
     }
 
     /** Tells the connected server which of its VPNs this device uses. */
@@ -411,7 +504,7 @@ class TunnelService : VpnService() {
             TunnelState.server { it.copy(relayVPNSupport = it.relayVPNSupport + (server to ok)) }
         }
         if (status == 404) {
-            setExitDns(emptyList())
+            setServerDns(DNSRules())
             return
         }
         if (status != 200) return
@@ -420,15 +513,20 @@ class TunnelService : VpnService() {
         val states = p.relayVPNs.filter { it.server.equals(server, true) }
             .mapNotNull { v -> doc.vpns.firstOrNull { it.id == v.id }?.let { v.key to it.state } }
         TunnelState.server { it.copy(relayVPNStates = it.relayVPNStates + states, message = doc.overlapMessage) }
-        setExitDns(doc.dnsRules.exitServers)
+        setServerDns(doc.dnsRules)
     }
 
-    /** With a server VPN as the exit, its resolvers answer every name. */
-    private fun setExitDns(servers: List<String>) {
+    /** With a server VPN as the exit, its resolvers answer every name; names under a chosen VPN's domains go to its resolvers. */
+    private fun setServerDns(rules: DNSRules) {
         worker.execute {
-            if (servers == exitDns) return@execute
-            exitDns = servers
-            if (up) config?.let { open(it) }
+            if (rules.exitServers != exitDns) {
+                exitDns = rules.exitServers
+                serverDnsRules = rules.rules
+                if (up && direct == 0L) config?.let { open(it) }
+            } else if (rules.rules != serverDnsRules) {
+                serverDnsRules = rules.rules
+                handleLock.read { pushDns() }
+            }
         }
     }
 
@@ -476,8 +574,9 @@ class TunnelService : VpnService() {
     }
 
     private fun freeEngine() {
-        val h = handleLock.write { handle.also { handle = 0L } }
+        val (h, d) = handleLock.write { (handle to direct).also { handle = 0L; direct = 0L } }
         if (h != 0L) SatmuxCore.free(h)
+        if (d != 0L) SatmuxCore.directFree(d)
     }
 
     /** The engine only; the interface (a held one) stays. */
@@ -500,8 +599,10 @@ class TunnelService : VpnService() {
         interfaceFd = null
         config = null
         exitDns = emptyList()
+        serverDnsRules = emptyList()
+        resolvers = emptyList()
         up = false
-        TunnelState.server { it.copy(relayVPNStates = emptyMap(), message = null) }
+        TunnelState.server { it.copy(relayVPNStates = emptyMap(), message = null, deviceVPNStates = emptyMap()) }
     }
 
     companion object {
@@ -516,6 +617,7 @@ class TunnelService : VpnService() {
         const val ACTION_DISCONNECT = "app.satmux.DISCONNECT"
         const val ACTION_RETRY = "app.satmux.RETRY"
         const val ACTION_SELECT = "app.satmux.SELECT"
+        const val ACTION_VPNS = "app.satmux.VPNS"
 
         fun connect(context: Context) = send(context, ACTION_CONNECT)
 
@@ -526,6 +628,9 @@ class TunnelService : VpnService() {
 
         /** The server VPNs chosen on this device changed: tell the server. */
         fun select(context: Context) = send(context, ACTION_SELECT)
+
+        /** A VPN on this device was added, changed or removed. */
+        fun vpnsChanged(context: Context) = send(context, ACTION_VPNS)
 
         private fun send(context: Context, action: String) {
             context.startService(Intent(context, TunnelService::class.java).setAction(action))

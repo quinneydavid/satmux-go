@@ -9,9 +9,9 @@ use crate::exits::{self, ExitChoice, ExitOption, Region};
 use crate::relay_vpns;
 use crate::settings::Settings;
 
-/// VPNs on this PC (WireGuard, AmneziaWG) don't run yet: they are listed but can't be turned on.
-// TODO: run them with wireguard-nt (WireGuard) and amneziawg-go (AmneziaWG), then set this.
-pub const DEVICE_VPNS_SUPPORTED: bool = false;
+/// VPNs on this PC (WireGuard, AmneziaWG) run (`device_vpns`); false lists them greyed as "Not
+/// Available".
+pub const DEVICE_VPNS_SUPPORTED: bool = true;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Status {
@@ -102,6 +102,10 @@ pub struct View<'a> {
     pub vpn_support: &'a HashMap<String, bool>,
     /// A server-run VPN's state ("up", "connecting", "error") by key.
     pub vpn_states: &'a HashMap<String, String>,
+    /// A running VPN on this PC's state ("Connected", "Connecting…", "Not Reachable") by id.
+    pub device_states: &'a HashMap<String, String>,
+    /// Can't Connect › Use <VPN>: the VPN that runs alone, by id.
+    pub alone: Option<&'a str>,
 }
 
 impl View<'_> {
@@ -174,8 +178,20 @@ impl View<'_> {
             .find(|o| &o.choice == choice)
     }
 
+    fn alone_name(&self) -> Option<&str> {
+        let id = self.alone?;
+        self.settings
+            .device_vpns
+            .iter()
+            .find(|v| v.id == id)
+            .map(|v| v.name.as_str())
+    }
+
     /// "Automatic · Singapore (Satmux) · 35 ms".
     pub fn exit_line(&self) -> String {
+        if let Some(name) = self.alone_name() {
+            return name.to_string();
+        }
         let Some(p) = self.profile else {
             return "Automatic".into();
         };
@@ -340,21 +356,30 @@ impl View<'_> {
     fn vpn_menu(&self, p: &Profile) -> Vec<Item> {
         let mut out = Vec::new();
         for v in &self.settings.device_vpns {
-            let right = if DEVICE_VPNS_SUPPORTED {
-                if v.on {
-                    "On"
+            // one that carries everything is chosen under Exit (or at Can't Connect)
+            let chosen = DEVICE_VPNS_SUPPORTED
+                && if v.full_tunnel {
+                    self.settings.exit == ExitChoice::DeviceVpn(v.id.clone())
+                        || self.alone == Some(v.id.as_str())
                 } else {
-                    "Off"
-                }
-            } else {
-                "Not Available"
+                    v.on
+                };
+            let state = self
+                .device_states
+                .get(&v.id)
+                .filter(|_| chosen && self.connected());
+            let right = match state {
+                _ if !DEVICE_VPNS_SUPPORTED => "Not Available",
+                Some(s) => s.as_str(),
+                None if chosen => "On",
+                None => "Off",
             };
             out.push(Item::Action {
                 label: format!("{}\t{right}", v.name),
                 action: Action::DeviceVpn(v.id.clone(), !v.on),
                 enabled: DEVICE_VPNS_SUPPORTED && !v.full_tunnel,
                 mark: Mark::Check,
-                checked: DEVICE_VPNS_SUPPORTED && v.on,
+                checked: chosen,
             });
         }
         if !p.vpns.is_empty() {
@@ -421,6 +446,7 @@ mod tests {
         regions: HashMap<String, Region>,
         support: HashMap<String, bool>,
         states: HashMap<String, String>,
+        device: HashMap<String, String>,
     }
 
     fn fixture() -> Fixture {
@@ -434,6 +460,7 @@ mod tests {
             regions: HashMap::new(),
             support: HashMap::new(),
             states: HashMap::new(),
+            device: HashMap::new(),
         }
     }
 
@@ -453,6 +480,8 @@ mod tests {
             rtt_ms: Some(41.0),
             vpn_support: &f.support,
             vpn_states: &f.states,
+            device_states: &f.device,
+            alone: None,
         }
     }
 
@@ -603,21 +632,52 @@ mod tests {
     }
 
     #[test]
-    fn vpns_on_this_pc_are_not_available_yet() {
+    fn vpns_on_this_pc() {
         let mut f = fixture();
-        let conf = "[Interface]\nPrivateKey = a\n[Peer]\nPublicKey = b\nAllowedIPs = 0.0.0.0/0\n";
+        let conf = |r: &str| {
+            format!("[Interface]\nPrivateKey = a\n[Peer]\nPublicKey = b\nAllowedIPs = {r}\n")
+        };
+        let mut office = DeviceVpn::from_config("Lab.conf", &conf("203.0.113.0/24"), &[]).unwrap();
+        office.on = true;
+        f.settings.device_vpns.push(office);
         f.settings
             .device_vpns
-            .push(DeviceVpn::from_config("Travel.conf", conf, &[]).unwrap());
+            .push(DeviceVpn::from_config("Travel.conf", &conf("0.0.0.0/0"), &[]).unwrap());
         let p = profile();
         let items = view(&f, &p, Status::Disconnected, None).build();
         assert_eq!(
-            labels(sub(&items, "VPNs"))[0],
-            "Travel\tNot Available (off)"
+            labels(sub(&items, "VPNs"))[..2],
+            ["* Lab\tOn", "Travel\tOff (off)"]
         );
-        assert!(labels(sub(&items, "Exit"))
-            .iter()
-            .any(|l| l == "Travel\tNot Available (off)"));
+        assert_eq!(labels(sub(&items, "Exit"))[11], "Travel");
+        // connected: the state of each one that runs
+        f.device.insert("lab".into(), "Connecting…".into());
+        f.device.insert("travel".into(), "Connected".into());
+        f.settings.exit = ExitChoice::DeviceVpn("travel".into());
+        let v = view(&f, &p, Status::Connected, Some("sg.example.com"));
+        let items = v.build();
+        assert_eq!(
+            labels(sub(&items, "VPNs"))[..2],
+            ["* Lab\tConnecting…", "* Travel\tConnected (off)"]
+        );
+        assert!(labels(sub(&items, "Exit")).iter().any(|l| l == "* Travel"));
+        assert_eq!(v.status_line(), "Connected · Travel");
+        // turning one off sends the opposite of its state
+        let Item::Action { action, .. } = &sub(&items, "VPNs")[0] else {
+            panic!()
+        };
+        assert_eq!(action, &Action::DeviceVpn("lab".into(), false));
+        // Can't Connect › Use Travel
+        f.settings.exit = ExitChoice::Automatic;
+        let alone = View {
+            alone: Some("travel"),
+            ..view(&f, &p, Status::Connected, None)
+        };
+        assert_eq!(alone.status_line(), "Connected · Travel");
+        assert_eq!(
+            labels(sub(&alone.build(), "VPNs"))[1],
+            "* Travel\tConnected (off)"
+        );
     }
 
     #[test]

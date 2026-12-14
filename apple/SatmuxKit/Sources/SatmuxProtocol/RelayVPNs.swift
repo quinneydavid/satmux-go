@@ -2,7 +2,7 @@ import Foundation
 
 /// `GET /vpn.json` (and the answer to `POST /vpn/select`) on the tunnel gateway: the VPNs this
 /// device may use on the server it is connected through, their state, and its choice. A server
-/// without VPNs answers 404 (older relays, the Rust relay). See docs/PROTOCOL.md 3.5.
+/// without VPNs answers 404 (older relays). See docs/PROTOCOL.md 3.5.
 public struct RelayVPNDocument: Decodable, Equatable {
     public struct VPN: Decodable, Equatable {
         public var id: String

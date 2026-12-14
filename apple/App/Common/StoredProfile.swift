@@ -17,6 +17,7 @@ enum StoredProfile {
     static let keyDerivation = "kd"
     static let keyServers = "servers"
     static let keyRelayVPNs = "relayVPNs"
+    static let keyPlan = "plan"
     static let keyCarriers = "carriers"
     static let keyFastWeb = "fastWeb"
     static let keyRustCore = "rustCore"
@@ -141,6 +142,7 @@ enum StoredProfile {
              ["name": $0.name, "port": Int($0.port), "pin": $0.pin.hexString, "label": $0.label] as [String: Any]
          }]
         cfg[keyRelayVPNs] = try? JSONEncoder().encode(profile.relayVPNs)
+        cfg[keyPlan] = profile.plan
         store(options, into: &cfg)
         return cfg
     }
@@ -165,7 +167,8 @@ enum StoredProfile {
         return Profile(host: host, port: UInt16(clamping: port), psk: Data(), pin: pin, name: cfg[keyName] as? String ?? "",
                        proto: UInt8(clamping: cfg[keyProto] as? Int ?? 4),
                        altPorts: (cfg[keyAltPorts] as? [Int] ?? []).map { UInt16(clamping: $0) },
-                       relays: relays, keyDerivation: cfg[keyDerivation] as? Bool ?? false, servers: servers, relayVPNs: relayVPNs)
+                       relays: relays, keyDerivation: cfg[keyDerivation] as? Bool ?? false, servers: servers, relayVPNs: relayVPNs,
+                       plan: cfg[keyPlan] as? Bool ?? false)
     }
 
     /// Full profile, PSK included (used by the tunnel extension).

@@ -351,6 +351,12 @@ class AppModel(private val context: Context, private val requestConnect: () -> U
         store.setVPNConfig(added.id, config)
         vpns = vpns + added
         store.vpns = vpns
+        vpnsChanged()
+    }
+
+    /** A running tunnel picks up the change. */
+    private fun vpnsChanged() {
+        if (status.phase != Phase.DISCONNECTED) TunnelService.vpnsChanged(context)
     }
 
     /** False (and a message) when it would clash with another VPN. */
@@ -364,6 +370,7 @@ class AppModel(private val context: Context, private val requestConnect: () -> U
         }
         vpns = vpns.map { if (it.id == edited.id) edited else it }
         store.vpns = vpns
+        vpnsChanged()
         return true
     }
 
@@ -371,8 +378,13 @@ class AppModel(private val context: Context, private val requestConnect: () -> U
         vpns = vpns.filter { it.id != id }
         store.vpns = vpns
         store.setVPNConfig(id, null)
-        if (exit == ExitChoice.Vpn(id)) choose(ExitChoice.Automatic)
+        if (exit == ExitChoice.Vpn(id)) choose(ExitChoice.Automatic) else vpnsChanged()
     }
 
-    fun vpnStatusText(vpn: VPNProfile) = if (vpn.on || exit == ExitChoice.Vpn(vpn.id)) "On" else "Off"
+    /** "Connected", "Connecting…", "Not Reachable" while connected; else "On" or "Off". */
+    fun vpnStatusText(vpn: VPNProfile): String {
+        val chosen = vpn.on || exit == ExitChoice.Vpn(vpn.id)
+        if (chosen && isConnected) DeviceVPNPlan.statusText(server.deviceVPNStates[vpn.id])?.let { return it }
+        return if (chosen) "On" else "Off"
+    }
 }

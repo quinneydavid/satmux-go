@@ -69,6 +69,7 @@ data class WireGuardConfig(
     val allowedIPs: List<String>,
     val endpoint: String?,
     val isAmnezia: Boolean,
+    val mtu: Int = 1280,
 ) {
     val typeName: String get() = if (isAmnezia) "AmneziaWG" else "WireGuard"
 
@@ -82,6 +83,17 @@ data class WireGuardConfig(
         }
 
     val ipv4AllowedIPs: List<String> get() = allowedIPs.filter { IPv4Prefix.parse(it) != null }
+
+    /** This device's IPv4 address in the VPN ("192.0.2.2"); the server only accepts packets from it. */
+    val ownAddress: String? get() = addresses.map { it.substringBefore('/').trim() }.firstOrNull { IPv4Prefix.parseAddress(it) != null }
+
+    /** The IPv4 addresses with their prefix length ("192.0.2.2" to 32). */
+    val ipv4Addresses: List<Pair<String, Int>>
+        get() = addresses.mapNotNull { a ->
+            val host = a.substringBefore('/').trim()
+            if (IPv4Prefix.parseAddress(host) == null) return@mapNotNull null
+            host to (a.substringAfter('/', "32").trim().toIntOrNull()?.takeIf { it in 0..32 } ?: 32)
+        }
 
     val carriesEverything: Boolean get() = IPv4Prefix.coversEverything(allowedIPs)
 
@@ -113,6 +125,7 @@ data class WireGuardConfig(
             val allowed = mutableListOf<String>()
             var endpoint: String? = null
             var amnezia = false
+            var mtu = 1280
             for (raw in text.lines()) {
                 val line = raw.substringBefore('#').substringBefore(';').trim()
                 if (line.startsWith("[")) {
@@ -128,13 +141,38 @@ data class WireGuardConfig(
                     section == "interface" && key == "address" -> addresses += list(value)
                     section == "interface" && key == "dns" -> dns += list(value)
                     section == "interface" && key in amneziaKeys -> amnezia = true
+                    section == "interface" && key == "mtu" -> mtu = value.toIntOrNull()?.takeIf { it in 576..9000 } ?: mtu
                     section == "peer" && key == "publickey" -> hasPeer = hasPeer || value.isNotEmpty()
                     section == "peer" && key == "endpoint" -> endpoint = endpoint ?: value
                     section == "peer" && key == "allowedips" -> allowed += list(value)
                 }
             }
             if (!hasKey || !hasPeer) return null
-            return WireGuardConfig(addresses, dns, allowed, endpoint, amnezia)
+            return WireGuardConfig(addresses, dns, allowed, endpoint, amnezia, mtu)
+        }
+
+        /**
+         * The config as it runs: AllowedIPs (every peer) and DNS replaced when given, the rest
+         * (keys, endpoint, AmneziaWG fields) as it was.
+         */
+        fun rewriting(text: String, allowedIPs: List<String>?, dns: List<String>?): String {
+            val out = mutableListOf<String>()
+            var section = ""
+            for (line in text.lines()) {
+                val trimmed = line.trim()
+                if (trimmed.startsWith("[")) {
+                    section = trimmed.trim('[', ']', ' ').lowercase()
+                    out += line
+                    if (section == "interface" && !dns.isNullOrEmpty()) out += "DNS = " + dns.joinToString(", ")
+                    if (section == "peer" && allowedIPs != null) out += "AllowedIPs = " + allowedIPs.joinToString(", ")
+                    continue
+                }
+                val key = trimmed.substringBefore('=').trim().lowercase()
+                if (section == "interface" && key == "dns" && dns != null) continue
+                if (section == "peer" && key == "allowedips" && allowedIPs != null) continue
+                out += line
+            }
+            return out.joinToString("\n")
         }
 
         fun looksLikeConfig(text: String) =
@@ -164,6 +202,12 @@ data class VPNProfile(
     val fullTunnel: Boolean,
 ) {
     val reachesEverything: Boolean get() = IPv4Prefix.coversEverything(reaches)
+
+    /** The resolvers among [dns] (the rest are its domains). */
+    val dnsServers: List<String> get() = dns.filter { !CidrList.isDomain(it) }
+
+    /** Names under these go to its resolvers ("corp.example" in DNS, as wg-quick reads it). */
+    val domains: List<String> get() = dns.filter { CidrList.isDomain(it) }
 
     val reachSummary: String
         get() = when {
@@ -256,19 +300,107 @@ class VPNRouter(vpns: List<VPNProfile>, exit: String? = null) {
 
 /** Comma- or space-separated CIDRs or addresses. */
 object CidrList {
-    /** Null when one entry is not valid. [hosts]: plain addresses (DNS servers) instead of ranges. */
+    /**
+     * Null when one entry is not valid. [hosts]: DNS servers and search domains (as wg-quick's
+     * DNS line) instead of ranges.
+     */
     fun parse(text: String, hosts: Boolean): List<String>? {
         val out = mutableListOf<String>()
         for (item in text.split(',', ' ', '\n').map { it.trim() }.filter { it.isNotEmpty() }) {
             if (hosts) {
-                if (IPv4Prefix.parseAddress(item) == null && !item.contains(':')) return null
-                out += item
+                if (IPv4Prefix.parseAddress(item) == null && !item.contains(':') && !isDomain(item)) return null
+                out += if (isDomain(item)) item.lowercase().trimEnd('.') else item
             } else {
                 if (!item.contains('/')) return null
                 out += (IPv4Prefix.parse(item) ?: return null).toString()
             }
         }
         return out
+    }
+
+    /** "corp.example": letters, digits and hyphens, not an address. */
+    fun isDomain(item: String): Boolean {
+        val labels = item.trim().trimEnd('.').split('.')
+        if (labels.any { it.isEmpty() || it.length > 63 || it.startsWith('-') || it.endsWith('-') }) return false
+        if (labels.all { l -> l.all { it.isDigit() } }) return false
+        return labels.all { l -> l.all { it.isLetterOrDigit() && it.code < 128 || it == '-' } }
+    }
+}
+
+/**
+ * The VPNs on this device that run next to Satmux, as the core takes them: each carries what it
+ * reaches (the exit VPN everything), with its config rewritten to that. Also the resolvers the
+ * VPN interface uses and which names go to which VPN's resolvers.
+ */
+class DeviceVPNPlan(val entries: List<Entry>, val exitId: String?) {
+    data class Entry(val profile: VPNProfile, val config: String, val routes: List<String>, val own: String?)
+
+    val isEmpty: Boolean get() = entries.isEmpty()
+
+    private val router = VPNRouter(entries.map { it.profile }, exitId)
+
+    /** The core's plan: Satmux's tunnel address and the VPNs. */
+    fun json(address: String, prefix: Int): String = JSONObject()
+        .put("address", address)
+        .put("prefix", prefix)
+        .put(
+            "vpns",
+            JSONArray(
+                entries.map { e ->
+                    JSONObject().put("id", e.profile.id).put("name", e.profile.name).put("config", e.config)
+                        .put("routes", JSONArray(e.routes)).put("own", e.own ?: JSONObject.NULL)
+                },
+            ),
+        )
+        .toString()
+
+    /** The exit VPN's resolvers, else those of the other VPNs that fall inside what they reach (a home resolver). */
+    val dnsServers: List<String>
+        get() {
+            entries.firstOrNull { it.profile.id == exitId }?.let { exit ->
+                return exit.profile.dnsServers.filter { IPv4Prefix.parseAddress(it) != null }
+            }
+            return entries.flatMap { e -> e.profile.dnsServers.filter { router.vpn(it) == e.profile.id } }.distinct()
+        }
+
+    /** Names under a VPN's domains go to its resolvers. */
+    val dnsRules: List<DNSRules.Rule>
+        get() = entries.mapNotNull { e ->
+            val servers = e.profile.dnsServers.filter { IPv4Prefix.parseAddress(it) != null }
+            if (e.profile.domains.isEmpty() || servers.isEmpty()) null else DNSRules.Rule(e.profile.domains, servers)
+        }
+
+    /** The ranges the VPNs (not the exit) carry: kept on the VPN interface with Allow Local Network Access. */
+    val keep: List<String> get() = entries.filter { it.profile.id != exitId }.flatMap { it.routes }
+
+    companion object {
+        /** From the VPNs (in the app's order), their configs by id and the exit. VPNs without a config are left out. */
+        fun of(vpns: List<VPNProfile>, config: (String) -> String?, exit: ExitChoice): DeviceVPNPlan {
+            val configs = vpns.associate { it.id to config(it.id) }
+            val usable = vpns.filter { configs[it.id] != null }
+            val exitId = (exit as? ExitChoice.Vpn)?.id?.takeIf { id -> usable.any { it.id == id } }
+            val running = VPNRouter(usable, exitId).vpnIds.toSet()
+            val entries = usable.filter { it.id in running }.map { vpn ->
+                val text = configs[vpn.id]!!
+                val routes = if (vpn.id == exitId) listOf("0.0.0.0/0") else vpn.routedPrefixes.map { it.toString() }
+                Entry(vpn, WireGuardConfig.rewriting(text, routes, vpn.dnsServers.ifEmpty { null }), routes, WireGuardConfig.parse(text)?.ownAddress)
+            }
+            return DeviceVPNPlan(entries, exitId)
+        }
+
+        /** The core's DNS rules: the resolvers the system asks, and the rules (server VPNs' and these). */
+        fun dnsJson(resolvers: List<String>, rules: List<DNSRules.Rule>): String = JSONObject()
+            .put("resolvers", JSONArray(resolvers))
+            .put("rules", JSONArray(rules.map { JSONObject().put("domains", JSONArray(it.domains)).put("servers", JSONArray(it.servers)) }))
+            .toString()
+
+        /** The core's state for a VPN as its row shows it. */
+        fun statusText(state: String?): String? = when (state) {
+            "up", "carried" -> "Connected"
+            "connecting" -> "Connecting…"
+            "error" -> "Not Reachable"
+            else -> null
+        }
     }
 }
 

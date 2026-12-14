@@ -9,4 +9,4 @@ license.workspace = true
 hmac.workspace = true
 sha2.workspace = true
 getrandom.workspace = true
-libc = "=0.2.169"
+libc = "=0.2.180"

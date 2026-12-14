@@ -21,10 +21,9 @@ android {
         versionName = satmuxVersion
         ndk { abiFilters += listOf("arm64-v8a", "x86_64") }
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
-        // VPNs on this device (WireGuard/AmneziaWG next to Satmux in the one TUN): their profiles,
-        // routing table and screens are here, their packet path is not yet. Off unless
-        // -Psatmux.deviceVPNs (screens only: their traffic still goes through Satmux).
-        buildConfigField("boolean", "DEVICE_VPNS", project.hasProperty("satmux.deviceVPNs").toString())
+        // VPNs on this device (WireGuard/AmneziaWG next to Satmux in the one TUN, amneziawg-go in
+        // libsatmuxawg.so). On unless -Psatmux.deviceVPNs=false.
+        buildConfigField("boolean", "DEVICE_VPNS", (findProperty("satmux.deviceVPNs")?.toString() != "false").toString())
     }
 
     // Play upload key from the environment (never in the repo); without it the release build is

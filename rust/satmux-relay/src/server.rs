@@ -23,6 +23,7 @@ use crate::config::{Args, Net};
 use crate::policy::{now_s, EgressPolicy, Guard, Keyring, ReplayCache};
 use crate::stats::{Metrics, StatsRecorder};
 use crate::tun::{self, Backend, LinuxTun, TunState};
+use crate::vpn::{self, VpnManager};
 use crate::{http, places, tls, VERSION};
 
 pub const STATS_HOST: &str = "stats.satmux";
@@ -65,6 +66,12 @@ pub struct Relay {
     pub stats_url: String,
     pub upstream_tls: Arc<rustls::ClientConfig>,
     pub places_pending: Mutex<HashSet<String>>,
+    /// VPNs on this server (docs/PROTOCOL.md 3.5): in memory only.
+    pub vpns: Arc<VpnManager>,
+    vpn_gen: AtomicU64,
+    /// Signed VPN lists from pushes, applied in the order they came.
+    vpn_tx: tokio::sync::mpsc::UnboundedSender<Vec<Value>>,
+    vpn_rx: Mutex<Option<tokio::sync::mpsc::UnboundedReceiver<Vec<Value>>>>,
 }
 
 pub fn log_line(msg: &str) {
@@ -238,7 +245,46 @@ impl Relay {
         } else {
             (None, Ipv4Addr::UNSPECIFIED, None, String::new())
         };
+        let vpns = {
+            let routing = args.tun
+                && args.vpn_backend == "wg"
+                && args.tun_setup
+                && matches!(backend, Some(Backend::Linux(_)));
+            let unavailable = if !args.tun {
+                "packet mode is off on this server"
+            } else if args.vpn_backend == "wg" && !routing {
+                "VPNs need the TUN device with --tun-setup"
+            } else {
+                ""
+            };
+            let (test, wg, awg) = (
+                args.vpn_backend == "test",
+                args.vpn_wireguard_go.clone(),
+                args.vpn_amneziawg_go.clone(),
+            );
+            let make: vpn::MakeLink = Box::new(move |v, ifname| {
+                Ok(if test {
+                    Box::new(vpn::TestLink::new(ifname)) as Box<dyn vpn::Link>
+                } else {
+                    Box::new(vpn::WgGoLink::new(v, ifname, &wg, &awg)?)
+                })
+            });
+            let run: Option<vpn::Run> = routing.then(|| Box::new(vpn::run_quiet) as vpn::Run);
+            let net = tun_state
+                .as_ref()
+                .map(|t| {
+                    let t = t.read().unwrap();
+                    vpn::Cidr::parse(&format!("{}/{}", t.net.addr, t.prefix))
+                })
+                .transpose()?;
+            Arc::new(VpnManager::new(make, run, net, unavailable))
+        };
+        let (vpn_tx, vpn_rx) = tokio::sync::mpsc::unbounded_channel();
         Ok(Arc::new(Self {
+            vpns,
+            vpn_gen: AtomicU64::new(0),
+            vpn_tx,
+            vpn_rx: Mutex::new(Some(vpn_rx)),
             guard: Mutex::new(Guard::new(
                 args.handshake_rate,
                 args.handshake_burst,
@@ -351,7 +397,64 @@ impl Relay {
         }
         tokio::spawn(self.clone().housekeeping());
         tokio::spawn(places::locate_relay(self.clone()));
+        if let Some(rx) = self.vpn_rx.lock().unwrap().take() {
+            tokio::spawn(self.clone().apply_vpn_pushes(rx));
+        }
         Ok(())
+    }
+
+    /// A signed VPN list from a push (kept in memory only; applied in the background, in order).
+    pub fn vpn_push(&self, items: Vec<Value>) {
+        let _ = self.vpn_tx.send(items);
+    }
+
+    async fn apply_vpn_pushes(
+        self: Arc<Self>,
+        mut rx: tokio::sync::mpsc::UnboundedReceiver<Vec<Value>>,
+    ) {
+        while let Some(mut items) = rx.recv().await {
+            while let Ok(newer) = rx.try_recv() {
+                items = newer; // only the latest list matters
+            }
+            let m = self.vpns.clone();
+            let changed = tokio::task::spawn_blocking(move || {
+                let changed = m.configure(&items);
+                if changed {
+                    m.status();
+                }
+                changed
+            })
+            .await
+            .unwrap_or(false);
+            if changed {
+                self.vpn_sync();
+            }
+        }
+    }
+
+    /// Installs the VPN routes for every device address in the background (a snapshot taken now).
+    pub fn vpn_sync(&self) {
+        if !self.vpns.routing() {
+            return;
+        }
+        let Some(tun) = self.tun.as_ref() else {
+            return;
+        };
+        let gen = self.vpn_gen.fetch_add(1, Ordering::Relaxed) + 1;
+        let sessions: HashMap<Ipv4Addr, String> = tun
+            .read()
+            .unwrap()
+            .sessions
+            .values()
+            .map(|s| (s.ip, s.key.0.clone()))
+            .collect();
+        let m = self.vpns.clone();
+        match tokio::runtime::Handle::try_current() {
+            Ok(h) => {
+                h.spawn_blocking(move || m.sync_sessions(&sessions, gen));
+            }
+            Err(_) => m.sync_sessions(&sessions, gen),
+        }
     }
 
     fn admit(&self, peer: IpAddr) -> bool {
@@ -673,12 +776,30 @@ impl Relay {
         let mut last_routes = Instant::now();
         let mut last_probe: Option<Instant> = None;
         let mut last_save = Instant::now();
+        let mut last_vpn_retry = Instant::now();
         let tick = Duration::from_secs_f64((self.args.idle_timeout / 3.0).clamp(0.2, 5.0));
         while !self.stopping.load(Ordering::Relaxed) {
             tokio::time::sleep(tick).await;
             if last_routes.elapsed() > Duration::from_secs(600) {
                 last_routes = Instant::now();
                 routes(&self);
+            }
+            if self.vpns.active() {
+                let retry = last_vpn_retry.elapsed() > Duration::from_secs(60);
+                if retry {
+                    last_vpn_retry = Instant::now();
+                }
+                let m = self.vpns.clone();
+                let started = tokio::task::spawn_blocking(move || {
+                    let started = retry && m.retry() == Some(true);
+                    m.status();
+                    started
+                })
+                .await
+                .unwrap_or(false);
+                if started {
+                    self.vpn_sync();
+                }
             }
             let list: Vec<Arc<Carrier>> = self.carriers.lock().unwrap().values().cloned().collect();
             for c in &list {
@@ -734,6 +855,8 @@ impl Relay {
         for t in tasks {
             let _ = t.await;
         }
+        let m = self.vpns.clone();
+        let _ = tokio::task::spawn_blocking(move || m.close()).await;
         self.save_stats();
     }
 }

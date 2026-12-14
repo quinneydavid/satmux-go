@@ -18,6 +18,10 @@ satmux-core = { path = "../satmux-core" }
 satmux-tunnel = { path = "../satmux-tunnel" }
 serde_json.workspace = true
 hex.workspace = true
+# WireGuard for the VPNs on this PC (BSD-3-Clause): its protocol core only, on our own sockets
+boringtun = { version = "=0.7.1", default-features = false }
+base64 = "=0.22.1"
+getrandom.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 wintun = "=0.5.1"

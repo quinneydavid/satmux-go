@@ -10,6 +10,7 @@ use satmux_core::Profile;
 use satmux_tunnel::Relay;
 use serde_json::Value;
 
+pub mod device_vpns;
 pub mod exits;
 pub mod http;
 pub mod menu;
@@ -18,6 +19,7 @@ pub mod routes;
 pub mod settings;
 #[cfg(windows)]
 pub mod win;
+pub mod wireguard;
 
 use exits::{ExitChoice, Region};
 pub use routes::*;
@@ -161,7 +163,8 @@ pub fn plan(
             Some(v) => one(&v.server),
             None => Err("This VPN isn’t in your link anymore.".into()),
         },
-        ExitChoice::DeviceVpn(_) => Err("VPNs on this PC aren’t available on Windows yet.".into()),
+        // a VPN on this PC: Satmux runs as for Automatic, to carry the VPN when UDP is blocked
+        ExitChoice::DeviceVpn(_) => plan(link, &ExitChoice::Automatic, latencies, regions),
     }
 }
 
@@ -329,7 +332,10 @@ mod tests {
             &none
         )
         .is_err());
-        assert!(plan(&l, &ExitChoice::DeviceVpn("office".into()), &lat, &none).is_err());
+        assert_eq!(
+            hosts(plan(&l, &ExitChoice::DeviceVpn("travel".into()), &lat, &none).unwrap())[0],
+            "home.example.com"
+        );
     }
 
     #[test]

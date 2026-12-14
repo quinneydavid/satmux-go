@@ -1,5 +1,7 @@
 # Build image for the Android app: the pinned Rust nightly (rust/rust-toolchain.toml) with the
-# Android targets and cargo-ndk, a JDK, Gradle, the Android SDK and NDK.
+# Android targets and cargo-ndk, Go (amneziawg-go for the VPNs on this device), a JDK, Gradle, the
+# Android SDK and NDK.
+FROM golang:1.25.14 AS go
 FROM rust:1.85-bookworm
 RUN apt-get update && apt-get install -y --no-install-recommends openjdk-17-jdk-headless unzip \
  && rm -rf /var/lib/apt/lists/*
@@ -21,3 +23,5 @@ RUN mkdir -p $ANDROID_HOME/cmdline-tools \
 RUN curl -sSLo /tmp/gradle.zip https://services.gradle.org/distributions/gradle-8.11.1-bin.zip \
  && unzip -q /tmp/gradle.zip -d /opt && rm /tmp/gradle.zip
 ENV PATH=$GRADLE_HOME/bin:$PATH
+COPY --from=go /usr/local/go /usr/local/go
+ENV PATH=/usr/local/go/bin:$PATH
