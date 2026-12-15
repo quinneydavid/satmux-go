@@ -124,4 +124,6 @@ object RegionNames {
     )
 
     fun city(host: String): String = cities[host.substringBefore('.').lowercase()] ?: host
+
+    val all: Collection<String> get() = cities.values
 }

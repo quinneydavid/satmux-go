@@ -14,7 +14,7 @@ Kotlin and Jetpack Compose on the Rust app core. Android 8.0 or later (API 26), 
   (`rust/satmux-android/src/gateway.rs`) sends one HTTP request to the relay's tunnel gateway as
   TCP packets inside the tunnel and takes the answer out before the TUN.
 - Screens: first run (Scan QR Code, Paste Link; `satmux://` links open the app too), Home, Exit,
-  Settings, the VPN pages, Statistics, Diagnostics, Control Page, About.
+  Settings, the VPN pages, Statistics, Diagnostics, Connect On Demand, Control Page, About.
 - VPNs on this device (WireGuard and AmneziaWG): Android allows one VPN interface, so they run
   inside Satmux's. amneziawg-go (`apple/AmneziaWG`, the same code as the Apple apps) is built with
   the NDK as `libsatmuxawg.so`; the core opens it and, in Rust (`rust/satmux-android/src/vpns.rs`),
@@ -28,7 +28,17 @@ Kotlin and Jetpack Compose on the Rust app core. Android 8.0 or later (API 26), 
   DNS (`DNS = 198.51.100.53, corp.example`), go to that VPN's resolvers. The core readdresses the
   question and puts the system resolver's address back on the answer.
 
-Not yet: Fast Web (the local HTTPS proxy), Connect On Demand.
+- Connect On Demand (`OnDemand.kt`, rules in `OnDemandRules.kt`), as on the Apple apps: on every
+  Wi-Fi network except the listed ones, and on mobile data unless that is off. Disconnecting by
+  hand pauses it until the next Connect; Use Without Satmux skips that network until it changes.
+  A default-network callback acts while the app runs (the VPN keeps it running); a callback with a
+  PendingIntent the system keeps wakes `OnDemandReceiver` when it doesn't, but Android usually
+  refuses to start a VPN service from the background, so Always-on VPN (a row there opens the
+  system's VPN settings) is what keeps it up when the app is gone. Satmux never disconnects an
+  Always-on VPN itself. Wi-Fi names need location access, asked for on Add Current Network only;
+  in the background Android may not tell the name, and an unnamed Wi-Fi counts as untrusted.
+
+Not yet: Fast Web (the local HTTPS proxy).
 
 ## Build
 
@@ -41,7 +51,7 @@ Everything runs in Docker (`android/Dockerfile`: Rust nightly, cargo-ndk, Go, JD
 | `make android` | debug APK: `android/app/build/outputs/apk/debug/app-debug.apk` |
 | `make android-test` | Rust and Kotlin unit tests (the VPN path against a second amneziawg-go on loopback, direct and carried), then the core through JNI and through a descriptor against a relay |
 | `make android-lab` | the debug APK on a clean lab emulator: launch, screenshots, crash check |
-| `make android-lab-connect` | the app against a throwaway relay on a lab emulator |
+| `make android-lab-connect` | the app against a throwaway relay on a lab emulator, and Connect On Demand with Wi-Fi turned off and on |
 
 `make test` runs the JNI crate's tests and `satmux-android-probe` against a relay too (the VPN
 tests skip there: no `SATMUX_AWG_LIB`).

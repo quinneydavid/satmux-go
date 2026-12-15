@@ -142,9 +142,14 @@ each device and export it as a file or QR code. In the app: **Settings** › **A
   traffic through it.
 - Where UDP is blocked (common on planes), the VPN rides inside satmux.
 - On a network that blocks satmux, the app offers to use one of these VPNs instead.
+- **Your VPNs** on Home lists the VPNs that reach only some addresses, yours and your servers', each
+  with its addresses and a switch. A switch turned while disconnected applies at the next connect.
+- **Name:** filled in from the file name, else from the server's name (`k7xq2m9p4v.d.firewalla.example`
+  is Firewalla). A VPN can't share a name with an exit (Automatic, Home, a region, one of your
+  servers) or another VPN. VPNs named like one get " VPN" added once.
 
-The Home Network profile of earlier versions becomes a VPN named Home; Stealth Mode becomes that VPN
-as the exit.
+The Home Network profile of earlier versions becomes a VPN named Home VPN; Stealth Mode becomes that
+VPN as the exit.
 
 ## More servers
 
@@ -237,7 +242,8 @@ their exit (a profile that reaches everything), or reach its ranges whenever it 
    Reaches fills in from the profile. An OpenVPN profile that asks for a username and password shows
    **Username** and **Password**.
 3. Pick **Runs On** and the **Devices** that may use it, then click **Add VPN**. Within 15 seconds the
-   VPN reads **Connected**.
+   VPN reads **Connected**. Its name follows the same rule as in the apps: never an exit's or another
+   VPN's.
 4. Devices get the VPN in their link (`vpn=` parameter): send the link again after adding one.
 
 **Server Needs Update** means the server runs an older relay: update it. Profiles with more than one
@@ -279,6 +285,46 @@ At least 32 characters. Settings shows only whether it is set. Every call carrie
 The home server can't be removed. Anything else under `/api/automation/` answers 404, and a request
 with the login header is refused. Expose only `/api/automation/` without the login proxy; keep the
 rest of the page behind it. Limits: [SECURITY.md](SECURITY.md#automation-token).
+
+Behind a reverse proxy, set `SATMUX_TRUSTED_PROXIES` to the proxy's network, for example the
+ingress pod network:
+
+```bash
+-e SATMUX_TRUSTED_PROXIES="198.51.100.0/24"
+```
+
+Comma-separated CIDRs. satmuxctl then takes the caller's address from `X-Forwarded-For` for the
+limit on failed tries and the log. Unset, it uses the proxy's address and ignores the header.
+
+## API keys
+
+Keys for scripts and assistants (REST at `/api/v1/`, MCP at `/mcp`): [API.md](API.md). Create them
+on the page, under **API Keys**.
+
+Expose `/api/v1/` and `/mcp` without the login proxy, and remove the login header there: a request
+that carries `Remote-User` (or `SATMUX_UI_USER_HEADER`) is refused. Keep the rest of the page behind
+the login. With Traefik:
+
+```yaml
+http:
+  middlewares:
+    strip-remote-user:
+      headers:
+        customRequestHeaders:
+          Remote-User: ""    # an empty value removes the header
+  routers:
+    satmux-api:
+      rule: Host(`control.example.com`) && (PathPrefix(`/api/v1/`) || Path(`/api/v1`) || Path(`/mcp`))
+      middlewares: [strip-remote-user]
+      service: satmuxctl
+    satmux-page:
+      rule: Host(`control.example.com`)
+      middlewares: [your-login]
+      service: satmuxctl
+```
+
+With nginx: `proxy_set_header Remote-User "";` in a `location` for each path, without `auth_request`.
+The page shows the MCP address on its own host (`https://<control page>/mcp`).
 
 ## Travel router
 

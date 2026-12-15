@@ -43,13 +43,8 @@ struct StatisticsView: View {
                     if let relay = model.stats {
                         ServerList(stats: relay)
                     }
-                    Text("Live updates every second from this device. Last Hour comes from the server’s history.")
-                        .font(.footnote)
-                        .foregroundStyle(.secondary)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .padding(.horizontal, 16)
                 } else {
-                    Text("Connect to see statistics.")
+                    Text("Not connected.")
                         .foregroundStyle(.secondary)
                         .padding(.top, 40)
                 }
@@ -59,9 +54,9 @@ struct StatisticsView: View {
             .frame(maxWidth: .infinity)
         }
         .background(Self.groupedBackground)
-        .navigationTitle("Statistics")
-        .onAppear { controller.fastPolling = true }
-        .onDisappear { controller.fastPolling = false }
+        .navigationTitle("Details")
+        .onAppear { controller.beginFastPolling() }
+        .onDisappear { controller.endFastPolling() }
         .task(id: controller.stats?.statsURL ?? "") {
             await model.poll(statsURL: controller.stats?.statsURL)
         }
@@ -182,7 +177,7 @@ struct StatisticsView: View {
                 .liveXAxis()
                 .frame(height: 130)
                 .accessibilityLabel("Throughput over the last 60 seconds")
-                Legend(items: [("Download", Color.accentColor), ("Upload", Color.orange)], unit: "Mbit/s")
+                Legend(items: [("Download", Color.accentColor), ("Upload", Color.orange)], unit: "Mbps")
             case .hour:
                 if let series = model.stats?.series {
                     let perMinute = zip(series.tunBytes, series.wire).map { ($0 + $1) * 8 / 60 }
@@ -196,7 +191,7 @@ struct StatisticsView: View {
                     }
                     .frame(height: 130)
                     .accessibilityLabel("Average throughput per minute over the last hour")
-                    Legend(items: [("Download and upload", Color.accentColor)], unit: "Mbit/s")
+                    Legend(items: [("Download and upload", Color.accentColor)], unit: "Mbps")
                 } else {
                     Placeholder()
                 }
@@ -243,8 +238,7 @@ private struct CarrierList: View {
     let carriers: [CarrierPool.CarrierSnapshot]
 
     var body: some View {
-        GroupedList(header: "Carriers",
-                    footer: "Parallel TLS connections to the server. Traffic is spread across them; a slow or lost one is replaced automatically.") {
+        GroupedList(header: "Carriers") {
             ForEach(Array(carriers.enumerated()), id: \.offset) { _, carrier in
                 ListRow {
                     HStack(spacing: 8) {
@@ -264,9 +258,9 @@ private struct SessionList: View {
     let homeNetwork: Bool
 
     var body: some View {
-        GroupedList(header: "This Session", footer: nil) {
+        GroupedList(header: "This Session") {
             if let since = stats.connectedSince {
-                ListRow("Connected For", StatsFormat.duration(Date().timeIntervalSince1970 - since))
+                ListRow("Connected For", HomeStatsFormat.connectedFor(Date().timeIntervalSince1970 - since))
             }
             ListRow("Packets", "\(stats.packetsUp.formatted()) ↑ · \(stats.packetsDown.formatted()) ↓")
             if stats.streamsOpened > 0 {
@@ -287,7 +281,7 @@ private struct ServerList: View {
     let stats: RelayStats
 
     var body: some View {
-        GroupedList(header: "Server", footer: nil) {
+        GroupedList(header: "Server") {
             ListRow("Uptime", StatsFormat.duration(TimeInterval(stats.uptime)))
             ListRow("Handshakes", stats.window.handshakes.formatted())
             ListRow("Failed Logins", stats.window.authFailures.formatted())
@@ -381,7 +375,6 @@ private struct Placeholder: View {
 
 private struct GroupedList<Content: View>: View {
     let header: String
-    let footer: String?
     @ViewBuilder let content: () -> Content
 
     var body: some View {
@@ -389,9 +382,6 @@ private struct GroupedList<Content: View>: View {
             Text(header.uppercased()).font(.footnote).foregroundStyle(.secondary).padding(.horizontal, 16).padding(.top, 12)
             VStack(spacing: 0) { content() }
                 .background(RoundedRectangle(cornerRadius: 12).fill(CardColor.fill))
-            if let footer = footer {
-                Text(footer).font(.footnote).foregroundStyle(.secondary).padding(.horizontal, 16)
-            }
         }
     }
 }
@@ -460,7 +450,10 @@ final class RelayStatsModel: ObservableObject {
             return
         }
         #endif
-        guard let base = statsURL, let url = RelayStats.endpoint(statsURL: base, minutes: 60) else { return }
+        guard let base = statsURL, let url = RelayStats.endpoint(statsURL: base, minutes: 60) else {
+            stats = nil
+            return
+        }
         while !Task.isCancelled {
             await load(url)
             try? await Task.sleep(nanoseconds: 10_000_000_000)
@@ -484,28 +477,5 @@ final class RelayStatsModel: ObservableObject {
         } catch {
             self.error = error.localizedDescription
         }
-    }
-}
-
-enum StatsFormat {
-    static func bytes(_ value: Double) -> String {
-        ByteCountFormatter.string(fromByteCount: Int64(value.rounded()), countStyle: .decimal)
-    }
-
-    static func ms(_ value: Double) -> String {
-        value >= 1000 ? String(format: "%.2f s", value / 1000) : "\(Int(value.rounded())) ms"
-    }
-
-    static func mbps(_ bitsPerSecond: Double) -> String {
-        bitsPerSecond >= 1e6 ? String(format: "%.1f Mbit/s", bitsPerSecond / 1e6) : String(format: "%.0f kbit/s", bitsPerSecond / 1e3)
-    }
-
-    static func duration(_ seconds: TimeInterval) -> String {
-        if seconds < 1 { return "< 1 s" }
-        let formatter = DateComponentsFormatter()
-        formatter.allowedUnits = seconds >= 3600 ? [.day, .hour, .minute] : [.minute, .second]
-        formatter.unitsStyle = .abbreviated
-        formatter.maximumUnitCount = 2
-        return formatter.string(from: seconds) ?? "\(Int(seconds)) s"
     }
 }

@@ -28,7 +28,7 @@ struct ContentView: View {
 
 /// The screens pushed from Home and Settings.
 enum Screen: Hashable {
-    case exit, allRegions, settings, statistics, diagnostics, onDemand, speedTest, controlPage, about
+    case exit, allRegions, settings, details, diagnostics, onDemand, speedTest, controlPage, about
     case vpn(String)
     case relayVPN(String)
 
@@ -37,7 +37,7 @@ enum Screen: Hashable {
         case .exit: ExitView()
         case .allRegions: AllRegionsView()
         case .settings: SettingsView()
-        case .statistics: StatisticsView()
+        case .details: StatisticsView()
         case .diagnostics: DiagnosticsView()
         case .onDemand: OnDemandView()
         case .speedTest: SpeedTestView()
@@ -49,21 +49,34 @@ enum Screen: Hashable {
     }
 }
 
-/// Status, the exit, Connect, three tiles, Statistics.
+/// Status, live throughput and tiles (while connected), Your VPNs, Details.
 struct HomeView: View {
     @EnvironmentObject var controller: TunnelController
+    @StateObject private var relayStats = RelayStatsModel()
     let open: (Screen) -> Void
+
+    private var showLive: Bool { controller.isConnected && !controller.cantConnect }
 
     var body: some View {
         Form {
             StatusCard { open(.exit) }
-            Section {
-                StatTiles()
+            if showLive {
+                Section {
+                    LiveStatsCard(samples: controller.live)
+                }
+                Section {
+                    HomeStatTiles(
+                        latency: controller.isDirect ? nil : controller.stats?.rttMs.map(StatsFormat.ms),
+                        saved: HomeStatsFormat.savedPercent(relayStats.stats?.window.compressionSavedShare),
+                        connectedFor: controller.stats?.connectedSince.map {
+                            HomeStatsFormat.connectedFor(Date().timeIntervalSince1970 - $0)
+                        }
+                    )
+                }
             }
+            YourVPNsSection()
             Section {
-                NavigationLink("Statistics", value: Screen.statistics)
-            } footer: {
-                if let line = controller.homeNetworkLine { Text(line) }
+                NavigationLink("Details", value: Screen.details)
             }
             MessageSection()
         }
@@ -77,7 +90,12 @@ struct HomeView: View {
                 .accessibilityLabel("Settings")
             }
         }
+        .onAppear { controller.beginFastPolling() }
+        .onDisappear { controller.endFastPolling() }
         .task { await controller.measureLatencies() }
+        .task(id: showLive ? (controller.stats?.statsURL ?? "") : "") {
+            await relayStats.poll(statsURL: showLive ? controller.stats?.statsURL : nil)
+        }
     }
 }
 
@@ -168,28 +186,46 @@ struct ConnectButton: View {
     }
 }
 
-/// Download, Upload, Quality.
-struct StatTiles: View {
+/// The VPNs that reach only some addresses, each with its switch. Hidden when there are none.
+struct YourVPNsSection: View {
     @EnvironmentObject var controller: TunnelController
 
     var body: some View {
-        HStack(spacing: 0) {
-            tile("Download", controller.isConnected ? controller.live.last.map { StatsFormat.mbps($0.downBps) } : nil)
-            Divider()
-            tile("Upload", controller.isConnected ? controller.live.last.map { StatsFormat.mbps($0.upBps) } : nil)
-            Divider()
-            tile("Quality", controller.quality?.rawValue)
+        let rows = controller.yourVPNRows
+        if !rows.isEmpty {
+            Section("Your VPNs") {
+                ForEach(rows) { YourVPNToggle(row: $0) }
+            }
         }
-        .padding(.vertical, 4)
+    }
+}
+
+/// A VPN's name, its addresses or state, and its switch.
+struct YourVPNToggle: View {
+    @EnvironmentObject var controller: TunnelController
+    let row: YourVPNRow
+    var compact = false
+
+    var body: some View {
+        Toggle(isOn: Binding(get: { row.on }, set: { controller.setYourVPN(row, on: $0) })) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(row.name).font(compact ? .callout : .body).lineLimit(1)
+                Text(row.detail)
+                    .font(compact ? .caption : .subheadline)
+                    .foregroundStyle(color)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+            }
+        }
+        .disabled(!row.enabled)
     }
 
-    private func tile(_ title: String, _ value: String?) -> some View {
-        VStack(spacing: 2) {
-            Text(title).font(.caption).foregroundStyle(.secondary)
-            Text(value ?? "–").font(.headline).monospacedDigit().lineLimit(1).minimumScaleFactor(0.7)
+    private var color: Color {
+        switch row.tone {
+        case .primary: return .primary
+        case .secondary: return .secondary
+        case .alert: return .red
         }
-        .frame(maxWidth: .infinity)
-        .accessibilityElement(children: .combine)
     }
 }
 

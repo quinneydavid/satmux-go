@@ -76,7 +76,13 @@ class TunnelService : VpnService() {
     private var gatewayTimer: ScheduledFuture<*>? = null
     private var session: String? = null
     private var vpnChecked = 0L
+    private var statsChecked = 0L
     private var regionsAsked: String? = null
+
+    override fun onCreate() {
+        super.onCreate()
+        OnDemand.start(this)
+    }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
@@ -112,6 +118,7 @@ class TunnelService : VpnService() {
             return
         }
         if (!wasHolding) TunnelState.set(Phase.CONNECTING)
+        TunnelState.alwaysOn = Build.VERSION.SDK_INT >= 29 && isAlwaysOn
         val p = try {
             Profile.of(ProfileInfo.parse(SatmuxCore.profile(link)), LinkInfo.parse(link))
         } catch (e: IllegalArgumentException) {
@@ -362,7 +369,7 @@ class TunnelService : VpnService() {
         interfaceFd = fd
         endHold()
         up = true
-        TunnelState.set(Phase.CONNECTED)
+        TunnelState.set(Status(Phase.CONNECTED, direct = true, directSince = System.currentTimeMillis() / 1000.0))
         watchNetwork()
         startGateway()
         return true
@@ -449,6 +456,7 @@ class TunnelService : VpnService() {
             gatewayTimer?.cancel(false)
             gatewayTimer = null
             session = null
+            statsChecked = 0L
         }
     }
 
@@ -463,6 +471,9 @@ class TunnelService : VpnService() {
         if (regionsAsked != now && p.regions.isNotEmpty()) {
             regionsAsked = now
             fetchRegions()
+        }
+        if (statsChecked == 0L || System.currentTimeMillis() - statsChecked >= 10_000) {
+            fetchRelayStats()
         }
         if (p.relayVPNs.none { it.server.equals(relay, true) }) return
         if (now != session) {
@@ -530,6 +541,14 @@ class TunnelService : VpnService() {
         }
     }
 
+    private fun fetchRelayStats() {
+        statsChecked = System.currentTimeMillis()
+        val (status, body) = request("GET", "stats.json?minutes=60", "")
+        if (status != 200) return
+        val share = RelayStatsSummary.parseCompressionSavedShare(body)
+        TunnelState.server { it.copy(compressionSavedShare = share) }
+    }
+
     private fun fetchRegions() {
         val (status, body) = request("GET", "regions.json", "")
         if (status != 200) return
@@ -570,6 +589,7 @@ class TunnelService : VpnService() {
     private fun finish(message: String?) {
         stopTunnel()
         TunnelState.set(Phase.DISCONNECTED, message)
+        TunnelState.alwaysOn = false
         stopSelf()
     }
 
@@ -602,7 +622,14 @@ class TunnelService : VpnService() {
         serverDnsRules = emptyList()
         resolvers = emptyList()
         up = false
-        TunnelState.server { it.copy(relayVPNStates = emptyMap(), message = null, deviceVPNStates = emptyMap()) }
+        TunnelState.server {
+            it.copy(
+                relayVPNStates = emptyMap(),
+                message = null,
+                deviceVPNStates = emptyMap(),
+                compressionSavedShare = null,
+            )
+        }
     }
 
     companion object {

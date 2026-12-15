@@ -25,6 +25,8 @@ pub struct Config {
     pub carriers: usize,
     /// Routing table for the default route through the device (0: none).
     pub table: u32,
+    /// A VPN on the server to choose as the exit (its id), through the server's tunnel gateway.
+    pub vpn_exit: Option<String>,
 }
 
 /// What the router page sees (the status file's "udp").
@@ -169,10 +171,24 @@ impl Link {
 fn control(cfg: Config, engine: Engine, rx: mpsc::Receiver<String>, status: &Status) {
     let mut link = Link::default();
     let mut last_stats = Instant::now() - Duration::from_secs(10);
+    // the VPN exit: chosen again each time the device comes up or gets a new address
+    let selector = cfg.vpn_exit.as_ref().and_then(|id| {
+        crate::gateway::Selector::start(id.clone(), Some(cfg.name.clone()))
+            .map_err(|e| log(&format!("vpn: {e}")))
+            .ok()
+    });
+    let mut gateway = None;
     loop {
         let now = Instant::now();
         let actions = match rx.recv_timeout(Duration::from_secs(1)) {
-            Ok(ev) => link.event(&ev, now),
+            Ok(ev) => {
+                if let Ok(v) = serde_json::from_str::<Value>(&ev) {
+                    if matches!(v["type"].as_str(), Some("config" | "config_change")) {
+                        gateway = crate::gateway::target(&v["config"]).or(gateway);
+                    }
+                }
+                link.event(&ev, now)
+            }
             Err(mpsc::RecvTimeoutError::Timeout) => link.tick(now).into_iter().collect(),
             Err(mpsc::RecvTimeoutError::Disconnected) => return,
         };
@@ -187,6 +203,9 @@ fn control(cfg: Config, engine: Engine, rx: mpsc::Receiver<String>, status: &Sta
                     )),
                     Action::Up => log(&format!("udp: {} up, LAN UDP through the relay", cfg.name)),
                     Action::Down => log(&format!("udp: {} down, LAN UDP direct", cfg.name)),
+                }
+                if let (Action::Up, Some(sel), Some(gw)) = (&a, &selector, gateway) {
+                    sel.send(gw);
                 }
             }
         }

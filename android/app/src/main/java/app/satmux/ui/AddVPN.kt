@@ -10,11 +10,11 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.input.KeyboardType
 import app.satmux.AppModel
 import app.satmux.CidrList
-import app.satmux.IPv4Prefix
+import app.satmux.VPNNaming
 import app.satmux.WireGuardConfig
 
 /** Add VPN: where the config is, then its name and what it reaches, filled in from the config. */
-class AddVPNState {
+class AddVPNState(private val taken: () -> List<String> = { emptyList() }) {
     var text by mutableStateOf<String?>(null)
     var parsed by mutableStateOf<WireGuardConfig?>(null)
     var name by mutableStateOf("")
@@ -32,8 +32,7 @@ class AddVPNState {
         error = null
         text = candidate
         parsed = config
-        val hostName = config.server?.takeIf { IPv4Prefix.parseAddress(it) == null && !it.contains(':') }?.let { WireGuardConfig.niceName(it) }
-        name = fileName?.let { WireGuardConfig.niceName(it) } ?: hostName ?: "VPN"
+        name = VPNNaming.free(VPNNaming.suggestedName(config.server, fileName), taken())
         addresses = config.ipv4AllowedIPs.joinToString(", ")
         dns = config.dns.joinToString(", ")
     }
@@ -52,8 +51,11 @@ fun AddVPNScreen(model: AppModel, state: AddVPNState, onScan: () -> Unit, onFile
             state.error = "Address not valid."
             return
         }
-        model.addVPN(text, config, state.name.trim(), reaches, servers)
-        onClose()
+        if (VPNNaming.isTaken(state.name, model.vpnNamesTaken())) {
+            state.error = "Name already used."
+            return
+        }
+        if (model.addVPN(text, config, state.name.trim(), reaches, servers)) onClose()
     }
     Page("Add VPN", onBack = onClose, actions = {
         TextButton(onClick = ::add, enabled = parsed != null && state.name.isNotBlank()) { Text("Add") }
@@ -68,7 +70,7 @@ fun AddVPNScreen(model: AppModel, state: AddVPNState, onScan: () -> Unit, onFile
             }
         } else {
             Section {
-                FieldRow("Name", state.name, "Home", { state.name = it }, keyboard = KeyboardType.Text)
+                FieldRow("Name", state.name, "Required", { state.name = it }, keyboard = KeyboardType.Text)
                 RowDivider()
                 ValueRow("Type", parsed.typeName)
                 RowDivider()

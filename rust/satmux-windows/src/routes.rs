@@ -3,6 +3,7 @@
 
 use std::net::Ipv4Addr;
 
+use crate::network::Outside;
 use crate::{TunnelConfig, HOLD_ADDRESS, ULA6};
 
 fn strings(v: &[&str]) -> Vec<String> {
@@ -17,16 +18,19 @@ pub fn mask(prefix: u8) -> Ipv4Addr {
     })
 }
 
-/// The commands that put the adapter in place: its address, MTU and DNS; all IPv4 through it as
-/// two /1 routes (more specific than the default route, less than the LAN's own subnets, which
-/// stay direct); the relays' addresses through the original gateway; IPv6 into the adapter.
-/// `ifindex` is the adapter's interface index, `gateway` the default route's next hop before.
-pub fn up_commands(
-    cfg: &TunnelConfig,
-    ifindex: u32,
-    gateway: Option<Ipv4Addr>,
-    relays: &[Ipv4Addr],
-) -> Vec<Vec<String>> {
+/// The commands that put the adapter in place: its address, MTU and DNS ([`adapter_commands`]);
+/// the routes outside it ([`Outside::up`]: the relays through the original gateway, the local
+/// network, the travel router's page); then all IPv4 through it as two /1 routes (more specific
+/// than the default route, less than the LAN's own subnets) and IPv6 into it.
+pub fn up_commands(cfg: &TunnelConfig, ifindex: u32, outside: &Outside) -> Vec<Vec<String>> {
+    let mut out = adapter_commands(cfg, ifindex);
+    out.extend(outside.up(ifindex));
+    out.extend(catch_all(ifindex));
+    out
+}
+
+/// The adapter's address, MTU and DNS servers from the relay's settings.
+pub fn adapter_commands(cfg: &TunnelConfig, ifindex: u32) -> Vec<Vec<String>> {
     let i = ifindex.to_string();
     let mut out = vec![
         strings(&[
@@ -53,8 +57,6 @@ pub fn up_commands(
         ]),
     ];
     out.extend(dns_commands(ifindex, &cfg.dns));
-    out.extend(relay_routes(gateway, relays));
-    out.extend(catch_all(ifindex));
     out
 }
 
@@ -149,8 +151,7 @@ fn catch_all(ifindex: u32) -> Vec<Vec<String>> {
     ]
 }
 
-/// What [`up_commands`] and [`hold_commands`] added outside the adapter (the adapter's own routes
-/// go with it).
+/// The host routes [`relay_routes`] added (the VPN servers').
 pub fn down_commands(relays: &[Ipv4Addr]) -> Vec<Vec<String>> {
     relays
         .iter()
@@ -246,13 +247,10 @@ pub fn alone_commands(
     out
 }
 
-/// Can't Connect: everything into the adapter, where it is dropped, except the relays (so they can
-/// be tried again) and the local network.
-pub fn hold_commands(
-    ifindex: u32,
-    gateway: Option<Ipv4Addr>,
-    relays: &[Ipv4Addr],
-) -> Vec<Vec<String>> {
+/// Can't Connect: everything into the adapter, where it is dropped, except what `outside` keeps
+/// out (the relays, so they can be tried again, and the travel router's page) and the local
+/// network.
+pub fn hold_commands(ifindex: u32, outside: &Outside) -> Vec<Vec<String>> {
     let mut out = vec![strings(&[
         "netsh",
         "interface",
@@ -265,7 +263,7 @@ pub fn hold_commands(
         "mask=255.255.255.255",
         "gateway=none",
     ])];
-    out.extend(relay_routes(gateway, relays));
+    out.extend(outside.up(ifindex));
     out.extend(catch_all(ifindex));
     out
 }
@@ -329,53 +327,8 @@ pub fn local_subnets(route_print: &str, local: Ipv4Addr) -> Vec<(Ipv4Addr, u8)> 
     out
 }
 
-/// Allow Local Network Access off: the local subnets into the adapter as two halves each (more
-/// specific than their on-link routes), the gateway itself kept on-link so the relays stay
-/// reachable. [`lan_down_commands`] takes it back.
-pub fn lan_commands(
-    subnets: &[(Ipv4Addr, u8)],
-    ifindex: u32,
-    route: DefaultRoute,
-) -> Vec<Vec<String>> {
-    let mut out = vec![strings(&[
-        "route",
-        "add",
-        &route.gateway.to_string(),
-        "mask",
-        "255.255.255.255",
-        &route.local.to_string(),
-        "metric",
-        "1",
-    ])];
-    for (net, half) in halves(subnets) {
-        out.push(strings(&[
-            "netsh",
-            "interface",
-            "ipv4",
-            "add",
-            "route",
-            &format!("{net}/{half}"),
-            &format!("interface={ifindex}"),
-            "metric=1",
-            "store=active",
-        ]));
-    }
-    out
-}
-
-/// What [`lan_commands`] added outside the adapter.
-pub fn lan_down_commands(route: DefaultRoute) -> Vec<Vec<String>> {
-    vec![strings(&[
-        "route",
-        "delete",
-        &route.gateway.to_string(),
-        "mask",
-        "255.255.255.255",
-        &route.local.to_string(),
-    ])]
-}
-
-fn halves(subnets: &[(Ipv4Addr, u8)]) -> Vec<(Ipv4Addr, u8)> {
+/// Each subnet as its two halves (more specific than its on-link route).
+pub fn halves(subnets: &[(Ipv4Addr, u8)]) -> Vec<(Ipv4Addr, u8)> {
     subnets
         .iter()
         .flat_map(|(net, p)| {
@@ -396,6 +349,16 @@ mod tests {
 
     const ROUTE_PRINT: &str = "IPv4 Route Table\n===\nActive Routes:\nNetwork Destination        Netmask          Gateway       Interface  Metric\n          0.0.0.0          0.0.0.0      198.51.100.1    198.51.100.20     35\n          0.0.0.0          0.0.0.0      192.0.2.1       192.0.2.50        25\n        127.0.0.0        255.0.0.0         On-link         127.0.0.1    331\n        192.0.2.0    255.255.255.0         On-link        192.0.2.50    281\n       192.0.2.50  255.255.255.255         On-link        192.0.2.50    281\n      192.0.2.255  255.255.255.255         On-link        192.0.2.50    281\n     198.51.100.0    255.255.255.0         On-link     198.51.100.20    291\n        224.0.0.0        240.0.0.0         On-link        192.0.2.50    281\n";
 
+    fn outside(gw: Ipv4Addr, local: Ipv4Addr, allow_local: bool) -> Outside {
+        Outside {
+            route: DefaultRoute { gateway: gw, local },
+            bypass: vec![Ipv4Addr::new(203, 0, 113, 9)],
+            subnets: vec![(Ipv4Addr::new(198, 51, 100, 0), 24)],
+            allow_local,
+            router_page: None,
+        }
+    }
+
     #[test]
     fn routes_send_everything_through_the_adapter_except_the_relay() {
         let c = TunnelConfig::parse(
@@ -403,7 +366,12 @@ mod tests {
         )
         .unwrap();
         let relay = [Ipv4Addr::new(203, 0, 113, 9)];
-        let up = up_commands(&c, 42, Some(Ipv4Addr::new(198, 51, 100, 1)), &relay);
+        let o = outside(
+            Ipv4Addr::new(198, 51, 100, 1),
+            Ipv4Addr::new(198, 51, 100, 20),
+            true,
+        );
+        let up = up_commands(&c, 42, &o);
         let lines: Vec<String> = up.iter().map(|c| c.join(" ")).collect();
         assert!(lines.contains(&"netsh interface ipv4 set address name=42 source=static address=192.0.2.7 mask=255.255.255.0 gateway=none".into()));
         assert!(lines
@@ -427,27 +395,32 @@ mod tests {
         assert!(r < d);
         // no LAN routes: the LAN's own subnets are more specific than /1 and stay direct
         assert!(!lines.iter().any(|l| l.contains("0.0.0.0/0")));
+        assert!(!lines.iter().any(|l| l.contains("198.51.100.0/25")));
         assert_eq!(
             down_commands(&relay)[0].join(" "),
             "route delete 203.0.113.9 mask 255.255.255.255"
         );
-        // without a known gateway, no relay route (and nothing would work anyway; the caller refuses)
-        assert!(!up_commands(&c, 42, None, &relay)
-            .iter()
-            .any(|c| c[0] == "route"));
+        assert_eq!(adapter_commands(&c, 42).len(), 4);
     }
 
     #[test]
     fn holding_traffic() {
-        let relay = [Ipv4Addr::new(203, 0, 113, 9)];
-        let lines: Vec<String> = hold_commands(7, Some(Ipv4Addr::new(192, 0, 2, 1)), &relay)
-            .iter()
-            .map(|c| c.join(" "))
-            .collect();
+        let mut o = outside(
+            Ipv4Addr::new(192, 0, 2, 1),
+            Ipv4Addr::new(192, 0, 2, 50),
+            true,
+        );
+        o.router_page = Some(Ipv4Addr::new(192, 0, 2, 1));
+        let lines: Vec<String> = hold_commands(7, &o).iter().map(|c| c.join(" ")).collect();
         assert_eq!(lines[0], format!("netsh interface ipv4 set address name=7 source=static address={HOLD_ADDRESS} mask=255.255.255.255 gateway=none"));
         assert_eq!(
             lines[1],
             "route add 203.0.113.9 mask 255.255.255.255 192.0.2.1 metric 1"
+        );
+        // the travel router's page stays reachable while traffic is held
+        assert_eq!(
+            lines[2],
+            "route add 192.0.2.1 mask 255.255.255.255 192.0.2.50 metric 1"
         );
         assert!(lines.iter().any(|l| l.contains("0.0.0.0/1 interface=7")));
         assert!(lines.iter().any(|l| l.contains("8000::/1 interface=7")));
@@ -462,10 +435,14 @@ mod tests {
         assert_eq!(default_gateway("nothing"), None);
         let subnets = local_subnets(ROUTE_PRINT, r.local);
         assert_eq!(subnets, vec![(Ipv4Addr::new(192, 0, 2, 0), 24)]);
-        let lines: Vec<String> = lan_commands(&subnets, 42, r)
-            .iter()
-            .map(|c| c.join(" "))
-            .collect();
+        let o = Outside {
+            route: r,
+            bypass: vec![],
+            subnets,
+            allow_local: false,
+            router_page: None,
+        };
+        let lines: Vec<String> = o.up(42).iter().map(|c| c.join(" ")).collect();
         assert_eq!(
             lines,
             [
@@ -475,7 +452,7 @@ mod tests {
             ]
         );
         assert_eq!(
-            lan_down_commands(r)[0].join(" "),
+            o.down(42)[0].join(" "),
             "route delete 192.0.2.1 mask 255.255.255.255 192.0.2.50"
         );
         assert_eq!(mask(24), Ipv4Addr::new(255, 255, 255, 0));

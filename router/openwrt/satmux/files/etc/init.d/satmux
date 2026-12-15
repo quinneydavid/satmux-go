@@ -2,8 +2,10 @@
 # satmux router service: the client with transparent TCP for the listed LAN networks (and UDP on a TUN
 # device with the Rust client), carriers bonded over the uplinks that are up. Mode "off" stops satmux.
 # A network with an `option exit` (the second network, uci name "shared") gets a second client on its
-# own port and TUN device, pinned to its exit: 'home' (the profile's own relay) or one of your servers
-# (its name in the profile's srv= list).
+# own port and TUN device, pinned to its exit: 'home' (the profile's own relay), one of your servers
+# (its name in the profile's srv= list) or 'vpn:<id>', a VPN on one of them that carries everything (the
+# profile's vpn= list): then all of that network's traffic goes into its TUN device, and the client
+# chooses the VPN as its exit on the server's tunnel gateway.
 USE_PROCD=1
 EXTRA_COMMANDS="lan_devices"
 EXTRA_HELP="	lan_devices	print the LAN devices whose TCP goes through satmux"
@@ -58,12 +60,17 @@ home_exit_on() {
 nft_apply() {
 	# <transparent port> <LAN devices> [TUN device: UDP through satmux too] [vpn: 1 = UDP and VPN rules on]
 	# [home port] [home LAN devices] [home TUN device]: the -home network's client
-	local port="$1" devs="$2" tun="${3:-}" vpn="${4:-1}" hport="${5:-}" hdevs="${6:-}" htun="${7:-}"
-	local set="" hset="" all="" udp="" gp="" htcp="" mark_rules="" path_rules="" masq=""
+	# [home VPN: 1 = all of the -home network's traffic into its TUN device, nothing direct]
+	local port="$1" devs="$2" tun="${3:-}" vpn="${4:-1}" hport="${5:-}" hdevs="${6:-}" htun="${7:-}" hall="${8:-}"
+	local set="" hset="" all="" rset="" udp="" gp="" htcp="" mark_rules="" path_rules="" masq=""
 	for d in $devs; do set="${set:+$set, }\"$d\""; done
 	for d in $hdevs; do hset="${hset:+$hset, }\"$d\""; done
 	all="$set${set:+${hset:+, }}$hset"
 	[ -n "$all" ] || return 0
+	[ -n "$htun" ] && [ -n "$hset" ] || hall=""
+	# the networks whose QUIC and GlobalProtect UDP are refused (stream mode); not one on a VPN exit
+	rset=$all
+	[ -n "$hall" ] && rset=$set
 	# LAN UDP to the internet -> a TUN device (policy routing on the mark). A flow keeps the path
 	# it started on (conntrack mark: the TUN's mark = satmux, 0x5a03 direct). Without the device, or
 	# with it down, the table has no route and UDP leaves directly.
@@ -77,7 +84,14 @@ nft_apply() {
 		masq="${masq:+$masq, }\"$3\""
 	}
 	[ -n "$tun" ] && [ -n "$set" ] && udp_mark "$set" "$UDP_MARK" "$tun"
-	[ -n "$htun" ] && [ -n "$hset" ] && udp_mark "$hset" "$HOME_MARK" "$htun"
+	if [ -n "$hall" ]; then
+		# a VPN exit: everything to the internet into the TUN device; with it down, nothing leaves
+		mark_rules="$mark_rules
+		iifname { $hset } ip daddr != @private4 fib daddr type != local meta mark & 0xffff != 0x5a01 meta mark set meta mark & 0xffff0000 | $HOME_MARK"
+		masq="${masq:+$masq, }\"$htun\""
+	elif [ -n "$htun" ] && [ -n "$hset" ]; then
+		udp_mark "$hset" "$HOME_MARK" "$htun"
+	fi
 	[ -n "$masq" ] && udp="
 	chain udp_mark {
 		type filter hook prerouting priority mangle + 1; policy accept;$mark_rules
@@ -89,10 +103,14 @@ nft_apply() {
 		type nat hook postrouting priority srcnat; policy accept;
 		oifname { $masq } masquerade
 	}"
+	local quic=""
+	[ -n "$rset" ] && quic="
+		# QUIC cannot ride stream mode: refuse it so browsers fall back to TCP at once
+		iifname { $rset } ip daddr != @private4 meta mark & 0xffff != 0x5a01 udp dport 443 reject"
 	# VPN rules: refuse GlobalProtect's IPsec channel so it uses its TLS connection (a stream)
-	[ "$vpn" = 1 ] && gp="
-		iifname { $all } ip daddr != @private4 meta mark & 0xffff != 0x5a01 udp dport 4501 reject"
-	[ -n "$hset" ] && htcp="
+	[ "$vpn" = 1 ] && [ -n "$rset" ] && gp="
+		iifname { $rset } ip daddr != @private4 meta mark & 0xffff != 0x5a01 udp dport 4501 reject"
+	[ -n "$hset" ] && [ -z "$hall" ] && htcp="
 		iifname { $hset } ip daddr != @private4 meta mark & 0xffff != 0x5a01 meta l4proto tcp redirect to :$hport"
 	local mtcp=""
 	[ -n "$set" ] && mtcp="
@@ -108,8 +126,7 @@ table inet $NFT_TABLE {
 		# (login mode marks packets 0x5a01: those leave through one uplink directly, see login.sh)
 $mtcp
 $htcp
-		# QUIC cannot ride stream mode: refuse it so browsers fall back to TCP at once
-		iifname { $all } ip daddr != @private4 meta mark & 0xffff != 0x5a01 udp dport 443 reject
+$quic
 $gp
 	}$udp
 }
@@ -117,6 +134,8 @@ NFT
 	# each client adds "default dev <its TUN>" to its table while a carrier is ready
 	[ -n "$tun" ] && [ -n "$set" ] && ip rule add fwmark "$UDP_MARK/0xffff" table "$UDP_TABLE" priority 101
 	[ -n "$htun" ] && [ -n "$hset" ] && ip rule add fwmark "$HOME_MARK/0xffff" table "$HOME_TABLE" priority 102
+	# a VPN exit: with the client's route gone, the -home network's packets stop here
+	[ -n "$hall" ] && ip route replace unreachable default metric 4096 table "$HOME_TABLE"
 	return 0
 }
 
@@ -125,6 +144,7 @@ nft_clear() {
 	while ip rule del fwmark "$UDP_MARK/0xffff" table "$UDP_TABLE" 2>/dev/null; do :; done
 	while ip rule del fwmark "$UDP_MARK" table "$UDP_TABLE" 2>/dev/null; do :; done   # 0.8.5
 	while ip rule del fwmark "$HOME_MARK/0xffff" table "$HOME_TABLE" 2>/dev/null; do :; done
+	ip route del unreachable default metric 4096 table "$HOME_TABLE" 2>/dev/null || true
 }
 # Per-device bytes (the Devices page) and Pause Internet. Counted before the satmux redirect, so
 # traffic carried by satmux counts too. Kept across satmux restarts; paused devices come from uci.
@@ -185,17 +205,27 @@ start_service() {
 	[ "$client" != python ] && [ -x /usr/bin/satmux-client ] || client=python
 	[ "$client" != python ] && [ "$vpn" = 1 ] && [ -c /dev/net/tun ] && tun=$TUN
 	# the second network: its own client on its exit (needs the Rust client)
-	local hport="" hdevs="" htun="" mdevs hprofile=""
+	local hport="" hdevs="" htun="" mdevs hprofile="" hexit hvpn=""
 	mdevs=$(lan_devices)
 	if home_exit_on; then
 		if [ "$client" != python ]; then
 			hport=$HOME_PORT; hdevs=$(lan_devices home); mdevs=$(lan_devices main)
 			[ -n "$tun" ] && htun=$HOME_TUN
+			# one relay only: the second network's exit (the home relay, or one of your servers)
+			hexit=$(uci -q get satmux.shared.exit)
+			hprofile=$(exit_profile "$profile" "$hexit")
+			if [ -z "$hprofile" ]; then
+				hprofile=$(home_profile "$profile")
+			elif [ -n "$(exit_vpn "$profile" "$hexit")" ]; then
+				hvpn=${hexit#vpn:}
+				# a VPN exit carries packets: it needs the TUN device
+				[ -n "$htun" ] || { hvpn=""; logger -t satmux "second network: its VPN needs UDP through satmux (option vpn)"; }
+			fi
 		else
 			logger -t satmux "second network: exits at the nearest relay (the Python client has no second instance)"
 		fi
 	fi
-	nft_apply "$port" "$mdevs" "$tun" "$vpn" "$hport" "$hdevs" "$htun"
+	nft_apply "$port" "$mdevs" "$tun" "$vpn" "$hport" "$hdevs" "$htun" "${hvpn:+1}"
 	procd_open_instance main
 	# the key goes in the environment (readable by root only), not argv (any process can read that)
 	procd_set_param env SATMUX_PROFILE="$profile" OPENSSL_CONF=/usr/share/satmux/openssl.cnf
@@ -214,12 +244,10 @@ start_service() {
 	procd_close_instance
 	[ -n "$hport" ] || return 0
 	procd_open_instance home
-	# one relay only: the second network's exit (the home relay, or one of your servers)
-	hprofile=$(exit_profile "$profile" "$(uci -q get satmux.shared.exit)")
-	[ -n "$hprofile" ] || hprofile=$(home_profile "$profile")
 	procd_set_param env SATMUX_PROFILE="$hprofile" OPENSSL_CONF=/usr/share/satmux/openssl.cnf
 	procd_set_param command /usr/bin/satmux-client client
 	[ -n "$htun" ] && procd_append_param command --tun "$htun" --tun-table "$HOME_TABLE"
+	[ -n "$hvpn" ] && procd_append_param command --vpn-exit "$hvpn"
 	procd_append_param command --carriers "$(( (carriers + 1) / 2 ))" --transparent-port "$hport" --listen 127.0.0.1 \
 		--socks-port 0 --http-port 0 --status-file /tmp/satmux-status-home.json
 	[ -n "$uplinks" ] && procd_append_param command --bind-iface "$uplinks"
@@ -234,12 +262,24 @@ home_profile() {
 	echo "$1" | sed -e 's/&relay=[^&]*//g' -e 's/?relay=[^&]*&/?/' -e 's/?relay=[^&]*$//'
 }
 
+exit_vpn() {
+	# <profile> <exit>: for "vpn:<id>", the server that VPN runs on when the profile lists it and it
+	# carries everything (vpn=<server>~<id>~<label>~1~<cidrs>); else nothing
+	local id="${2#vpn:}"
+	[ "$id" != "$2" ] || return 0
+	case "$id" in ''|*[!a-z0-9]*) return 0 ;; esac
+	echo "$1" | tr '?&' '\n\n' | awk -F'~' -v id="$id" 'NF >= 5 && /^vpn=/ && $2 == id && $(NF - 1) == "1" { print substr($1, 5); exit }'
+}
+
 exit_profile() {
 	# <profile> <exit>: the second network's client. "home": the profile's own relay; else one of your
 	# servers, srv=<exit>:port~pin~label -> satmux://key@<exit>:port?pin=..&name=..&proto=5&kd=1 (with kd=1
-	# the client derives that server's key from its name). A server no longer in the profile: home.
+	# the client derives that server's key from its name); "vpn:<id>": the server that VPN runs on. A
+	# server or VPN no longer in the profile: nothing (home).
 	local p="$1" ex="$2"
-	[ "$ex" = home ] || [ -z "$ex" ] && { home_profile "$p"; return; }
+	case "$ex" in vpn:*) ex=$(exit_vpn "$p" "$ex"); [ -n "$ex" ] || return 0 ;; esac
+	[ "$ex" = home ] || [ -z "$ex" ] || [ "$ex" = "$(echo "$p" | sed -n 's|^satmux://[^@]*@\([^:?/]*\).*|\1|p')" ] &&
+		{ home_profile "$p"; return; }
 	echo "$p" | awk -v ex="$ex" '{
 		split($0, a, "?"); base = a[1]; n = split(a[2], q, "&"); keep = ""; srv = ""
 		for (i = 1; i <= n; i++) {

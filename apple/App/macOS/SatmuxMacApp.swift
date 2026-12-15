@@ -3,8 +3,9 @@ import SatmuxProtocol
 import ServiceManagement
 import SwiftUI
 
-/// Menu bar app (no Dock icon: LSUIElement). The panel is Home: status, the exit, Connect, the
-/// tiles. The Settings window holds VPNs, Exit, statistics, diagnostics and the control page.
+/// Menu bar app (no Dock icon: LSUIElement). The panel is Home: status, the exit, Connect, live
+/// throughput and tiles. The Settings window holds VPNs, Exit, Details, diagnostics and the control
+/// page.
 @main
 struct SatmuxMacApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
@@ -33,9 +34,13 @@ private struct MenuLabel: View {
     }
 }
 
-/// The menu bar panel: status, the exit, Connect, Download / Upload / Quality, Settings, Quit.
+/// The menu bar panel: status, the exit, Connect, live throughput and tiles (while connected),
+/// Your VPNs, Details, Settings, Quit.
 private struct MenuPanel: View {
     @EnvironmentObject var controller: TunnelController
+    @StateObject private var relayStats = RelayStatsModel()
+
+    private var showLive: Bool { controller.isConnected && !controller.cantConnect }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -51,11 +56,24 @@ private struct MenuPanel: View {
                 .padding(14)
             } else {
                 header
-                Divider()
-                StatTiles().padding(.horizontal, 8).padding(.vertical, 10)
-                if let line = controller.homeNetworkLine {
-                    Text(line).font(.caption).foregroundStyle(.secondary).padding(.horizontal, 14).padding(.bottom, 10)
+                if showLive {
+                    Divider()
+                    LiveStatsCard(samples: controller.live, compact: true)
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 10)
+                    Divider()
+                    HomeStatTiles(
+                        latency: controller.isDirect ? nil : controller.stats?.rttMs.map(StatsFormat.ms),
+                        saved: HomeStatsFormat.savedPercent(relayStats.stats?.window.compressionSavedShare),
+                        connectedFor: controller.stats?.connectedSince.map {
+                            HomeStatsFormat.connectedFor(Date().timeIntervalSince1970 - $0)
+                        },
+                        compact: true
+                    )
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 8)
                 }
+                yourVPNs
             }
             if let message = controller.message {
                 Divider()
@@ -63,7 +81,7 @@ private struct MenuPanel: View {
             }
             Divider()
             VStack(spacing: 0) {
-                MenuItem(title: "Statistics…", shortcut: "") { SettingsWindow.show(controller: controller, page: .statistics) }
+                MenuItem(title: "Details…", shortcut: "") { SettingsWindow.show(controller: controller, page: .details) }
                 MenuItem(title: "Settings…", shortcut: "⌘,") { SettingsWindow.show(controller: controller, page: .vpns) }
                     .keyboardShortcut(",")
                 MenuItem(title: "Quit Satmux", shortcut: "⌘Q") { NSApplication.shared.terminate(nil) }
@@ -72,9 +90,29 @@ private struct MenuPanel: View {
             .padding(6)
         }
         .frame(width: 300)
+        .onAppear { controller.beginFastPolling() }
+        .onDisappear { controller.endFastPolling() }
         .task { await controller.measureLatencies() }
+        .task(id: showLive ? (controller.stats?.statsURL ?? "") : "") {
+            await relayStats.poll(statsURL: showLive ? controller.stats?.statsURL : nil)
+        }
         .sheet(isPresented: Binding(get: { controller.cantConnect }, set: { if !$0 { controller.cantConnect = false } })) {
             CantConnectView().environmentObject(controller)
+        }
+    }
+
+    /// Your VPNs: the VPNs that reach only some addresses, each with its switch.
+    @ViewBuilder private var yourVPNs: some View {
+        let rows = controller.yourVPNRows
+        if !rows.isEmpty {
+            Divider()
+            VStack(alignment: .leading, spacing: 8) {
+                Text("Your VPNs").font(.caption.weight(.semibold)).foregroundStyle(.secondary).textCase(.uppercase)
+                ForEach(rows) { row in
+                    YourVPNToggle(row: row, compact: true).toggleStyle(.switch).controlSize(.small)
+                }
+            }
+            .padding(14)
         }
     }
 
@@ -148,7 +186,7 @@ private struct MenuItem: View {
 // MARK: - Settings window
 
 enum SettingsPage: String, CaseIterable, Identifiable {
-    case general = "General", vpns = "VPNs", exit = "Exit", statistics = "Statistics", speedTest = "Speed Test"
+    case general = "General", vpns = "VPNs", exit = "Exit", details = "Details", speedTest = "Speed Test"
     case diagnostics = "Diagnostics", controlPage = "Control Page", advanced = "Advanced"
     var id: String { rawValue }
 
@@ -157,7 +195,7 @@ enum SettingsPage: String, CaseIterable, Identifiable {
         case .general: return "gearshape"
         case .vpns: return "network"
         case .exit: return "arrow.up.right.circle"
-        case .statistics: return "chart.xyaxis.line"
+        case .details: return "chart.xyaxis.line"
         case .speedTest: return "speedometer"
         case .diagnostics: return "waveform.path.ecg"
         case .controlPage: return "shield"
@@ -205,7 +243,7 @@ private struct SettingsWindowView: View {
                 .formStyle(.grouped)
                 .navigationTitle("VPNs")
         case .exit: ExitView()
-        case .statistics: StatisticsView()
+        case .details: StatisticsView()
         case .speedTest: SpeedTestView()
         case .diagnostics: DiagnosticsView(compact: true)
         case .controlPage: ControlPageView()
@@ -311,7 +349,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var demoWindow: NSWindow?
 
     /// `-satmuxDemo panel` shows the menu bar panel in a normal window; `-satmuxDemo vpns`
-    /// (general, exit, statistics, speedtest, diagnostics, controlpage, advanced) opens that Settings
+    /// (general, exit, details, speedtest, diagnostics, controlpage, advanced) opens that Settings
     /// page. Screenshots only.
     func applicationDidFinishLaunching(_ notification: Notification) {
         guard let screen = DemoMode.screen else { return }
@@ -324,6 +362,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             window.makeKeyAndOrderFront(nil)
             NSApp.activate(ignoringOtherApps: true)
             demoWindow = window
+        } else if screen == "statistics" {
+            SettingsWindow.show(controller: controller, page: .details)
         } else if let page = SettingsPage.allCases.first(where: {
             $0.rawValue.lowercased().replacingOccurrences(of: " ", with: "") == screen
         }) {

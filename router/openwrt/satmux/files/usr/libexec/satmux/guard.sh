@@ -4,7 +4,8 @@
 #
 #   guard.sh block           web pages (HTTP) go to the router page, nothing else leaves
 #   guard.sh direct <iface>  Use Without Satmux: everything leaves through that uplink directly
-#                            (login.sh's rules, with no end), until the uplink network changes
+#                            (login.sh's rules, with no end), until the uplink network changes; or
+#                            Use <VPN>: the same through a VPN interface on the router
 #   guard.sh off
 # The router page answers on port 8089 with a redirect to itself (/etc/nginx/gl-conf.d/satmux.conf).
 NFT_TABLE=satmux_guard

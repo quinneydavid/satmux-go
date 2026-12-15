@@ -82,12 +82,23 @@ textarea[hidden],.row[hidden],.btns[hidden]{display:none}
 .val{color:var(--muted);text-align:right;min-width:0;overflow-wrap:anywhere}
 input[type=checkbox].tick{width:20px;height:20px;margin:0;accent-color:var(--accent);flex:none}
 .warn{font-size:13px;color:var(--warn);margin:10px 0 0}.warn:empty{display:none}
+.rowend{display:flex;align-items:center;gap:12px;min-width:0}.rowend code{text-align:right}#v-keys .row>span:first-child{white-space:nowrap}
+.bar .plain.strong{font-weight:600}
+.seg{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:2px;padding:2px;border-radius:9px;background:color-mix(in srgb,var(--line) 70%,transparent)}
+.seg button{background:none;color:var(--ink);font-size:14px;font-weight:500;padding:6px 4px;border-radius:7px}
+.seg button.on{background:var(--card);font-weight:600;box-shadow:0 1px 3px rgba(0,0,0,.15)}
+td .sub code{font-size:12px}
+.okicon{display:block;margin:20px auto 8px}.okicon circle{fill:var(--good)}.okicon path{fill:none;stroke:#fff;stroke-width:2;stroke-linecap:round;stroke-linejoin:round}
+.donetitle{font-size:22px;font-weight:700;margin:0 0 16px}
+.keyrow code.key{color:var(--ink);font-size:13px;text-align:left}
+.sheet.alert{align-items:center}
+.panel.small{max-width:300px;padding:20px 16px 16px;text-align:center}.panel.small b{font-size:17px}.panel.small .btns{margin-top:18px}
 @media (max-width:760px){.app{flex-direction:column}nav{width:auto;flex-direction:row;align-items:center;border-right:0;border-bottom:1px solid var(--line);padding:10px 12px;overflow-x:auto}
  nav .brand{padding:0 12px 0 4px}main{padding:20px 16px 48px}.kinds{grid-template-columns:repeat(3,minmax(0,1fr))}.cols{grid-template-columns:1fr}.servers{grid-template-columns:1fr}}
 </style></head><body>
 <div class="app">
 <nav aria-label="Sections"><div class="brand">Satmux</div>
-<a href="#devices" id="nav-devices">Devices</a><a href="#servers" id="nav-servers">Your Servers</a><a href="#vpns" id="nav-vpns">VPNs</a><a href="#regions" id="nav-regions">Regions</a><a href="#settings" id="nav-settings">Settings</a></nav>
+<a href="#devices" id="nav-devices">Devices</a><a href="#servers" id="nav-servers">Your Servers</a><a href="#vpns" id="nav-vpns">VPNs</a><a href="#regions" id="nav-regions">Regions</a><a href="#keys" id="nav-keys">API Keys</a><a href="#settings" id="nav-settings">Settings</a></nav>
 <main><div class="wrap">
 <div class="err" id="err" role="alert"></div>
 
@@ -113,6 +124,17 @@ input[type=checkbox].tick{width:20px;height:20px;margin:0;accent-color:var(--acc
 <div class="top"><h1>Regions</h1></div>
 <div class="card" id="regions"></div>
 <div class="foot" id="regionsfoot"></div>
+</section>
+
+<section id="v-keys" hidden>
+<div class="top"><h1>API Keys</h1><button class="primary" id="addkey">Create Key</button></div>
+<div class="card tablebox"><table><thead><tr><th>Name</th><th>Access</th><th>Last Used</th><th>Expires</th><th><span class="sr">Actions</span></th></tr></thead>
+<tbody id="keys"></tbody></table></div>
+<h2>Assistants</h2>
+<div class="card">
+<div class="row"><span>MCP Server</span><span class="rowend"><code id="mcpurl"></code><button id="mcpcopy">Copy</button></span></div>
+<div class="row"><span>API Reference</span><a class="btn" href="/api/v1/" target="_blank" rel="noopener noreferrer">Open</a></div>
+</div>
 </section>
 
 <section id="v-settings" hidden>
@@ -216,7 +238,7 @@ input[type=checkbox].tick{width:20px;height:20px;margin:0;accent-color:var(--acc
 </div>
 <div id="vpnform" hidden>
 <div class="card">
-<div class="row"><label for="vpnlabel">Name</label><input type="text" id="vpnlabel" maxlength="40" placeholder="Office"></div>
+<div class="row"><label for="vpnlabel">Name</label><input type="text" id="vpnlabel" maxlength="40" placeholder="Required"></div>
 <div class="row"><span>Type</span><span class="val" id="vpntype"></span></div>
 <div class="row"><span>Server</span><span class="val" id="vpnendpoint"></span></div>
 <div class="row" id="vpnonrow"><label for="vpnon">On</label><input type="checkbox" class="switch" id="vpnon"></div>
@@ -239,6 +261,29 @@ input[type=checkbox].tick{width:20px;height:20px;margin:0;accent-color:var(--acc
 </div>
 </div></div>
 
+<div class="sheet" id="keysheet" hidden role="dialog" aria-modal="true" aria-labelledby="keytitle"><div class="panel">
+<div class="bar"><button class="plain" id="keycancel">Cancel</button><b id="keytitle">New API Key</b><button class="plain r strong" id="keygo">Create</button></div>
+<div class="card"><div class="row"><label for="keyname">Name</label><input type="text" id="keyname" placeholder="Assistant" maxlength="40"></div></div>
+<h2>Can Change</h2>
+<div class="card" id="keyscopes"></div>
+<p class="foot">None checked: view only.</p>
+<h2>Expires</h2>
+<div class="seg" id="keyexp" role="radiogroup" aria-label="Expires"></div>
+</div></div>
+
+<div class="sheet" id="keydone" hidden role="dialog" aria-modal="true" aria-labelledby="keydonetitle"><div class="panel center">
+<svg class="okicon" width="56" height="56" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="11"/><path d="M7.5 12.3l3.1 3.1 5.9-6.4"/></svg>
+<p class="donetitle" id="keydonetitle"></p>
+<div class="card keyrow"><code class="key" id="keyfull"></code><button id="keycopy">Copy</button></div>
+<p class="foot">You won’t see this key again.</p>
+<button class="primary full mt" id="keyok">Done</button>
+</div></div>
+
+<div class="sheet alert" id="alertsheet" hidden role="alertdialog" aria-modal="true" aria-labelledby="alerttitle"><div class="panel small">
+<b id="alerttitle"></b>
+<div class="btns"><button id="alertcancel">Cancel</button><button class="danger" id="alertok">Revoke</button></div>
+</div></div>
+
 <script nonce="__NONCE__">
 const $=id=>document.getElementById(id);
 const SETTINGS=["CF_API_TOKEN","SATMUX_DNS_ZONE","SATMUX_DNS_NAME","SATMUX_HOME_RELAY","VULTR_API_KEY","SATMUX_MAX_RELAYS","SATMUX_IDLE_MINUTES","SATMUX_MAX_HOURS","SATMUX_AUTO_REGIONS"];
@@ -250,7 +295,10 @@ const KINDS=[["iphone","iPhone or iPad","M8 2.5h8a1.5 1.5 0 0 1 1.5 1.5v16a1.5 1
 const KIND_NAME=Object.fromEntries(KINDS.map(k=>[k[0],k[1]]));
 const HOUSE="M3.5 11L12 4l8.5 7M5.5 9.5V20h13V9.5M10 20v-5.5h4V20",SERVER="M4 4.5h16v6H4zM4 13.5h16v6H4zM7.5 7.5h.01M7.5 16.5h.01";
 const LOCK="M7.5 10.5V8a4.5 4.5 0 0 1 9 0v2.5M5.5 10.5h13v10h-13zM12 14.5v2.5";
-const VIEWS=["devices","servers","vpns","regions","settings"],SHEETS=["devsheet","addsheet","srvsheet","editsheet","vpnsheet"];
+const VIEWS=["devices","servers","vpns","regions","keys","settings"],SHEETS=["devsheet","addsheet","srvsheet","editsheet","vpnsheet","keysheet","keydone","alertsheet"];
+const SCOPES=[["devices","Devices"],["servers","Your Servers"],["vpns","VPNs"],["settings","Settings"]],SCOPE_NAME=Object.fromEntries(SCOPES);
+const EXPIRES=[["30d","30 Days"],["90d","90 Days"],["1y","1 Year"],["never","Never"]];
+let keyExp="90d",revoking=null;
 let state=null,device=null,server=null,kind="iphone",pairing=null,pairTimer=null,vpn=null,vpnConf="",vpnTimer=null;
 async function api(path,body){const r=await fetch(path,{method:body?"POST":"GET",headers:{"X-Satmux":"1","Content-Type":"application/json"},body:body?JSON.stringify(body):undefined});
  const j=await r.json();if(!r.ok)throw new Error(j.error||r.statusText);return j}
@@ -273,7 +321,8 @@ function show(){let v=(location.hash||"#devices").slice(1);if(!state&&v!=="setti
  VIEWS.forEach(n=>{$("v-"+n).hidden=n!==v;$("nav-"+n).classList.toggle("on",n===v);$("nav-"+n).toggleAttribute("aria-current",n===v)})}
 function closeSheets(){if(!$("devsheet").hidden)$("devdone").onclick();if(!$("addsheet").hidden)$("addcancel").onclick();
  if(!$("srvsheet").hidden)$("srvcancel").onclick();if(!$("editsheet").hidden)$("editcancel").onclick();
- if(!$("vpnsheet").hidden)$("vpncancel").onclick()}
+ if(!$("vpnsheet").hidden)$("vpncancel").onclick();if(!$("keysheet").hidden)$("keycancel").onclick();
+ if(!$("keydone").hidden)$("keyok").onclick();if(!$("alertsheet").hidden)$("alertcancel").onclick()}
 window.addEventListener("hashchange",()=>{closeSheets();show()});
 
 async function load(){$("err").textContent="";
@@ -304,6 +353,7 @@ async function load(){$("err").textContent="";
  const idle=(cfg.SATMUX_IDLE_MINUTES||{}).value||"15",ev=(st.region_events||[])[0];
  $("regionsfoot").textContent=`Regions turn off ${idle} minutes after the last device disconnects.`+(ev?` ${city(ev.region)} ${ev.what} ${ago(ev.t)}.`:"");
  drawServers(st.servers||[]);drawPairing(st.pairing||[]);drawVpns(st.vpns||[]);
+ $("mcpurl").textContent=`${location.origin}/mcp`;drawKeys((await api("/api/keys")).keys||[]);
  if(device){const fresh=st.devices.find(x=>x.name===device.name);if(fresh)device=fresh}
  show()}
 
@@ -384,8 +434,8 @@ function vpnFields(p,x){$("vpntype").textContent=p.type_name;$("vpnendpoint").te
 function vpnDevices(){return[...$("vpndevices").querySelectorAll("input")].filter(c=>c.checked).map(c=>c.dataset.name)}
 function vpnMode(edit){$("vpnfile").hidden=edit;$("vpnform").hidden=!edit;$("vpnonrow").hidden=!edit;$("vpngo").hidden=edit;$("vpneditbtns").hidden=!edit}
 async function vpnLoad(text,file){if(!text.trim())return;
- try{const p=await api("/api/vpns/parse",{conf:text});vpnConf=text;$("err").textContent="";
-  if(!$("vpnlabel").value&&file)$("vpnlabel").value=file.replace(/\.(conf|ovpn)$/i,"").replace(/[-_]+/g," ").trim().slice(0,40);
+ try{const p=await api("/api/vpns/parse",{conf:text,file:file||""});vpnConf=text;$("err").textContent="";
+  if(!$("vpnlabel").value)$("vpnlabel").value=p.name||"";
   vpnFields(p,null);$("vpnwarn").textContent=p.removed&&p.removed.length?`Removed: ${p.removed.join(", ")}.`:"";$("vpnfile").hidden=true;$("vpnform").hidden=false;$("vpnlabel").focus()}catch(e){fail(e)}}
 async function vpnFile(f){if(f)await vpnLoad(await f.text(),f.name)}
 $("addvpn").onclick=()=>{vpn=null;vpnConf="";$("vpntitle").textContent="Add VPN";$("vpnlabel").value="";$("vpntext").value="";$("vpntext").hidden=true;
@@ -464,6 +514,37 @@ $("devsave").onclick=async()=>{const label=$("devlabel").value.trim();
 $("devremove").onclick=async()=>{if(!confirm(`Remove ${device.label||device.name}? Its link stops working.`))return;
  try{await api(`/api/devices/${encodeURIComponent(device.name)}/remove`,{});$("devdone").onclick();await load()}catch(e){fail(e)}};
 document.addEventListener("keydown",e=>{if(e.key==="Escape")closeSheets()});
+
+// ---- API keys
+function fullDay(t){return new Date(t*1000).toLocaleDateString(undefined,{month:"short",day:"numeric",year:"numeric"})}
+function used(t){if(!t)return"Never";const s=Date.now()/1000-t;if(s<60)return"Just now";if(s<3600)return`${Math.floor(s/60)} min ago`;
+ const d=new Date(t*1000).toDateString(),now=new Date(),y=new Date(now);y.setDate(now.getDate()-1);
+ return d===now.toDateString()?"Today":d===y.toDateString()?"Yesterday":fullDay(t)}
+function access(k){return k.scopes.length?k.scopes.map(s=>SCOPE_NAME[s]||s).join(", "):"View Only"}
+function drawKeys(list){const tb=$("keys");tb.replaceChildren();
+ if(!list.length)tb.append(el("tr",{},el("td",{class:"empty",colspan:"5"},"No API Keys")));
+ list.forEach(k=>tb.append(el("tr",{},
+  el("td",{class:"name"},el("div",{},k.name),el("div",{class:"sub"},el("code",{},`smx_••••${k.last4}`))),
+  el("td",{},access(k)),el("td",{},used(k.last_used)),el("td",{},k.expires?fullDay(k.expires):"Never"),
+  el("td",{class:"acts"},el("button",{class:"danger",onclick:()=>openRevoke(k)},"Revoke")))))}
+function drawExp(){const box=$("keyexp");box.replaceChildren();
+ EXPIRES.forEach(([id,label])=>box.append(el("button",{type:"button",role:"radio",class:id===keyExp?"on":"","aria-checked":String(id===keyExp),onclick:()=>{keyExp=id;drawExp()}},label)))}
+$("addkey").onclick=()=>{keyExp="90d";$("keyname").value="";const box=$("keyscopes");box.replaceChildren();
+ SCOPES.forEach(([id,label])=>{const c=el("input",{type:"checkbox",class:"tick",id:"scope-"+id});c.dataset.scope=id;
+  box.append(el("div",{class:"row"},el("label",{for:"scope-"+id},label),c))});
+ drawExp();$("keysheet").hidden=false;$("keyname").focus()};
+$("keycancel").onclick=()=>{$("keysheet").hidden=true};
+$("keygo").onclick=async()=>{const name=$("keyname").value.trim();if(!name){$("keyname").focus();return}
+ const scopes=[...$("keyscopes").querySelectorAll("input")].filter(c=>c.checked).map(c=>c.dataset.scope);
+ try{$("keygo").disabled=true;const r=await api("/api/keys",{name,scopes,expires:keyExp});$("err").textContent="";
+  $("keysheet").hidden=true;$("keydonetitle").textContent=r.name;$("keyfull").textContent=r.key;$("keydone").hidden=false;$("keyok").focus()}
+ catch(e){fail(e)}finally{$("keygo").disabled=false}};
+$("keycopy").onclick=()=>copyText(Promise.resolve($("keyfull").textContent),$("keycopy"),"Copy");
+$("keyok").onclick=()=>{$("keydone").hidden=true;$("keyfull").textContent="";load().catch(fail)};
+function openRevoke(k){revoking=k;$("alerttitle").textContent=`Revoke “${k.name}”?`;$("alertsheet").hidden=false;$("alertcancel").focus()}
+$("alertcancel").onclick=()=>{$("alertsheet").hidden=true;revoking=null};
+$("alertok").onclick=async()=>{try{await api(`/api/keys/${encodeURIComponent(revoking.id)}/revoke`,{});$("alertcancel").onclick();await load()}catch(e){fail(e)}};
+$("mcpcopy").onclick=()=>copyText(Promise.resolve($("mcpurl").textContent),$("mcpcopy"),"Copy");
 
 // ---- settings
 $("save").onclick=async()=>{const body={};SETTINGS.forEach(k=>{const f=$(k);body[k]=f.type==="checkbox"?(f.checked?"on":"off"):f.value});

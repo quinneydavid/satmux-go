@@ -312,21 +312,35 @@ class Router:
 
     # ---- the second network (uci "shared"): its exit and its name
     def exits(self):
-        """Where the second network can exit: Home (the profile's own relay) and the servers you run
-        (the profile's srv=name:port~pin~label)."""
+        """Where the second network can exit: Home (the profile's own relay), the servers you run
+        (the profile's srv=name:port~pin~label) and the VPNs on them that carry everything
+        (vpn=server~id~label~1~cidrs, id "vpn:<id>")."""
+        link = self.s.read(PROFILE)
         out = [{"id": "home", "name": "Home"}]
-        for k, v in query_pairs(self.s.read(PROFILE)):
+        relay = profile_relay(link)
+        servers, vpns = {relay[0]} if relay else set(), []
+        for k, v in query_pairs(link):
+            if k == "vpn":
+                vpns.append(v.split("~"))
             parts = v.split("~", 2)
             if k != "srv" or len(parts) != 3:
                 continue
             host, _, port = parts[0].rpartition(":")
             if not host or port_num(port) is None or any(e["id"] == host for e in out):
                 continue
+            servers.add(host)
             out.append({"id": host, "name": " ".join(parts[2].split()) or host})
+        # two fields from the left, two from the right: the label may hold "~"
+        for p in vpns:
+            if len(p) < 5 or p[-2] != "1" or p[0] not in servers or not re.fullmatch(r"[a-z0-9]{1,16}", p[1]):
+                continue
+            if any(e["id"] == "vpn:" + p[1] for e in out):
+                continue
+            out.append({"id": "vpn:" + p[1], "name": " ".join("~".join(p[2:-2]).split()) or "VPN", "vpn": True})
         return out
 
     def shared_exit(self):
-        """The second network's exit: "home" or a server's name (Home when that server is gone)."""
+        """The second network's exit: "home", a server's name or "vpn:<id>" (Home when it is gone)."""
         ex = self.opt("satmux.shared.exit", "home")
         return ex if any(e["id"] == ex for e in self.exits()) else "home"
 
@@ -548,6 +562,16 @@ class Router:
 
     def blocked(self):
         return self.reach().get("state") == "blocked"
+
+    def router_vpns(self):
+        """VPNs on this router, for Can't Connect: satmux sections of type vpn naming an OpenWrt interface
+        that carries everything (option network, e.g. proto wireguard; option label). None by default."""
+        out = []
+        for name, sec in self.s.uci_show("satmux").items():
+            sid = name.split(".")[1]
+            if sec.get(".type") == "vpn" and sec.get("network") and re.fullmatch(r"[A-Za-z0-9_]{1,32}", sid):
+                out.append({"id": sid, "name": " ".join(str(sec.get("label", "")).split()) or sid})
+        return out
 
     def active_uplink(self):
         """(id, uci interface, device, key) of the uplink carrying traffic, or None. The key changes
@@ -790,6 +814,8 @@ class Router:
             "wifi": self.flag("satmux.main.wifi"),
             "airplane": self.flag("satmux.main.airplane", False),
             "reach": self.reach().get("state", "ok"),
+            "reach_vpn": next((v["name"] for v in self.router_vpns() if v["id"] == self.reach().get("vpn")), None),
+            "vpns": self.router_vpns(),
             "login": {"uplink": "wifi", "seconds": login["seconds"]} if login else None,
             "uplinks": uplinks,
             "networks": {"home": {"ssid": w["home"] or f"satmux-{suf}", "enabled": True},
@@ -1103,6 +1129,20 @@ class Router:
             raise ApiError("No internet connection.")
         self.s.spawn([GUARD, "direct", up[1]])
         self.set_reach({"state": "direct", "since": self.s.now(), "uplink": up[3]})
+
+    def a_use_vpn(self, b):
+        """Can't Connect: Use <VPN>, a VPN on this router: everything leaves through its interface, until
+        the uplink network changes."""
+        if not self.blocked():
+            raise ApiError("Satmux is connected.")
+        vid = b.get("id")
+        if not any(v["id"] == vid for v in self.router_vpns()):
+            raise ApiError("Unknown VPN.")
+        up = self.active_uplink()
+        if not up:
+            raise ApiError("No internet connection.")
+        self.s.spawn([GUARD, "direct", self.opt(f"satmux.{vid}.network")])
+        self.set_reach({"state": "direct", "since": self.s.now(), "uplink": up[3], "vpn": vid})
 
     def airplane(self, on):
         """The side switch (airplane.sh): Airplane Mode turns our networks off; the Wi-Fi uplink and
@@ -1624,9 +1664,9 @@ def handle(env, body, router=None):
             if e.status == 401 and path == "state":
                 doc = {"signin": True}
                 if blocked:
-                    doc.update(blocked=True, token=r.csrf(None))
+                    doc.update(blocked=True, token=r.csrf(None), vpns=r.router_vpns())
                 return 200, headers, json.dumps(doc)
-            if not (blocked and method == "POST" and path in ("try_again", "use_direct")
+            if not (blocked and method == "POST" and path in ("try_again", "use_direct", "use_vpn")
                     and hmac.compare_digest(str(token or ""), r.csrf(None))):
                 raise
         if method == "GET" and path == "state":

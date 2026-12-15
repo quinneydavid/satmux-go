@@ -179,14 +179,6 @@ data class WireGuardConfig(
             text.contains("[Interface]") && text.contains("[Peer]") && text.contains("PrivateKey", ignoreCase = true)
 
         private fun list(value: String) = value.split(",").map { it.trim() }.filter { it.isNotEmpty() }
-
-        /** "home-wg" -> "Home Wg", "vpn.example.com" -> "Vpn". */
-        fun niceName(raw: String): String {
-            val first = raw.substringBefore('.')
-            val name = first.split('-', '_', ' ').filter { it.isNotEmpty() }
-                .joinToString(" ") { it.replaceFirstChar { c -> c.uppercase() } }
-            return name.ifEmpty { "VPN" }
-        }
     }
 }
 
@@ -424,5 +416,130 @@ object Routes {
         val inside = holes.filter { whole.contains(it) }
         if (inside.isEmpty()) return listOf(whole)
         return whole.halves().flatMap { subtract(it, inside) }
+    }
+}
+
+/** VPN names: Add VPN's suggestion, and the rule that a VPN is never named like an exit or another VPN. */
+object VPNNaming {
+    const val MAX = 40
+
+    /**
+     * The file's name without its extension, else the server's first label ("office.example.com" is
+     * Office), or its domain's when the first looks random ("k7xq2m9p4v.d.firewalla.example" is
+     * Firewalla). Never Home.
+     */
+    fun suggestedName(server: String?, fileName: String? = null): String {
+        var name = ""
+        if (fileName != null) {
+            val base = fileName.replace('\\', '/').substringAfterLast('/')
+            val dot = base.lastIndexOf('.')
+            val stem = if (dot > 0 && base.length - dot <= 6) base.substring(0, dot) else base
+            name = words(stem).joinToString(" ")
+        }
+        val host = server?.trim()?.trim('.').orEmpty()
+        if (name.isEmpty() && host.isNotEmpty() && IPv4Prefix.parseAddress(host) == null && !host.contains(':')) {
+            val labels = host.split('.').filter { it.isNotEmpty() }
+            var first = labels.firstOrNull().orEmpty()
+            val random = first.length > 8 || (first.any { it.isDigit() } && first.any { it.isLetter() })
+            if (random && labels.size >= 3) first = labels[labels.size - 2]
+            name = words(first).joinToString(" ") { if (it.equals("vpn", true)) "VPN" else it.replaceFirstChar { c -> c.uppercase() } }
+        }
+        name = name.take(MAX).ifEmpty { "VPN" }
+        return if (name.equals("home", ignoreCase = true)) "Home VPN" else name
+    }
+
+    /** True when [name] equals one of [taken], in any case. */
+    fun isTaken(name: String, taken: Collection<String>): Boolean = taken.any { it.trim().equals(name.trim(), ignoreCase = true) }
+
+    /** [name], or "<name> VPN", "<name> VPN 2"... when it is taken. */
+    fun free(name: String, taken: Collection<String>): String {
+        if (!isTaken(name, taken)) return name
+        val base = if (name.lowercase().endsWith(" vpn")) name else name.take(MAX - 4) + " VPN"
+        var out = base
+        var n = 2
+        while (isTaken(out, taken)) {
+            out = base.take(MAX - 1 - n.toString().length) + " $n"
+            n++
+        }
+        return out
+    }
+
+    /** Once, on load: a VPN named like an exit or an earlier VPN becomes "<name> VPN". Null when no name changes. */
+    fun renamingClashes(vpns: List<VPNProfile>, exitNames: List<String>): List<VPNProfile>? {
+        val taken = exitNames.toMutableList()
+        val out = vpns.map { vpn -> vpn.copy(name = free(vpn.name, taken)).also { taken += it.name } }
+        return if (out == vpns) null else out
+    }
+
+    private fun words(text: String) = text.split('-', '_', ' ').filter { it.isNotEmpty() }
+}
+
+/** One row of Your VPNs on Home: a VPN that reaches only some addresses, with its switch. */
+data class YourVPNRow(
+    /** The VPN's id, or a server VPN's key. */
+    val id: String,
+    val server: Boolean,
+    val name: String,
+    /** "192.0.2.0/24", "Connecting…", "Not Reachable". */
+    val detail: String,
+    val tone: Tone,
+    val on: Boolean,
+    /** False when its server doesn't run VPNs. */
+    val enabled: Boolean = true,
+) {
+    enum class Tone { PRIMARY, SECONDARY, ALERT }
+}
+
+object YourVPNs {
+    private enum class State { UP, CONNECTING, FAILED }
+
+    /**
+     * Device VPNs first, then server VPNs. Left out: VPNs that carry everything (exits) and the one
+     * chosen as the exit. [deviceStates]: the core's by id ("up", "carried", "connecting", "error");
+     * [serverStates]: the server's by key ("up", "connecting", "error").
+     */
+    fun rows(
+        vpns: List<VPNProfile>,
+        relayVPNs: List<RelayVPN>,
+        exit: ExitChoice,
+        connected: Boolean,
+        relayVPNsOff: Set<String>,
+        deviceStates: Map<String, String> = emptyMap(),
+        serverStates: Map<String, String> = emptyMap(),
+        serverSupport: Map<String, Boolean> = emptyMap(),
+    ): List<YourVPNRow> {
+        val mine = vpns.filter { !it.reachesEverything && exit != ExitChoice.Vpn(it.id) }.map { vpn ->
+            val state = deviceStates[vpn.id]?.let { deviceState(it) }
+            val (detail, tone) = line(vpn.reaches.joinToString(", "), vpn.on, connected, state)
+            YourVPNRow(vpn.id, false, vpn.name, detail, tone, vpn.on)
+        }
+        val theirs = relayVPNs.filter { !it.exit && !IPv4Prefix.coversEverything(it.cidrs) }.map { vpn ->
+            val on = vpn.key !in relayVPNsOff
+            val supported = serverSupport[vpn.server.lowercase()] != false
+            val state = serverStates[vpn.key]?.let { serverState(it) }
+            val (detail, tone) = line(vpn.cidrs.joinToString(", "), on, connected && supported, state)
+            YourVPNRow(vpn.key, true, vpn.label, detail, tone, on, supported)
+        }
+        return mine + theirs
+    }
+
+    private fun deviceState(raw: String) = when (raw) {
+        "up", "carried" -> State.UP
+        "error" -> State.FAILED
+        else -> State.CONNECTING
+    }
+
+    private fun serverState(raw: String) = when (raw) {
+        "up" -> State.UP
+        "error" -> State.FAILED
+        else -> State.CONNECTING
+    }
+
+    /** On while Satmux is connected: its addresses once up, else Connecting… or Not Reachable. Otherwise its addresses, dimmed. */
+    private fun line(addresses: String, on: Boolean, connected: Boolean, state: State?): Pair<String, YourVPNRow.Tone> = when {
+        !on || !connected -> addresses to YourVPNRow.Tone.SECONDARY
+        state == State.UP -> addresses to YourVPNRow.Tone.PRIMARY
+        state == State.FAILED -> "Not Reachable" to YourVPNRow.Tone.ALERT
+        else -> "Connecting…" to YourVPNRow.Tone.SECONDARY
     }
 }

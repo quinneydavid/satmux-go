@@ -35,6 +35,8 @@ Cloud relays (optional):
 Automation (optional):
   SATMUX_AUTOMATION_TOKEN  bearer token for /api/automation/ (pair, approve, check and remove servers
                         without the login proxy); unset = off. At least 32 characters; never logged.
+  SATMUX_TRUSTED_PROXIES  comma list of proxy networks (CIDR) whose X-Forwarded-For names the caller,
+                        e.g. the ingress pod network; unset = the TCP peer is the caller
 """
 
 from __future__ import annotations
@@ -1350,6 +1352,49 @@ def vpn_preview(conf: dict) -> dict:
     return out
 
 
+def endpoint_host(endpoint: str) -> str:
+    """"vpn.example.com" from "vpn.example.com:51820" or "[2001:db8::1]:51820"."""
+    endpoint = str(endpoint or "").strip()
+    if endpoint.startswith("[") and "]" in endpoint:
+        return endpoint[1:endpoint.index("]")]
+    return endpoint.rsplit(":", 1)[0] if endpoint.count(":") == 1 else endpoint
+
+
+def vpn_suggested_name(host: str, file_name: str = "") -> str:
+    """Add VPN's name: the file's name without its extension, else the server's first label
+    ("office.example.com" is Office), or its domain's when the first looks random
+    ("k7xq2m9p4v.d.firewalla.example" is Firewalla). Never Home."""
+    stem = re.sub(r"\.[A-Za-z0-9]{1,5}$", "", os.path.basename(str(file_name or "").replace("\\", "/")))
+    name = " ".join(re.sub(r"[-_]+", " ", stem).split())[:LABEL_MAX]
+    host = str(host or "").strip().rstrip(".")
+    if not name and host:
+        try:
+            ipaddress.ip_address(host)
+        except ValueError:
+            labels = [x for x in host.split(".") if x]
+            first = labels[0] if labels else ""
+            looks_random = len(first) > 8 or (any(c.isdigit() for c in first) and any(c.isalpha() for c in first))
+            if looks_random and len(labels) >= 3:
+                first = labels[-2]
+            words = [w for w in re.split(r"[-_]+", first) if w]
+            name = " ".join("VPN" if w.lower() == "vpn" else w[:1].upper() + w[1:] for w in words)[:LABEL_MAX]
+    name = name or "VPN"
+    return f"{name} VPN" if name.lower() == "home" else name
+
+
+def free_name(name: str, taken) -> str:
+    """`name`, or "<name> VPN", "<name> VPN 2"... when an exit or another VPN already uses it."""
+    used = {str(t).casefold() for t in taken}
+    if name.casefold() not in used:
+        return name
+    base = name if name.casefold().endswith(" vpn") else f"{name[:LABEL_MAX - 4]} VPN"
+    out, n = base, 2
+    while out.casefold() in used:
+        out = f"{base[:LABEL_MAX - 1 - len(str(n))]} {n}"
+        n += 1
+    return out
+
+
 def vpn_learned(conf: dict, report) -> dict:
     """The profile with what the server reported once connected (OpenVPN: routes and DNS it pushed)
     added to what it reaches. What is pushed to the server stays the profile alone."""
@@ -1420,6 +1465,7 @@ class Authority:
         if not os.path.exists(self.signing_key):
             openssl("genpkey", "-algorithm", "ed25519", "-out", self.signing_key)
             os.chmod(self.signing_key, 0o600)
+        self._rename_clashing_vpns()
 
     # --- storage
     def _load(self, name: str, default):
@@ -1828,10 +1874,40 @@ class Authority:
             self._save_vpns(vpns)
             return found[0]
 
+    def exit_names(self) -> list:
+        """What devices list as exits: Automatic, Home, the regions and your servers."""
+        return (["Automatic", "Home", self.home_label()] + [s.get("label") or s["name"] for s in self.extra_servers()]
+                + sorted({str(r.get("city")) for r in REGION_INFO.values() if r.get("city")}))
+
+    def vpn_names_taken(self, vid: str | None = None) -> list:
+        """Names a VPN may not take (any case): the exits' and the other VPNs'."""
+        return self.exit_names() + [v.get("label", "") for v in self.vpns() if v["id"] != vid]
+
+    def _vpn_label(self, label, vid: str | None = None) -> str:
+        label = clean_label(label)
+        if label.casefold() in {t.casefold() for t in self.vpn_names_taken(vid)}:
+            raise CloudError("Name already used.")
+        return label
+
+    def suggest_vpn_name(self, conf: dict, file_name: str = "") -> str:
+        return free_name(vpn_suggested_name(endpoint_host(conf["peer"]["endpoint"]), file_name), self.vpn_names_taken())
+
+    def _rename_clashing_vpns(self):
+        """Once: a VPN named like an exit or an earlier VPN becomes "<name> VPN"."""
+        with self._servers_lock:
+            vpns, taken, changed = self.vpns(), self.exit_names(), False
+            for v in vpns:
+                label = free_name(str(v.get("label") or "VPN"), taken)
+                changed |= label != v.get("label")
+                v["label"] = label
+                taken.append(label)
+            if changed:
+                self._save_vpns(vpns)
+
     def add_vpn(self, label: str, conf: str, server: str, devices=(), username=None, password=None) -> dict:
         """Imports a profile to run on one of your servers. Returns the stored entry. An OpenVPN profile
         that needs a username and password takes them here unless it holds them itself."""
-        label = clean_label(label)
+        label = self._vpn_label(label)
         parsed = parse_vpn_conf(conf)
         if parsed["type"] == "openvpn" and parsed["openvpn"]["login"] and (username or password or not parsed["openvpn"]["username"]):
             parsed["openvpn"].update(self._vpn_login(username, password))
@@ -1850,7 +1926,7 @@ class Authority:
         return entry
 
     def rename_vpn(self, vid: str, label: str) -> str:
-        label = clean_label(label)
+        label = self._vpn_label(label, vid)
         self._edit_vpn(vid, lambda v: v.update(label=label))
         return label
 
@@ -2113,6 +2189,7 @@ class Console:
                  automation_token: str = ""):
         self.auth, self.cloud, self.user_header, self.auto, self.control = authority, cloud, user_header, auto, control
         self.automation_token = automation_token   # "" = /api/automation/ is off
+        self.keys = ApiKeys(authority.dir) if authority is not None else None   # /api/v1/ and /mcp
         self.lock = threading.Lock()
 
     def state(self) -> dict:
@@ -2238,6 +2315,18 @@ class Console:
                     log.info("settings changed on the page: %s; restarting", ", ".join(changed))
                     threading.Timer(1.0, lambda: os._exit(0)).start()
                 return 200, {"changed": changed, "restarting": bool(changed)}
+            if parts[:2] == ["api", "keys"] and self.keys is not None:   # the page only, never an API key
+                if method == "GET" and len(parts) == 2:
+                    return 200, {"keys": self.keys.list()}
+                if method == "POST" and len(parts) == 2:
+                    entry, key = self.keys.create(body.get("name"), body.get("scopes"), body.get("expires"))
+                    log.info("API key \"%s\" created on the page", entry["name"])
+                    return 200, dict(entry, key=key)
+                if method == "POST" and len(parts) == 4 and parts[3] == "revoke":
+                    if not self.keys.revoke(parts[2]):
+                        return 404, {"error": "Key not found."}
+                    log.info("API key %s revoked on the page", parts[2])
+                    return 200, {"revoked": parts[2]}
             if method == "POST" and parts == ["api", "devices"]:
                 name = self.auth.add_device(str(body.get("name") or ""), str(body.get("kind") or ""),
                                             str(body.get("label") or ""))
@@ -2251,7 +2340,8 @@ class Console:
                     msg = f"not reached yet ({e})"
                 return 200, {"name": entry["name"], "push": msg}
             if method == "POST" and parts == ["api", "vpns", "parse"]:
-                return 200, vpn_preview(parse_vpn_conf(body.get("conf")))
+                conf = parse_vpn_conf(body.get("conf"))
+                return 200, dict(vpn_preview(conf), name=self.auth.suggest_vpn_name(conf, str(body.get("file") or "")))
             if method == "POST" and parts == ["api", "vpns"]:
                 entry = self.auth.add_vpn(str(body.get("label") or ""), body.get("conf"), body.get("server"),
                                           body.get("devices") if isinstance(body.get("devices"), list) else [],
@@ -2334,6 +2424,46 @@ def automation_token_from_env() -> str:
     return token
 
 
+def trusted_proxies_from_env() -> list:
+    """SATMUX_TRUSTED_PROXIES as networks; a bad entry is logged and skipped."""
+    nets = []
+    for item in os.environ.get("SATMUX_TRUSTED_PROXIES", "").split(","):
+        item = item.strip()
+        if not item:
+            continue
+        try:
+            nets.append(ipaddress.ip_network(item, strict=False))
+        except ValueError:
+            log.warning("SATMUX_TRUSTED_PROXIES: %r is not a network, skipped", item)
+    return nets
+
+
+def _ip(text: str):
+    try:
+        ip = ipaddress.ip_address(text.strip())
+    except ValueError:
+        return None
+    return getattr(ip, "ipv4_mapped", None) or ip
+
+
+def client_address(peer: str, forwarded: list, trusted: list) -> str:
+    """The caller's address: the TCP peer, or behind a trusted proxy the right-most entry of
+    X-Forwarded-For that is not a trusted proxy (the proxy appends the caller). From any other peer
+    X-Forwarded-For is ignored, so it can't be spoofed."""
+    ip = _ip(peer)
+    if ip is None or not any(ip in n for n in trusted):
+        return peer
+    entries = [e.strip() for h in forwarded for e in (h or "").split(",") if e.strip()]
+    for entry in reversed(entries):
+        hop = _ip(entry)
+        if hop is None:
+            return peer          # unreadable: count it against the proxy
+        ip = hop
+        if not any(hop in n for n in trusted):
+            return str(hop)
+    return str(ip)               # only proxies: the farthest one
+
+
 class AutomationGate:
     """Bearer-token check for /api/automation/ and the per-address limit on failed tries."""
 
@@ -2394,6 +2524,9 @@ def automation_route(console: "Console", method: str, path: str, body: dict) -> 
 def serve_health(port: int, name: str, state: State, interval: int, console: "Console | None" = None) -> ThreadingHTTPServer:
     token = getattr(console, "automation_token", "") if console is not None else ""
     gate = AutomationGate(token) if token else None
+    keys = getattr(console, "keys", None)   # API keys (not before setup)
+    lockout = gate or AutomationGate("")    # one limit on failed tries for the token and the keys
+    trusted = trusted_proxies_from_env()   # caller address behind a proxy (token and keys)
 
     class Handler(BaseHTTPRequestHandler):
         def _send(self, code: int, body: bytes, ctype: str, extra: dict | None = None):
@@ -2421,7 +2554,7 @@ def serve_health(port: int, name: str, state: State, interval: int, console: "Co
 
         def _automation(self, method: str, path: str):
             """/api/automation/: the bearer token only, never the login header."""
-            addr = self.client_address[0]
+            addr = client_address(self.client_address[0], self.headers.get_all("X-Forwarded-For") or [], trusted)
             if gate is None:
                 return self._send(404, b"not found\n", "text/plain")
             code, doc = 0, {}
@@ -2455,10 +2588,80 @@ def serve_health(port: int, name: str, state: State, interval: int, console: "Co
             extra = {"WWW-Authenticate": "Bearer"} if code == 401 else None
             return self._send(code, json.dumps(doc).encode(), "application/json", extra)
 
+        def _read_json(self, limit: int):
+            """(code, error, body) for the request body; code 0 when it is fine."""
+            try:
+                n = int(self.headers.get("Content-Length") or 0)
+            except ValueError:
+                n = -1
+            if n < 0 or n > limit:
+                return 413, {"error": "too large"}, None
+            try:
+                raw = json.loads(self.rfile.read(n) or b"{}")
+            except ValueError:
+                return 400, {"error": "bad JSON"}, None
+            return 0, {}, raw
+
+        def _keyed(self, method: str, path: str):
+            """/api/v1/ and /mcp: an API key only (Authorization: Bearer smx_…), never the login header."""
+            if keys is None:
+                return self._send(404, b"not found\n", "text/plain")
+            if method == "GET" and path in ("/api/v1", "/api/v1/"):
+                nonce = base64.b64encode(os.urandom(12)).decode()
+                return self._send(200, api_reference_html().replace("__NONCE__", nonce).encode(), "text/html; charset=utf-8",
+                                  {"Content-Security-Policy": f"default-src 'none'; style-src 'nonce-{nonce}'; frame-ancestors 'none'",
+                                   "X-Frame-Options": "DENY"})
+            if method == "GET" and path == "/api/v1/openapi.json":
+                return self._json(200, openapi_doc())
+            addr, key, what = client_address(self.client_address[0], self.headers.get_all("X-Forwarded-For") or [], trusted), None, path
+            code, doc, raw = 0, {}, None
+            if lockout.is_blocked(addr):
+                code, doc = 429, {"error": "Too many tries. Try again later."}
+            elif self.headers.get(console.user_header) is not None or self.headers.get("Remote-User") is not None:
+                code, doc = 403, {"error": "Not with the login header."}
+            else:
+                key = keys.verify(self.headers.get("Authorization", ""))
+                if key is None:
+                    lockout.failed(addr)
+                    code, doc = 401, {"error": "Key not valid."}
+            if not code and method in ("POST", "DELETE") and (path == "/mcp" or self.headers.get("Content-Length")):
+                code, doc, raw = self._read_json(API_BODY_MAX)
+            if not code and path == "/mcp":
+                if method != "POST":
+                    code, doc = 405, {"error": "Use POST."}
+                else:
+                    keys.touch(key["id"])
+                    answer, what = mcp_handle(console, key, raw)
+                    what = f"/mcp {what}"
+                    log.info("API key \"%s\": POST %s -> %d from %s", key["name"], what, 200 if answer else 202, addr)
+                    if answer is None:
+                        return self._send(202, b"", "application/json")
+                    return self._json(200, answer)
+            if not code:
+                keys.touch(key["id"])
+                try:
+                    code, doc = api_call(console, key, method, path[len("/api/v1"):], raw if isinstance(raw, dict) else {})
+                except (CloudError, DNSError, ValueError) as e:
+                    code, doc = 400, {"error": str(e)}
+            log.info("API key %s: %s %s -> %d from %s", f'"{key["name"]}"' if key else "(none)", method, what, code, addr)
+            extra = {"WWW-Authenticate": "Bearer"} if code == 401 else {"Allow": "POST"} if code == 405 else None
+            return self._send(code, json.dumps(doc).encode(), "application/json", extra)
+
+        def _is_keyed(self, path: str) -> bool:
+            return path in ("/api/v1", "/mcp") or path.startswith("/api/v1/")
+
+        def do_DELETE(self):
+            path = self.path.split("?")[0]
+            if self._is_keyed(path):
+                return self._keyed("DELETE", path)
+            return self._send(404, b"not found\n", "text/plain")
+
         def do_GET(self):
             path = self.path.split("?")[0]
             if path == "/api/automation" or path.startswith("/api/automation/"):
                 return self._automation("GET", path)
+            if self._is_keyed(path):
+                return self._keyed("GET", path)
             if path == "/healthz":
                 snap = state.snapshot(name)
                 fresh = snap["last_ok"] is not None and time.time() - snap["last_ok"] < 3 * interval + 60
@@ -2481,6 +2684,8 @@ def serve_health(port: int, name: str, state: State, interval: int, console: "Co
             path = self.path.split("?")[0]
             if path == "/api/automation" or path.startswith("/api/automation/"):
                 return self._automation("POST", path)
+            if self._is_keyed(path):
+                return self._keyed("POST", path)
             if not path.startswith("/api/"):
                 return self._send(404, b"not found\n", "text/plain")
             if not self._console_allowed():
@@ -2593,6 +2798,451 @@ def save_settings(changes: dict) -> list:
         os.replace(path + ".new", path)
         os.environ.update({k: saved[k] for k in changed})
     return changed
+
+
+# --- API keys: /api/v1/ (REST) and /mcp (assistants), by bearer key only. Keys are made and revoked
+# on the page alone; satmuxctl keeps only each key's SHA-256.
+API_KEY_FILE = "api-keys.json"
+API_KEY_MAX = 50
+API_KEY_PREFIX = "smx_"
+API_KEY_RE = re.compile(r"^smx_[a-z2-7]{52}$")
+API_KEY_TOUCH_S = 60            # last_used reaches the disk at most once a minute per key
+API_KEY_EXPIRY = {"30d": 30 * 86400, "90d": 90 * 86400, "1y": 365 * 86400, "never": 0}
+API_SCOPES = {"devices": "Devices", "servers": "Your Servers", "vpns": "VPNs", "settings": "Settings"}
+API_BODY_MAX = 65536            # a VPN profile is the largest body
+MCP_PROTOCOL = "2025-06-18"
+
+
+def api_key_hash(key: str) -> str:
+    return hashlib.sha256(key.encode()).hexdigest()
+
+
+class ApiKeys:
+    """api-keys.json in the data directory (0600): per key its hash, name, last 4 characters, scopes,
+    created, expires and last used. Never the key."""
+
+    def __init__(self, data_dir: str, clock=time.time):
+        self.path, self.clock = os.path.join(data_dir, API_KEY_FILE), clock
+        self.lock = threading.Lock()
+        self.used: dict = {}       # id -> last use (memory)
+        self.written: dict = {}    # id -> when last_used was last written
+
+    def _load(self) -> list:
+        try:
+            with open(self.path, encoding="utf-8") as f:
+                doc = json.load(f)
+        except (OSError, ValueError):
+            return []
+        keys = doc.get("keys") if isinstance(doc, dict) else None
+        return [k for k in keys if isinstance(k, dict) and k.get("id") and k.get("hash")] if isinstance(keys, list) else []
+
+    def _save(self, keys: list):
+        fd = os.open(self.path + ".new", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w") as f:
+            json.dump({"keys": keys}, f, indent=1)
+        os.replace(self.path + ".new", self.path)
+
+    def _view(self, k: dict) -> dict:
+        used = max(k.get("last_used") or 0, self.used.get(k["id"], 0)) or None
+        return {"id": k["id"], "name": k["name"], "last4": k["last4"], "scopes": list(k.get("scopes", [])),
+                "created": k.get("created"), "expires": k.get("expires"), "last_used": used}
+
+    def list(self) -> list:
+        with self.lock:
+            return [self._view(k) for k in self._load()]
+
+    def create(self, name, scopes, expires) -> tuple[dict, str]:
+        """A new key: returns its entry and the key itself, which is not kept."""
+        name = clean_label(name)
+        if not isinstance(scopes, list) or any(s not in API_SCOPES for s in scopes):
+            raise CloudError("Choose what the key can change.")
+        if expires not in API_KEY_EXPIRY:
+            raise CloudError("Choose when the key expires.")
+        key = API_KEY_PREFIX + base64.b32encode(secrets.token_bytes(32)).decode().rstrip("=").lower()
+        now = int(self.clock())
+        entry = {"id": secrets.token_hex(6), "hash": api_key_hash(key), "name": name, "last4": key[-4:],
+                 "scopes": [s for s in API_SCOPES if s in scopes], "created": now,
+                 "expires": now + API_KEY_EXPIRY[expires] if API_KEY_EXPIRY[expires] else None, "last_used": None}
+        with self.lock:
+            keys = self._load()
+            if len(keys) >= API_KEY_MAX:
+                raise CloudError("Too many keys.")
+            self._save(keys + [entry])
+        return self._view(entry), key
+
+    def revoke(self, kid: str) -> bool:
+        with self.lock:
+            keys = self._load()
+            keep = [k for k in keys if k["id"] != kid]
+            if len(keep) == len(keys):
+                return False
+            self._save(keep)
+            self.used.pop(kid, None)
+            self.written.pop(kid, None)
+        return True
+
+    def verify(self, header: str) -> dict | None:
+        """The key an Authorization header carries, if it is one of ours and not expired."""
+        scheme, _, given = (header or "").strip().partition(" ")
+        given = given.strip()
+        if scheme.lower() != "bearer" or not API_KEY_RE.match(given):
+            return None
+        digest, found = api_key_hash(given), None
+        with self.lock:
+            for k in self._load():
+                if hmac.compare_digest(digest, str(k["hash"])):
+                    found = k
+        if found is None or (found.get("expires") and self.clock() >= found["expires"]):
+            return None
+        return found
+
+    def touch(self, kid: str):
+        now = int(self.clock())
+        with self.lock:
+            self.used[kid] = now
+            if now - self.written.get(kid, -API_KEY_TOUCH_S) < API_KEY_TOUCH_S:
+                return
+            keys = self._load()
+            for k in keys:
+                if k["id"] == kid:
+                    k["last_used"] = now
+                    self._save(keys)
+                    self.written[kid] = now
+
+
+def _v1_state(c: "Console") -> dict:
+    return c.handle("GET", "/api/state", {})[1]
+
+
+def _v1_status(c, p, b):
+    st = _v1_state(c)
+    devs = st.get("devices", [])
+    return 200, {"version": VERSION, "server_name": c.auth.base,
+                 "home": {k: st["home"].get(k) for k in ("name", "last_push", "error")},
+                 "health": st.get("relay_health"),
+                 "devices": {"total": len(devs), "connected": sum(1 for d in devs if d.get("connected"))},
+                 "servers": len(st.get("servers", [])), "vpns": len(st.get("vpns", [])),
+                 "regions_on": [r["region"] for r in st.get("regions", []) if r.get("state") == "on"]}
+
+
+def _v1_servers(c, p, b):
+    st = _v1_state(c)
+    return 200, {"servers": st.get("servers", []),
+                 "pairing": [{k: r.get(k) for k in ("id", "label", "name", "addr")} for r in st.get("pairing", [])]}
+
+
+def _v1_settings(c, p, b):
+    view = c.handle("GET", "/api/settings", {})[1]
+    return 200, {k: ({"set": bool(v.get("set"))} if "set" in v else {"value": v.get("value", "")}) for k, v in view.items()}
+
+
+def _v1_link(c, p, b):
+    with c.lock:
+        return 200, {"name": p["device"], "link": c.auth.profile(p["device"])}
+
+
+def _v1_add_device(c, p, b):
+    code, doc = c.handle("POST", "/api/devices", {"label": b.get("label"), "kind": b.get("kind")})
+    if code != 200:
+        return code, doc
+    try:
+        with c.lock:
+            link = c.auth.profile(doc["name"])
+    except CloudError:
+        link = None   # until the home relay has been reached once
+    return 200, {"name": doc["name"], "label": c.auth.device_label(doc["name"]), "link": link, "push": doc.get("push")}
+
+
+def _v1_remove(kind: str, key: str):
+    def run(c, p, b):
+        return c.handle("POST", f"/api/{kind}/{p[key]}/remove", {})
+    return run
+
+
+def _v1_post(path: str, fields=(), rename: dict | None = None):
+    """A page action at `path` (with {param}s filled in) and the body fields it takes."""
+    def run(c, p, b):
+        body = {(rename or {}).get(f, f): b.get(f) for f in fields if f in b}
+        return c.handle("POST", path.format(**p), body)
+    return run
+
+
+def _v1_vpn_add(c, p, b):
+    code, doc = c.handle("POST", "/api/vpns", {k: b.get(k) for k in ("label", "conf", "server", "devices", "username", "password")})
+    return code, ({"id": doc["id"], "overlaps": doc.get("overlaps", []), "push": doc.get("push")} if code == 200 else doc)
+
+
+def _v1_settings_set(c, p, b):
+    return c.handle("POST", "/api/settings", {k: v for k, v in b.items()})
+
+
+STR = {"type": "string"}
+# method, path under /api/v1, scope ("" = every key), name, body properties, required body fields, handler
+API_ROUTES = [
+    ("GET", "/status", "", "Status", {}, [], _v1_status),
+    ("GET", "/devices", "", "Devices", {}, [], lambda c, p, b: (200, {"devices": _v1_state(c).get("devices", [])})),
+    ("GET", "/servers", "", "Servers", {}, [], _v1_servers),
+    ("GET", "/vpns", "", "VPNs", {}, [], lambda c, p, b: (200, {"vpns": _v1_state(c).get("vpns", [])})),
+    ("GET", "/regions", "", "Regions", {}, [], lambda c, p, b: (200, {"regions": _v1_state(c).get("regions", [])})),
+    ("GET", "/settings", "", "Settings", {}, [], _v1_settings),
+    ("POST", "/devices", "devices", "Add Device",
+     {"label": dict(STR, description="Name, e.g. Work Laptop"), "kind": dict(STR, enum=list(DEVICE_KINDS))},
+     ["label"], _v1_add_device),
+    ("GET", "/devices/{device}/link", "devices", "Device Link", {}, [], _v1_link),
+    ("POST", "/devices/{device}/rename", "devices", "Rename Device", {"label": STR}, ["label"],
+     _v1_post("/api/devices/{device}/rename", ["label"])),
+    ("POST", "/devices/{device}/exit", "devices", "Set Exit", {"exit": dict(STR, enum=["auto", "home"])}, ["exit"],
+     _v1_post("/api/devices/{device}/default", ["exit"], {"exit": "location"})),
+    ("DELETE", "/devices/{device}", "devices", "Remove Device", {}, [], _v1_remove("devices", "device")),
+    ("POST", "/servers/pair", "servers", "Add Server", {"label": dict(STR, description="Name, e.g. Cabin")}, ["label"],
+     _v1_post("/api/servers/pair", ["label"])),
+    ("POST", "/pairing/{request}/approve", "servers", "Approve Server", {}, [],
+     _v1_post("/api/pairing/{request}/approve")),
+    ("POST", "/pairing/{request}/decline", "servers", "Decline Server", {}, [],
+     _v1_post("/api/pairing/{request}/decline")),
+    ("POST", "/servers/{server}/rename", "servers", "Rename Server", {"label": STR}, ["label"],
+     _v1_post("/api/servers/{server}/rename", ["label"])),
+    ("DELETE", "/servers/{server}", "servers", "Remove Server", {}, [], _v1_remove("servers", "server")),
+    ("POST", "/vpns", "vpns", "Add VPN",
+     {"label": STR, "conf": dict(STR, description="WireGuard, AmneziaWG or OpenVPN profile"),
+      "server": dict(STR, description="Server name"), "devices": {"type": "array", "items": STR},
+      "username": STR, "password": STR}, ["label", "conf", "server"], _v1_vpn_add),
+    ("POST", "/vpns/{vpn}/rename", "vpns", "Rename VPN", {"label": STR}, ["label"],
+     _v1_post("/api/vpns/{vpn}/rename", ["label"])),
+    ("POST", "/vpns/{vpn}/server", "vpns", "Set Server", {"server": STR}, ["server"],
+     _v1_post("/api/vpns/{vpn}/server", ["server"])),
+    ("POST", "/vpns/{vpn}/devices", "vpns", "Set Devices", {"devices": {"type": "array", "items": STR}}, ["devices"],
+     _v1_post("/api/vpns/{vpn}/devices", ["devices"])),
+    ("POST", "/vpns/{vpn}/on", "vpns", "Turn On or Off", {"on": {"type": "boolean"}}, ["on"],
+     _v1_post("/api/vpns/{vpn}/on", ["on"])),
+    ("POST", "/vpns/{vpn}/login", "vpns", "Set Sign-In",
+     {"login": {"type": "object", "properties": {"username": STR, "password": STR}, "required": ["username", "password"]}},
+     ["login"], _v1_post("/api/vpns/{vpn}/login", ["login"])),
+    ("DELETE", "/vpns/{vpn}", "vpns", "Remove VPN", {}, [], _v1_remove("vpns", "vpn")),
+    ("POST", "/settings", "settings", "Change Settings",
+     {k: (dict(STR, writeOnly=True) if kind.get("secret") else STR) for k, kind in SETTINGS.items()}, [],
+     _v1_settings_set),
+]
+
+
+def api_route(method: str, sub: str):
+    """The route for a method and a path under /api/v1 (e.g. /devices/phone/link), and its parameters."""
+    parts = [urllib.parse.unquote(x) for x in sub.strip("/").split("/")] if sub.strip("/") else []
+    for route in API_ROUTES:
+        if route[0] != method:
+            continue
+        tmpl = route[1].strip("/").split("/")
+        if len(tmpl) != len(parts):
+            continue
+        params = {}
+        for t, x in zip(tmpl, parts):
+            if t.startswith("{"):
+                if not x or "/" in x:
+                    break
+                params[t[1:-1]] = x
+            elif t != x:
+                break
+        else:
+            return route, params
+    return None, {}
+
+
+def api_call(console: "Console", key: dict, method: str, sub: str, body: dict) -> tuple[int, dict]:
+    """One call by an API key: every key may look, only its scopes may change."""
+    route, params = api_route(method, sub)
+    if route is None:
+        return 404, {"error": "not found"}
+    scope = route[2]
+    if scope and scope not in key.get("scopes", []):
+        return 403, {"error": f"This key can’t change {API_SCOPES[scope]}."}
+    return route[6](console, params, body if isinstance(body, dict) else {})
+
+
+def _mcp_set_device_vpn(c, key, args):
+    vid, device, on = args.get("vpn"), args.get("device"), args.get("on")
+    if not isinstance(on, bool):
+        return 400, {"error": "Choose On or Off."}
+    code, doc = api_call(c, key, "GET", "/vpns", {})
+    found = [v for v in doc.get("vpns", []) if v["id"] == vid]
+    if not found:
+        return 404, {"error": "VPN not found."}
+    devices = set(found[0]["devices"]) | {device} if on else set(found[0]["devices"]) - {device}
+    return api_call(c, key, "POST", f"/vpns/{urllib.parse.quote(str(vid), safe='')}/devices", {"devices": sorted(devices)})
+
+
+# name, REST method and path (or a function and its scope), description
+MCP_TOOLS = [
+    ("get_status", "GET", "/status", "Home relay state, devices connected, servers, VPNs and regions on."),
+    ("list_devices", "GET", "/devices", "Devices: name, label, type, exit (auto or home), connected, last seen."),
+    ("add_device", "POST", "/devices", "Adds a device. Returns its link: open it on the device to install. "
+     "Anyone with the link can connect."),
+    ("device_link", "GET", "/devices/{device}/link", "A device's link: open it on the device to install. "
+     "Anyone with the link can connect."),
+    ("rename_device", "POST", "/devices/{device}/rename", "Renames a device."),
+    ("set_device_exit", "POST", "/devices/{device}/exit", "Where a device exits: auto (nearest region) or home."),
+    ("remove_device", "DELETE", "/devices/{device}", "Removes a device. Its link stops working."),
+    ("list_servers", "GET", "/servers", "Your servers and new servers waiting for approval."),
+    ("add_server", "POST", "/servers/pair", "Starts adding a server. Returns the install command to run on it; "
+     "the code in it works for 15 minutes. The server then waits for approval (list_servers, approve_server)."),
+    ("approve_server", "POST", "/pairing/{request}/approve", "Approves a server waiting for approval."),
+    ("decline_server", "POST", "/pairing/{request}/decline", "Declines a server waiting for approval."),
+    ("rename_server", "POST", "/servers/{server}/rename", "Renames a server."),
+    ("remove_server", "DELETE", "/servers/{server}", "Removes a server. The home server can't be removed."),
+    ("list_vpns", "GET", "/vpns", "VPNs on your servers: state, what they reach, the server and devices."),
+    ("add_vpn", "POST", "/vpns", "Adds a VPN from a WireGuard, AmneziaWG or OpenVPN profile, to run on one of your servers."),
+    ("rename_vpn", "POST", "/vpns/{vpn}/rename", "Renames a VPN."),
+    ("set_vpn_server", "POST", "/vpns/{vpn}/server", "Moves a VPN to another of your servers."),
+    ("set_vpn_on", "POST", "/vpns/{vpn}/on", "Turns a VPN on or off."),
+    ("set_vpn_devices", "POST", "/vpns/{vpn}/devices", "Sets which devices use a VPN."),
+    ("set_device_vpn", _mcp_set_device_vpn, "vpns", "Turns a VPN on or off for one device."),
+    ("remove_vpn", "DELETE", "/vpns/{vpn}", "Removes a VPN."),
+    ("list_regions", "GET", "/regions", "Cloud regions and whether each is on."),
+    ("get_settings", "GET", "/settings", "Settings. Secret ones show only whether they are set."),
+    ("change_settings", "POST", "/settings", "Changes settings. satmuxctl restarts to use them."),
+]
+
+
+def _route_by(method: str, path: str):
+    return next(r for r in API_ROUTES if r[0] == method and r[1] == path)
+
+
+def mcp_tool_defs() -> list:
+    """Each tool with its scope and JSON schema: path parameters and the route's body fields."""
+    out = []
+    for name, a, b, desc in MCP_TOOLS:
+        if callable(a):
+            props = {"vpn": dict(STR, description="VPN id"), "device": dict(STR, description="Device name"),
+                     "on": {"type": "boolean"}}
+            out.append({"name": name, "scope": b, "description": desc,
+                        "inputSchema": {"type": "object", "properties": props, "required": ["vpn", "device", "on"],
+                                        "additionalProperties": False}})
+            continue
+        route = _route_by(a, b)
+        params = re.findall(r"\{(\w+)\}", b)
+        props = {p: dict(STR, description={"request": "Request id (list_servers)", "server": "Server name",
+                                             "device": "Device name", "vpn": "VPN id"}[p]) for p in params}
+        props.update(route[4])
+        schema = {"type": "object", "properties": props, "additionalProperties": False}
+        if params or route[5]:
+            schema["required"] = params + route[5]
+        out.append({"name": name, "scope": route[2], "description": desc, "inputSchema": schema})
+    return out
+
+
+def mcp_call(console: "Console", key: dict, name: str, args: dict) -> tuple[int, dict] | None:
+    """Runs a tool as the REST call it mirrors; None when this key has no such tool."""
+    tool = next((t for t in MCP_TOOLS if t[0] == name), None)
+    scope = (tool[2] if callable(tool[1]) else _route_by(tool[1], tool[2])[2]) if tool else None
+    if tool is None or (scope and scope not in key.get("scopes", [])):
+        return None
+    if callable(tool[1]):
+        return tool[1](console, key, args)
+    method, path = tool[1], tool[2]
+    params = re.findall(r"\{(\w+)\}", path)
+    for p in params:
+        if not isinstance(args.get(p), str) or not args[p]:
+            return 400, {"error": f"Missing {p}."}
+    sub = re.sub(r"\{(\w+)\}", lambda m: urllib.parse.quote(args[m.group(1)], safe=""), path)
+    return api_call(console, key, method, sub, {k: v for k, v in args.items() if k not in params})
+
+
+def _rpc(mid, result=None, error=None) -> dict:
+    out = {"jsonrpc": "2.0", "id": mid}
+    out.update({"error": error} if error is not None else {"result": result})
+    return out
+
+
+def mcp_handle(console: "Console", key: dict, msg) -> tuple[dict | None, str]:
+    """One JSON-RPC message to /mcp: the answer (None for a notification) and what to log."""
+    if not isinstance(msg, dict) or msg.get("jsonrpc") != "2.0" or not isinstance(msg.get("method"), str):
+        if isinstance(msg, dict) and ("result" in msg or "error" in msg) and "method" not in msg:
+            return None, "response"
+        return _rpc(msg.get("id") if isinstance(msg, dict) else None, error={"code": -32600, "message": "Invalid request"}), "invalid"
+    method, mid = msg["method"], msg.get("id")
+    params = msg.get("params") if isinstance(msg.get("params"), dict) else {}
+    if "id" not in msg:   # notifications (notifications/initialized and the like) need no answer
+        return None, method
+    if method == "initialize":
+        return _rpc(mid, {"protocolVersion": MCP_PROTOCOL, "capabilities": {"tools": {"listChanged": False}},
+                          "serverInfo": {"name": "satmux", "version": VERSION}}), method
+    if method == "ping":
+        return _rpc(mid, {}), method
+    if method == "tools/list":
+        tools = [{k: t[k] for k in ("name", "description", "inputSchema")} for t in mcp_tool_defs()
+                 if not t["scope"] or t["scope"] in key.get("scopes", [])]
+        return _rpc(mid, {"tools": tools}), method
+    if method == "tools/call":
+        name, args = params.get("name"), params.get("arguments") or {}
+        if not isinstance(name, str) or not isinstance(args, dict):
+            return _rpc(mid, error={"code": -32602, "message": "Invalid params"}), method
+        try:
+            done = mcp_call(console, key, name, args)
+        except (CloudError, DNSError, ValueError) as e:
+            done = 400, {"error": str(e)}
+        if done is None:
+            return _rpc(mid, error={"code": -32602, "message": f"Unknown tool: {name}"}), f"{method} {name}"
+        code, doc = done
+        return _rpc(mid, {"content": [{"type": "text", "text": json.dumps(doc)}], "structuredContent": doc,
+                          "isError": code >= 400}), f"{method} {name} {code}"
+    return _rpc(mid, error={"code": -32601, "message": "Method not found"}), method
+
+
+def openapi_doc() -> dict:
+    """The OpenAPI 3.1 description of /api/v1/, from API_ROUTES."""
+    names = {(t[1], t[2]): t[0] for t in MCP_TOOLS if not callable(t[1])}
+    paths: dict = {}
+    for method, path, scope, summary, props, required, _ in API_ROUTES:
+        op = {"summary": summary, "operationId": names.get((method, path), summary.lower().replace(" ", "_")),
+              "description": f"Needs a key that can change {API_SCOPES[scope]}." if scope else "Any key.",
+              "x-satmux-scope": scope or "view",
+              "responses": {"200": {"description": "Done", "content": {"application/json": {"schema": {"type": "object"}}}},
+                            "400": {"$ref": "#/components/responses/Error"},
+                            "401": {"$ref": "#/components/responses/Error"},
+                            "403": {"$ref": "#/components/responses/Error"},
+                            "404": {"$ref": "#/components/responses/Error"},
+                            "429": {"$ref": "#/components/responses/Error"}}}
+        params = re.findall(r"\{(\w+)\}", path)
+        if params:
+            op["parameters"] = [{"name": p, "in": "path", "required": True, "schema": STR} for p in params]
+        if props:
+            schema = {"type": "object", "properties": props}
+            if required:
+                schema["required"] = required
+            op["requestBody"] = {"required": True, "content": {"application/json": {"schema": schema}}}
+        paths.setdefault(path, {})[method.lower()] = op
+    return {"openapi": "3.1.0",
+            "info": {"title": "Satmux API", "version": VERSION,
+                     "description": "Every key can view. Scopes: " + ", ".join(f"{k} ({v})" for k, v in API_SCOPES.items()) + "."},
+            "servers": [{"url": "/api/v1"}],
+            "security": [{"apiKey": []}],
+            "components": {"securitySchemes": {"apiKey": {"type": "http", "scheme": "bearer", "bearerFormat": "smx_…"}},
+                           "responses": {"Error": {"description": "Error", "content": {"application/json": {
+                               "schema": {"type": "object", "properties": {"error": STR}}}}}}},
+            "paths": paths}
+
+
+def api_reference_html() -> str:
+    """The reference at /api/v1/: plain HTML with the page's own styles, no script."""
+    import html as h
+    css = re.search(r"<style nonce=\"__NONCE__\">(.*?)</style>", console_html(), re.S).group(1)
+    groups = [("", "View")] + list(API_SCOPES.items())
+    tables = []
+    for scope, title in groups:
+        rows = "".join(f"<tr><td class=\"name\">{h.escape(summary)}</td><td><code>{method} /api/v1{h.escape(path)}</code></td></tr>"
+                       for method, path, s, summary, *_ in API_ROUTES if s == scope)
+        tables.append(f"<h2>{h.escape(title)}</h2><div class=\"card tablebox\"><table><tbody>{rows}</tbody></table></div>")
+    tools = "".join(f"<tr><td class=\"name\">{h.escape(t['name'])}</td><td>{h.escape(API_SCOPES.get(t['scope'], 'View'))}</td></tr>"
+                    for t in mcp_tool_defs())
+    return ("<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">"
+            "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>Satmux API</title>"
+            f"<style nonce=\"__NONCE__\">{css}</style></head><body><main><div class=\"wrap\">"
+            "<div class=\"top\"><h1>Satmux API</h1><a class=\"btn\" href=\"openapi.json\">OpenAPI</a></div>"
+            "<h2>Authorization</h2><div class=\"card\">"
+            "<div class=\"row\"><span>Header</span><code>Authorization: Bearer smx_…</code></div></div>"
+            + "".join(tables)
+            + "<h2>MCP Server</h2><div class=\"card\"><div class=\"row\"><span>Address</span><code>/mcp</code></div></div>"
+            f"<h2>MCP Tools</h2><div class=\"card tablebox\"><table><tbody>{tools}</tbody></table></div>"
+            "</div></main></body></html>")
 
 
 def env_int(key: str, default: int) -> int:

@@ -44,7 +44,7 @@ private struct RootView: View {
         case "relayvpn": return [.settings, .relayVPN(DemoMode.relayVPNKey)]
         case "controlpage": return [.settings, .controlPage]
         case "diagnostics": return [.settings, .diagnostics]
-        case "statistics": return [.statistics]
+        case "statistics", "details": return [.details]
         case "ondemand": return [.settings, .onDemand]
         case "speedtest": return [.settings, .diagnostics, .speedTest]
         default: return []

@@ -48,6 +48,10 @@ extension TunnelController {
             message = "Add a Satmux link first."
             return
         }
+        guard !VPNNaming.isTaken(new.name, among: vpnNamesTaken()) else {
+            message = "Name already used."
+            return
+        }
         var added = new
         if added.on, let conflict = VPNRouter.conflict(turningOn: added, among: vpns) {
             message = conflict.message
@@ -71,6 +75,10 @@ extension TunnelController {
     /// Saves an edited VPN (name, Reaches, DNS, On).
     func updateVPN(_ edited: VPNProfile) {
         guard let index = vpns.firstIndex(where: { $0.id == edited.id }), vpns[index] != edited else { return }
+        if edited.name != vpns[index].name, VPNNaming.isTaken(edited.name, among: vpnNamesTaken(excluding: edited.id)) {
+            message = "Name already used."
+            return
+        }
         var others = vpns
         others.remove(at: index)
         if edited.on, let conflict = VPNRouter.conflict(turningOn: edited, among: others) {
@@ -108,6 +116,8 @@ extension TunnelController {
 
     /// "Connected", "Connecting…", "Not Reachable" while it runs; otherwise "On" or "Off".
     func statusText(of vpn: VPNProfile) -> String {
+        let on = vpn.on || options.exit == .vpn(vpn.id)
+        guard on else { return "Off" }   // the last stats can still list it until the tunnel restarts
         if isConnected, let state = stats?.vpns?[vpn.id] {
             switch state {
             case "connected", "connected through satmux": return "Connected"
@@ -115,22 +125,59 @@ extension TunnelController {
             default: return "Connecting…"
             }
         }
-        return vpn.on || options.exit == .vpn(vpn.id) ? "On" : "Off"
+        return "On"
     }
 
-    /// "Home network via Home": shown only while a VPN that reaches only some addresses is on.
-    var homeNetworkLine: String? {
-        let names = vpns.filter { $0.on && !$0.reachesEverything }.map(\.name)
-            + relayVPNs.filter { !$0.exit && relayVPNIsOn($0) && relayVPNSupport[$0.server.lowercased()] == true }.map(\.label)
-        guard !names.isEmpty else { return nil }
-        return "Home network via " + ListFormatter.localizedString(byJoining: names)
+    // MARK: Your VPNs on Home
+
+    /// The VPNs that reach only some addresses, with their toggles.
+    var yourVPNRows: [YourVPNRow] {
+        let off = Set(UserDefaults.standard.stringArray(forKey: Self.relayVPNOffKey) ?? [])
+        return YourVPNs.rows(vpns: vpns, relayVPNs: relayVPNs, exit: options.exit, connected: isConnected, relayVPNsOff: off,
+                             deviceStates: stats?.vpns ?? [:], serverStates: relayVPNStates, serverSupport: relayVPNSupport)
+    }
+
+    /// The same as the On switch in Settings; while disconnected it is kept for the next connect.
+    func setYourVPN(_ row: YourVPNRow, on: Bool) {
+        switch row.kind {
+        case .device(let id): setVPN(id, on: on)
+        case .server(let key):
+            guard let vpn = relayVPNs.first(where: { $0.key == key }) else { return }
+            setRelayVPN(vpn, on: on)
+        }
+    }
+
+    // MARK: Names
+
+    /// The exits' names: Automatic, Home, the regions, the user's servers.
+    var exitNames: [String] {
+        var names = ["Automatic", "Home"]
+        names += RegionNames.cities.values
+        names += regions?.catalog.map(\.city) ?? []
+        names += regions?.regions.map(\.city) ?? []
+        names += satmuxExits.map(\.title)
+        names += profile?.servers.map(\.label) ?? []
+        return names
+    }
+
+    /// Names a VPN may not take: the exits' and the other VPNs'.
+    func vpnNamesTaken(excluding id: String? = nil) -> [String] {
+        let others: [String] = vpns.filter { $0.id != id }.map(\.name)
+        return exitNames + others + relayVPNs.map(\.label)
+    }
+
+    /// Once, after loading: a VPN named like an exit or an earlier VPN becomes "<name> VPN".
+    func renameClashingVPNs() {
+        guard let renamed = VPNNaming.renamingClashes(vpns, exitNames: exitNames + relayVPNs.map(\.label)) else { return }
+        vpns = renamed
+        saveConfiguration(restart: false) { cfg, _ in StoredProfile.store(renamed, into: &cfg) }
     }
 
     // MARK: VPNs the user's servers run
 
     var relayVPNs: [RelayVPN] { profile?.relayVPNs ?? [] }
 
-    private static let relayVPNOffKey = "satmux.relayvpn.off"
+    static let relayVPNOffKey = "satmux.relayvpn.off"
 
     func relayVPNIsOn(_ vpn: RelayVPN) -> Bool {
         !(UserDefaults.standard.stringArray(forKey: Self.relayVPNOffKey) ?? []).contains(vpn.key)

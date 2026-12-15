@@ -40,6 +40,32 @@ class ProfileStore(context: Context, private val sealer: Sealer = Sealer.keystor
         get() = prefs.getStringSet("relayVPNsOff", emptySet()).orEmpty().toSet()
         set(value) = prefs.edit().putStringSet("relayVPNsOff", value).apply()
 
+    /** Settings › Connect On Demand. */
+    var onDemand: OnDemandSettings
+        get() = OnDemandSettings(
+            on = prefs.getBoolean("onDemand", false),
+            trusted = runCatching {
+                val a = JSONArray(prefs.getString("onDemandTrusted", "[]"))
+                List(a.length()) { a.getString(it) }
+            }.getOrDefault(emptyList()),
+            mobileData = prefs.getBoolean("onDemandMobileData", true),
+        )
+        set(value) = prefs.edit()
+            .putBoolean("onDemand", value.on)
+            .putString("onDemandTrusted", JSONArray(value.trusted).toString())
+            .putBoolean("onDemandMobileData", value.mobileData)
+            .apply()
+
+    /** Disconnected by hand: Connect On Demand waits for the next Connect. */
+    var onDemandPaused: Boolean
+        get() = prefs.getBoolean("onDemandPaused", false)
+        set(value) = prefs.edit().putBoolean("onDemandPaused", value).apply()
+
+    /** Use Without Satmux: the network ([NetworkKind.id]) where Satmux stays off until it changes. */
+    var onDemandBypass: String?
+        get() = prefs.getString("onDemandBypass", null)
+        set(value) = prefs.edit().putString("onDemandBypass", value).apply()
+
     var vpns: List<VPNProfile>
         get() = runCatching {
             val a = JSONArray(prefs.getString("vpns", "[]"))
@@ -74,6 +100,10 @@ data class Status(
     val cantConnect: Boolean = false,
     /** A login page is in the way (hotel, airline). */
     val loginNeeded: Boolean = false,
+    /** One VPN carries everything without Satmux (Can't Connect › Use <VPN>). */
+    val direct: Boolean = false,
+    /** Unix epoch seconds when direct mode started. */
+    val directSince: Double? = null,
 )
 
 /** What the tunnel learned: from the server's gateway, and of the VPNs on this device. */
@@ -86,6 +116,8 @@ data class ServerInfo(
     val regions: RegionsInfo? = null,
     /** The VPNs on this device, by id: "up", "carried", "connecting", "error" (the core's). */
     val deviceVPNStates: Map<String, String> = emptyMap(),
+    /** Compression saving share from `/stats.json` (0..1), null until known. */
+    val compressionSavedShare: Double? = null,
 )
 
 object TunnelState {
@@ -108,6 +140,10 @@ object TunnelState {
     }
 
     fun server(change: (ServerInfo) -> ServerInfo) = serverState.update(change)
+
+    /** The running VPN is Always-on VPN (system settings): Satmux doesn't disconnect it itself. */
+    @Volatile
+    var alwaysOn = false
 
     fun stats(): Stats? = statsSource?.invoke()?.let { runCatching { Stats.parse(it) }.getOrNull() }
 }

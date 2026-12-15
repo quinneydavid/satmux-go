@@ -45,14 +45,15 @@
 	function base() {
 		return {
 			setup: {step: 4, default_home: 'satmux-7Q3D', default_home_pass: 'h4Kp9xRt2w'},
-			mode: 'satmux', exit: 'Singapore', login: null, has_profile: true, wifi: true, airplane: false, reach: 'ok',
+			mode: 'satmux', exit: 'Singapore', login: null, has_profile: true, wifi: true, airplane: false, reach: 'ok', reach_vpn: null, vpns: [],
 			uplinks: [
 				{id: 'wifi', kind: 'wifi', ssid: 'Cabin-WiFi', secure: false, state: 'online', connections: 6, latency_ms: 640},
 				{id: 'phone', kind: 'phone', name: 'iPhone', plugged: true, state: 'standby', carrier: '5G', today: 0},
 				{id: 'ethernet', kind: 'ethernet', state: 'down'},
 			],
 			networks: {home: {ssid: 'satmux-7Q3D', enabled: true}, shared: {ssid: 'satmux-7Q3D-home', enabled: true, available: true, exit: 'home', custom_name: false}},
-			exits: [{id: 'home', name: 'Home'}, {id: 'parents-house.vpn.example.com', name: 'Parents’ House'}, {id: 'office.vpn.example.com', name: 'Office'}],
+			exits: [{id: 'home', name: 'Home'}, {id: 'parents-house.vpn.example.com', name: 'Parents’ House'}, {id: 'office.vpn.example.com', name: 'Office'},
+				{id: 'vpn:7c2e9a41', name: 'Work', vpn: true}],
 			speedtest: {running: false, phase: '', progress: 0, results: [
 				{t: now() - 3600 * 2, network: 'Cabin-WiFi', ...plane()},
 				{t: now() - 86400 * 2, network: 'Hotel-Guest', ...ground()},
@@ -168,8 +169,14 @@
 				if (!sh.custom_name) sh.ssid = follow(b.exit);
 				break;
 			}
-			case 'try_again': S.reach = 'ok'; S.diag.carriers = 12; S.latency.now_ms = 640; S.uplinks[0].state = 'online'; break;
+			case 'try_again': S.reach = 'ok'; S.reach_vpn = null; S.diag.carriers = 12; S.latency.now_ms = 640; S.uplinks[0].state = 'online'; break;
 			case 'use_direct': if (S.reach !== 'blocked') fail('Satmux is connected.'); S.reach = 'direct'; S.uplinks[0].state = 'online'; break;
+			case 'use_vpn': {
+				if (S.reach !== 'blocked') fail('Satmux is connected.');
+				const v = S.vpns.find(x => x.id === b.id) || fail('Unknown VPN.');
+				S.reach = 'direct'; S.reach_vpn = v.name; S.uplinks[0].state = 'online';
+				break;
+			}
 			case 'lan': {
 				const oldp = S.lan.router_ip.replace(/\.\d+$/, '.'), newp = b.router_ip.replace(/\.\d+$/, '.');  // gitleaks:allow
 				S.devices.forEach(d => { if (d.network !== 'home') return; if (d.ip) d.ip = d.ip.replace(oldp, newp); if (d.reserved_ip) d.reserved_ip = d.reserved_ip.replace(oldp, newp); });

@@ -8,8 +8,12 @@
 //!
 //! `--tun satmux0 --tun-table 202` adds a TUN device for UDP (Linux): packet mode to the same
 //! relay, a default route through the device in that table while a carrier is ready.
+//! `--vpn-exit <id>` chooses that VPN on the server as the exit (docs/PROTOCOL.md 3.5) for what
+//! goes through the device.
 
 mod carrier;
+#[cfg(target_os = "linux")]
+mod gateway;
 mod net;
 mod tls;
 #[cfg(target_os = "linux")]
@@ -50,6 +54,7 @@ struct Args {
     tun: String,
     tun_carriers: usize,
     tun_table: u32,
+    vpn_exit: String,
 }
 
 fn parse_args() -> Result<Args, String> {
@@ -92,6 +97,17 @@ fn parse_args() -> Result<Args, String> {
                 a.tun_carriers = v.parse().map_err(|_| format!("--tun-carriers: {v}"))?
             }
             "--tun-table" => a.tun_table = v.parse().map_err(|_| format!("--tun-table: {v}"))?,
+            "--vpn-exit" => {
+                if v.is_empty()
+                    || v.len() > 16
+                    || !v
+                        .bytes()
+                        .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
+                {
+                    return Err(format!("--vpn-exit: not a VPN id: {v}"));
+                }
+                a.vpn_exit = v
+            }
             // accepted for compatibility with the router's init script; not served here
             "--fast-port" | "--gh-sock" => {}
             other => return Err(format!("unknown option {other}")),
@@ -99,6 +115,9 @@ fn parse_args() -> Result<Args, String> {
     }
     if a.profile.is_empty() {
         return Err("need --profile satmux://... or SATMUX_PROFILE".into());
+    }
+    if !a.vpn_exit.is_empty() && a.tun.is_empty() {
+        return Err("--vpn-exit needs --tun".into());
     }
     a.carriers = a.carriers.clamp(1, 64);
     a.tun_carriers = a.tun_carriers.clamp(1, 16);
@@ -544,16 +563,22 @@ fn start_udp(a: &Args, ep: &Endpoint, ports: &[u16], proto: u8) -> Result<Option
             name: a.tun.clone(),
             carriers: a.tun_carriers,
             table: a.tun_table,
+            vpn_exit: Some(a.vpn_exit.clone()).filter(|v| !v.is_empty()),
         };
         let status = tun::start(cfg, relay)?;
         log(&format!(
-            "UDP on {} ({} carriers{})",
+            "UDP on {} ({} carriers{}{})",
             a.tun,
             a.tun_carriers,
             if a.tun_table != 0 {
                 format!(", table {}", a.tun_table)
             } else {
                 String::new()
+            },
+            if a.vpn_exit.is_empty() {
+                String::new()
+            } else {
+                format!(", exit VPN {}", a.vpn_exit)
             }
         ));
         Ok(Some(status))

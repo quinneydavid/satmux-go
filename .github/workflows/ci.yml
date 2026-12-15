@@ -58,7 +58,7 @@ jobs:
 
   # Swift client core on Linux: build, unit + vector tests, then the tunnel engine against a real relay.
   swift:
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.SHIPOPS_RUNNER || 'ubuntu-latest' }}
     container: swift:6.1-noble
     steps:
       - uses: actions/checkout@v4
@@ -74,7 +74,7 @@ jobs:
             --profile '{profile}' --connect '{connect}' --echo '{echo}' --carriers 3
 
   swiftlint:
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.SHIPOPS_RUNNER || 'ubuntu-latest' }}
     container: ghcr.io/realm/swiftlint:0.59.1
     steps:
       - uses: actions/checkout@v4

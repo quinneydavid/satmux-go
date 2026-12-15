@@ -14,6 +14,7 @@ pub mod device_vpns;
 pub mod exits;
 pub mod http;
 pub mod menu;
+pub mod network;
 pub mod relay_vpns;
 pub mod routes;
 pub mod settings;

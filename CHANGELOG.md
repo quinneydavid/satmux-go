@@ -1,5 +1,63 @@
 # Changelog
 
+## 0.9.3 (2026-12-15)
+
+- **API Keys.** A new section on the control page: create keys with a name, what they can change
+  (Devices, Your Servers, VPNs, Settings; none is view only) and an expiry, see when each was last
+  used, revoke them. A key is shown once; satmuxctl keeps only its SHA-256 (`api-keys.json`, 0600).
+- satmuxctl: REST API under `/api/v1/` (OpenAPI 3.1 at `/api/v1/openapi.json`, reference at
+  `/api/v1/`) and an MCP server at `/mcp` (Streamable HTTP, `2025-06-18`), by API key only; the
+  login header is refused there. Tools are listed per key. No key sees device or VPN keys, the
+  signing key, other keys or secret settings. Failed tries share the automation token's limit.
+  Expose both paths without the login proxy (docs/API.md, docs/SETUP.md, docs/SECURITY.md).
+- **Android: Connect On Demand.** Settings › Connect On Demand: Connect Automatically, Except on
+  These Networks (Wi-Fi, with Add Current Network and Add Network…), On Mobile Data, and Always-on
+  VPN (opens the system's VPN settings). Disconnecting by hand pauses it until the next Connect; Use
+  Without Satmux skips that network until it changes. Wi-Fi names need location access, asked for
+  only on Add Current Network.
+- **Live stats on Home.** iPhone, iPad, Mac, Android and Windows: while connected, Home shows live
+  Download (blue) and Upload (orange) throughput with a 60-second line chart (compact in the Mac
+  menu bar; Windows tray shows throughput and summary info lines), followed by three tiles: Latency,
+  Saved (compression saving %), and Connected For. Quality is removed from Home; disconnected Home
+  shows only status, Your VPNs, and Details. Statistics is renamed to Details across all entry
+  points, with "Not connected." when disconnected and explanatory footers removed.
+- **Your VPNs on Home.** iPhone, iPad, Mac, Android and Windows: below Download, Upload and Quality,
+  the VPNs that reach only some addresses (on the device, and `vpn=` VPNs that aren't exits), each
+  with a switch (Windows: a check in the menu). The second line shows its addresses, or while
+  connected and on, Connecting… or Not Reachable. A switch turned while disconnected applies at the
+  next connect. Hidden when there are none; the "Home network via" line is gone.
+- **VPN names.** Add VPN fills in the name from the file name, else the server's first label (its
+  domain's when the first looks random), never Home. In every app and on the control page a VPN may
+  not share a name with an exit (Automatic, Home, a region, one of your servers) or another VPN:
+  "Name already used." VPNs named like one are renamed "<name> VPN" once.
+- Apple: a VPN that is off reads Off in Settings right away.
+- **Router: a VPN as the Second Network's exit.** Second Network › Exit lists your VPNs that carry
+  everything (`vpn=` with exit 1, on the home relay or one of your servers) under VPNs. With one
+  chosen, the second network's client connects to that VPN's server, and all of that network's
+  traffic (TCP too) goes into `satmux1` instead of stream mode; nothing leaves while it is down. The
+  name follows the VPN (`satmux-XXXX-work`).
+- satmux-client: `--vpn-exit <id>` (with `--tun`) chooses that VPN as the exit on the server's tunnel
+  gateway (`POST /vpn/select` through the TUN device), each time the device comes up or gets a new
+  address, every 5 minutes, and every 10 s until the server answers.
+- **Router: Use <VPN> on Can't Connect.** The page lists VPNs on the router (a `config vpn` section
+  in `/etc/config/satmux` naming an OpenWrt interface, e.g. `proto wireguard`) above Try Again.
+  Choosing one sends the main network through that interface until the uplink network changes. VPNs
+  on your servers need Satmux to reach them, so they are not offered; a router has none by default.
+- **Windows: reconnects after sleep and on another network.** Interface and route changes
+  (`NotifyIpInterfaceChange`, `NotifyRouteChange2`, and the default route every 5 s) and wake
+  (`WM_POWERBROADCAST`, or the timer stopping on Modern Standby). On another network the routes
+  outside the adapter move to the new gateway (old ones out first, one route per address), Allow
+  Local Network Access applies to the new local network, every carrier dials again, the VPNs on
+  this PC start again and server VPNs get `/vpn/select` again. After a long sleep the carriers dial
+  again. Nothing back within 30 s: Satmux connects from the start (login page, Can't Connect). The
+  tray shows Reconnecting… meanwhile.
+- Windows: `satmux.router` stays outside the tunnel when it resolves to a private address, as in
+  the iPhone and Mac apps, also at Can't Connect; asked of the gateway again on another network.
+- Rust core: `Inner::reconnect` (what `Engine::reconnect` does, from another thread).
+- satmuxctl: `SATMUX_TRUSTED_PROXIES` (CIDRs, environment only). Behind a listed proxy, the automation
+  API counts failed tries and logs by the caller's address from `X-Forwarded-For`, so one caller no
+  longer locks out the rest. From other peers the header is ignored.
+
 ## 0.9.2 (2026-12-14)
 
 - satmuxctl: automation API for tests (`SATMUX_AUTOMATION_TOKEN`, off when unset). Pair, approve,

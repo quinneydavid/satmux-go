@@ -46,9 +46,6 @@ data class ExitOption(
         }
 }
 
-/** A second of traffic as Home and Statistics show it. */
-data class LiveSample(val time: Long, val rttMs: Double?, val downBps: Double, val upBps: Double)
-
 /**
  * What the screens show and do: the link, the exit, the VPNs, latencies and the live numbers. The
  * tunnel itself is [TunnelService]; its state comes through [TunnelState].
@@ -67,12 +64,16 @@ class AppModel(private val context: Context, private val requestConnect: () -> U
         private set
     var relayVPNsOff by mutableStateOf<Set<String>>(emptySet())
         private set
+    var onDemand by mutableStateOf(OnDemandSettings())
+        private set
     var latencies by mutableStateOf<Map<String, Double?>>(emptyMap())
         private set
     var message by mutableStateOf<String?>(null)
     var stats by mutableStateOf<Stats?>(null)
         private set
     var live by mutableStateOf<List<LiveSample>>(emptyList())
+        private set
+    var nowMillis by mutableStateOf(System.currentTimeMillis())
         private set
     var status by mutableStateOf(Status())
     var server by mutableStateOf(ServerInfo())
@@ -89,6 +90,8 @@ class AppModel(private val context: Context, private val requestConnect: () -> U
         allowLocalNetwork = store.allowLocalNetwork
         vpns = store.vpns
         relayVPNsOff = store.relayVPNsOff
+        onDemand = store.onDemand
+        renameClashingVPNs()
     }
 
     private fun read(link: String): Profile? = try {
@@ -121,18 +124,29 @@ class AppModel(private val context: Context, private val requestConnect: () -> U
 
     // MARK: Connecting
 
-    /** Through the activity: notification and VPN permission first. */
-    fun connect() = requestConnect()
+    /** Through the activity: notification and VPN permission first. Connect On Demand resumes. */
+    fun connect() {
+        store.onDemandPaused = false
+        requestConnect()
+    }
 
-    fun disconnect() = TunnelService.disconnect(context)
+    /** Connect On Demand pauses until the next Connect (or it would connect again at once). */
+    fun disconnect() {
+        if (store.onDemand.on) store.onDemandPaused = true
+        TunnelService.disconnect(context)
+    }
 
     fun tryAgain() = TunnelService.retry(context)
 
-    /** Use Without Satmux: the VPN stops; traffic goes out unprotected. */
-    fun useWithoutSatmux() = TunnelService.disconnect(context)
+    /** Use Without Satmux: the VPN stops; traffic goes out unprotected. Connect On Demand skips this network until it changes. */
+    fun useWithoutSatmux() {
+        store.onDemandBypass = OnDemand.current(context).id
+        TunnelService.disconnect(context)
+    }
 
     /** Every second: the tunnel's numbers, the throughput since the last poll. */
     fun poll() {
+        nowMillis = System.currentTimeMillis()
         status = TunnelState.status.value
         server = TunnelState.server.value
         exit = store.exit(profile?.host) // the control page's default can change it
@@ -142,7 +156,7 @@ class AppModel(private val context: Context, private val requestConnect: () -> U
             return
         }
         val new = TunnelState.stats() ?: return
-        val now = System.currentTimeMillis()
+        val now = nowMillis
         val old = stats
         val last = live.lastOrNull()
         var down = 0.0
@@ -153,8 +167,20 @@ class AppModel(private val context: Context, private val requestConnect: () -> U
             up = maxOf(0L, new.bytesUp - old.bytesUp) * 8 / seconds
         }
         stats = new
-        live = (live + LiveSample(now, new.rttMs, down, up)).filter { now - it.time <= 60_000 }
+        live = LiveWindow.append(live, LiveSample(now, new.rttMs, down, up))
     }
+
+    val latencyText: String?
+        get() = if (status.direct) null else stats?.rttMs?.let { Format.ms(it) }
+
+    val savedText: String?
+        get() = if (status.direct) null else Format.savedPercent(server.compressionSavedShare)
+
+    val connectedForText: String?
+        get() {
+            val since = stats?.connectedSince ?: status.directSince ?: return null
+            return Format.connectedFor(nowMillis / 1000.0 - since)
+        }
 
     val quality: Quality?
         get() {
@@ -174,6 +200,23 @@ class AppModel(private val context: Context, private val requestConnect: () -> U
             Phase.DISCONNECTING -> "Disconnecting…"
             Phase.DISCONNECTED -> "Disconnected"
         }
+
+    // MARK: Connect On Demand
+
+    fun updateOnDemand(new: OnDemandSettings) {
+        val clean = new.copy(trusted = OnDemandSettings.clean(new.trusted))
+        val turnedOn = clean.on && !onDemand.on
+        onDemand = clean
+        store.onDemand = clean
+        if (turnedOn) store.onDemandPaused = false
+        OnDemand.sync(context)
+        // turned on where it applies: connect now, asking for the VPN permission if needed
+        if (turnedOn && status.phase == Phase.DISCONNECTED && OnDemand.decide(context) == OnDemandAction.CONNECT) {
+            connect()
+        } else {
+            OnDemand.check(context, force = true)
+        }
+    }
 
     // MARK: Exit
 
@@ -327,22 +370,58 @@ class AppModel(private val context: Context, private val requestConnect: () -> U
         return if (chosen) "On" else "Off"
     }
 
-    /** "Home network via Home": while a VPN that reaches only some addresses is on. */
-    val homeNetworkLine: String?
-        get() {
-            val p = profile ?: return null
-            val names = (if (BuildConfig.DEVICE_VPNS) vpns.filter { it.on && !it.reachesEverything }.map { it.name } else emptyList()) +
-                p.relayVPNs.filter { !it.exit && relayVPNIsOn(it) && server.relayVPNSupport[it.server.lowercase()] == true }.map { it.label }
-            if (names.isEmpty()) return null
-            val joined = if (names.size <= 2) names.joinToString(" and ") else names.dropLast(1).joinToString(", ") + ", and " + names.last()
-            return "Home network via $joined"
+    // MARK: Your VPNs on Home
+
+    /** The VPNs that reach only some addresses, with their switches. */
+    val yourVPNRows: List<YourVPNRow>
+        get() = YourVPNs.rows(
+            vpns = if (BuildConfig.DEVICE_VPNS) vpns else emptyList(),
+            relayVPNs = profile?.relayVPNs.orEmpty(),
+            exit = exit,
+            connected = isConnected,
+            relayVPNsOff = relayVPNsOff,
+            deviceStates = server.deviceVPNStates,
+            serverStates = server.relayVPNStates,
+            serverSupport = server.relayVPNSupport,
+        )
+
+    /** The same as the On switch in Settings; while disconnected it is kept for the next connect. */
+    fun setYourVPN(row: YourVPNRow, on: Boolean) {
+        if (row.server) {
+            profile?.relayVPNs?.firstOrNull { it.key == row.id }?.let { setRelayVPN(it, on) }
+        } else {
+            vpn(row.id)?.let { updateVPN(it.copy(on = on)) }
         }
+    }
+
+    // MARK: Names
+
+    /** The exits' names: Automatic, Home, the regions, the user's servers. */
+    val exitNames: List<String>
+        get() = listOf("Automatic", "Home") + RegionNames.all + server.regions?.regions.orEmpty().map { it.city } +
+            satmuxExits.map { it.title } + profile?.servers.orEmpty().map { it.label }
+
+    /** Names a VPN may not take: the exits' and the other VPNs'. */
+    fun vpnNamesTaken(except: String? = null): List<String> =
+        exitNames + vpns.filter { it.id != except }.map { it.name } + profile?.relayVPNs.orEmpty().map { it.label }
+
+    /** Once, on load: a VPN named like an exit or an earlier VPN becomes "<name> VPN". */
+    private fun renameClashingVPNs() {
+        val renamed = VPNNaming.renamingClashes(vpns, exitNames + profile?.relayVPNs.orEmpty().map { it.label }) ?: return
+        vpns = renamed
+        store.vpns = renamed
+    }
 
     // MARK: VPNs on this device (BuildConfig.DEVICE_VPNS)
 
     fun vpn(id: String) = vpns.firstOrNull { it.id == id }
 
-    fun addVPN(config: String, parsed: WireGuardConfig, name: String, reaches: List<String>, dns: List<String>) {
+    /** False (and a message) when the name is already used. */
+    fun addVPN(config: String, parsed: WireGuardConfig, name: String, reaches: List<String>, dns: List<String>): Boolean {
+        if (VPNNaming.isTaken(name, vpnNamesTaken())) {
+            message = "Name already used."
+            return false
+        }
         var added = VPNProfile.from(UUID.randomUUID().toString(), name, parsed).copy(reaches = reaches, dns = dns)
         VPNRouter.conflict(added, vpns)?.let {
             message = it.message
@@ -352,6 +431,7 @@ class AppModel(private val context: Context, private val requestConnect: () -> U
         vpns = vpns + added
         store.vpns = vpns
         vpnsChanged()
+        return true
     }
 
     /** A running tunnel picks up the change. */
@@ -361,6 +441,10 @@ class AppModel(private val context: Context, private val requestConnect: () -> U
 
     /** False (and a message) when it would clash with another VPN. */
     fun updateVPN(edited: VPNProfile): Boolean {
+        if (edited.name != vpn(edited.id)?.name && VPNNaming.isTaken(edited.name, vpnNamesTaken(except = edited.id))) {
+            message = "Name already used."
+            return false
+        }
         val others = vpns.filter { it.id != edited.id }
         if (edited.on) {
             VPNRouter.conflict(edited, others)?.let {

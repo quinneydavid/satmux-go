@@ -18,10 +18,11 @@ use serde_json::Value;
 
 use crate::device_vpns::{DnsRule, Outputs, Spec, Timing, VpnSet};
 use crate::http::{self, NetworkCheck};
+use crate::network::{self, Outside};
 use crate::{
-    alone_commands, default_route, dns_commands, down_commands, hold_commands, lan_commands,
-    lan_down_commands, local_subnets, measure, mtu_command, mtu_with_vpns, relay_ips, relay_routes,
-    up_commands, vpn_routes, vpn_routes_down, DefaultRoute, TunnelConfig, ADAPTER, VERSION,
+    alone_commands, default_route, dns_commands, down_commands, hold_commands, local_subnets,
+    measure, mtu_command, mtu_with_vpns, relay_ips, relay_routes, up_commands, vpn_routes,
+    vpn_routes_down, DefaultRoute, TunnelConfig, ADAPTER, VERSION,
 };
 
 /// No console window flashes up for the helper commands.
@@ -70,6 +71,11 @@ pub fn current_route() -> Option<DefaultRoute> {
     network().map(|(_, r)| r)
 }
 
+/// The default route now and the `route print -4` it came from (for the local subnets).
+pub fn current_network() -> Option<(String, DefaultRoute)> {
+    network()
+}
+
 fn write_packet(session: &Arc<wintun::Session>, p: &[u8]) {
     // a full ring drops the packet, as a full link would
     if let Ok(mut pk) = session.allocate_send_packet(p.len() as u16) {
@@ -112,7 +118,8 @@ struct Added {
 pub struct Plane {
     session: Arc<wintun::Session>,
     ifindex: u32,
-    gateway: Ipv4Addr,
+    /// The network's gateway: the VPN servers' routes go through it.
+    gateway: Mutex<Ipv4Addr>,
     /// Addresses that keep the original route already (the relays): left as they are.
     keep: Vec<Ipv4Addr>,
     set: RwLock<Option<Arc<VpnSet>>>,
@@ -134,7 +141,7 @@ impl Plane {
         Arc::new(Self {
             session,
             ifindex,
-            gateway,
+            gateway: Mutex::new(gateway),
             keep: keep.to_vec(),
             set: RwLock::new(None),
             engine: Mutex::new(None),
@@ -187,7 +194,8 @@ impl Plane {
         endpoints.sort();
         endpoints.dedup();
         // the servers keep the original route before the first handshake goes out
-        run_all(relay_routes(Some(self.gateway), &endpoints));
+        let gateway = *self.gateway.lock().unwrap();
+        run_all(relay_routes(Some(gateway), &endpoints));
         let out = Arc::new(VpnOut {
             session: self.session.clone(),
             engine: self.engine.lock().unwrap().clone(),
@@ -238,6 +246,12 @@ impl Plane {
         if let (true, Some((_, _, mtu))) = (ran, *self.local.lock().unwrap()) {
             let _ = run(&mtu_command(self.ifindex, mtu));
         }
+    }
+
+    /// Another network: the VPN servers' routes go through this gateway from the next
+    /// [`Plane::apply`].
+    fn set_gateway(&self, gateway: Ipv4Addr) {
+        *self.gateway.lock().unwrap() = gateway;
     }
 
     /// The adapter goes away: every VPN stops, their routes go, and none start again (a start
@@ -316,9 +330,19 @@ pub fn connect(order: &[Relay], all: &[Relay], allow_local_network: bool) -> Out
         return Outcome::Failed("No internet connection.".into());
     };
     let bypass = addresses(all);
+    // the travel router's page, while this PC's resolver is still the network's
+    let router_page =
+        network::resolve_router_page().or_else(|| network::ask_gateway(route.gateway));
+    let mut outside = Outside {
+        route,
+        bypass,
+        subnets: local_subnets(&route_print, route.local),
+        allow_local: true,
+        router_page,
+    };
     if measure(order, Duration::from_secs(3)).is_empty() {
         return match http::check_network() {
-            NetworkCheck::Online => match Hold::start(&wintun, order, route, &bypass) {
+            NetworkCheck::Online => match Hold::start(&wintun, order, outside) {
                 Ok(h) => Outcome::CantConnect(h),
                 Err(e) => Outcome::Failed(e),
             },
@@ -326,14 +350,10 @@ pub fn connect(order: &[Relay], all: &[Relay], allow_local_network: bool) -> Out
             NetworkCheck::Offline => Outcome::Failed("No internet connection.".into()),
         };
     }
-    let lan = if allow_local_network {
-        vec![]
-    } else {
-        local_subnets(&route_print, route.local)
-    };
+    outside.allow_local = allow_local_network;
     let mut last = String::from("No relay answered.");
     for relay in order {
-        match Tunnel::try_relay(&wintun, relay, route, &bypass, &lan) {
+        match Tunnel::try_relay(&wintun, relay, &outside) {
             Ok(t) => return Outcome::Up(t),
             Err(e) => last = e,
         }
@@ -347,10 +367,8 @@ struct Shared {
     applied: Mutex<Option<TunnelConfig>>,
     /// Exit VPN resolvers that replace the relay's DNS servers while chosen.
     dns_override: Mutex<Vec<Ipv4Addr>>,
-    relays: Vec<Ipv4Addr>,
-    route: DefaultRoute,
-    /// Local subnets to send through the tunnel (Allow Local Network Access off).
-    local_subnets: Vec<(Ipv4Addr, u8)>,
+    /// The routes outside the adapter, for the network now.
+    outside: Mutex<Outside>,
     ifindex: u32,
     failed: AtomicBool,
     plane: Arc<Plane>,
@@ -382,18 +400,10 @@ impl Sink for ToAdapter {
                 if applied.as_ref() == Some(&cfg) {
                     return;
                 }
-                run_all(up_commands(
-                    &cfg,
-                    s.ifindex,
-                    Some(s.route.gateway),
-                    &s.relays,
-                ));
+                run_all(up_commands(&cfg, s.ifindex, &s.outside.lock().unwrap()));
                 let dns = s.dns_override.lock().unwrap().clone();
                 if !dns.is_empty() {
                     run_all(dns_commands(s.ifindex, &dns));
-                }
-                if !s.local_subnets.is_empty() {
-                    run_all(lan_commands(&s.local_subnets, s.ifindex, s.route));
                 }
                 s.plane.set_local(&cfg);
                 *applied = Some(cfg);
@@ -445,9 +455,7 @@ impl Tunnel {
     fn try_relay(
         wintun: &wintun::Wintun,
         relay: &Relay,
-        route: DefaultRoute,
-        bypass: &[Ipv4Addr],
-        lan: &[(Ipv4Addr, u8)],
+        outside: &Outside,
     ) -> Result<Tunnel, String> {
         if relay_ips(relay).is_empty() {
             return Err(format!("Can’t find {}.", relay.host));
@@ -464,12 +472,15 @@ impl Tunnel {
             state: Mutex::new(State::Connecting),
             applied: Mutex::new(None),
             dns_override: Mutex::new(vec![]),
-            relays: bypass.to_vec(),
-            route,
-            local_subnets: lan.to_vec(),
+            outside: Mutex::new(outside.clone()),
             ifindex,
             failed: AtomicBool::new(false),
-            plane: Plane::new(session.clone(), ifindex, route.gateway, bypass),
+            plane: Plane::new(
+                session.clone(),
+                ifindex,
+                outside.route.gateway,
+                &outside.bypass,
+            ),
         });
         let opts = Options {
             client: format!("satmux-windows/{VERSION}"),
@@ -494,7 +505,7 @@ impl Tunnel {
             let mut e = engine;
             e.stop();
             let _ = session.shutdown();
-            run_all(down_commands(bypass));
+            run_all(outside.down(ifindex));
             return Err(format!("{} didn’t connect ({why}).", relay.host));
         }
         *shared.state.lock().unwrap() = State::Connected {
@@ -583,6 +594,26 @@ impl Tunnel {
         self.shared.plane.clone()
     }
 
+    /// The default route the routes outside the adapter are set for.
+    pub fn route(&self) -> DefaultRoute {
+        self.shared.outside.lock().unwrap().route
+    }
+
+    /// Every carrier closes and dials again at once (after sleep).
+    pub fn redial(&self) {
+        if let Some(e) = &self.engine {
+            e.reconnect();
+        }
+    }
+
+    /// For another network, from a background thread.
+    pub fn rerouter(&self) -> Option<Rerouter> {
+        Some(Rerouter {
+            shared: self.shared.clone(),
+            engine: self.engine.as_ref()?.inner.clone(),
+        })
+    }
+
     pub fn stop(&mut self) {
         self.stop.store(true, Ordering::SeqCst);
         self.shared.plane.close();
@@ -593,11 +624,64 @@ impl Tunnel {
         if let Some(r) = self.reader.take() {
             let _ = r.join();
         }
-        run_all(down_commands(&self.shared.relays));
-        if !self.shared.local_subnets.is_empty() {
-            run_all(lan_down_commands(self.shared.route));
-        }
+        // Off first: a move to another network under way adds nothing after this
         *self.shared.state.lock().unwrap() = State::Off;
+        run_all(
+            self.shared
+                .outside
+                .lock()
+                .unwrap()
+                .down(self.shared.ifindex),
+        );
+    }
+}
+
+/// Moves a running tunnel to another network.
+pub struct Rerouter {
+    shared: Arc<Shared>,
+    engine: Arc<Inner>,
+}
+
+impl Rerouter {
+    /// The routes outside the adapter for the new default route (the local subnets from
+    /// `route_print`, satmux.router asked of the new gateway), then every carrier dials again.
+    /// `force`: set again even if nothing changed (the network was gone). The VPNs on this PC
+    /// route through the new gateway from their next start.
+    pub fn apply(&self, route: DefaultRoute, route_print: &str, force: bool) {
+        let s = &self.shared;
+        let mut new = {
+            let mut cur = s.outside.lock().unwrap();
+            if *s.state.lock().unwrap() == State::Off {
+                return;
+            }
+            let new = Outside {
+                route,
+                bypass: cur.bypass.clone(),
+                subnets: local_subnets(route_print, route.local),
+                allow_local: cur.allow_local,
+                router_page: None,
+            };
+            run_all(network::reroute(&cur, &new, s.ifindex, force));
+            *cur = new.clone();
+            new
+        };
+        s.plane.set_gateway(route.gateway);
+        // the new gateway is reachable outside the tunnel now: ask it for satmux.router
+        if let Some(page) = network::ask_gateway(route.gateway) {
+            let before = new.up(s.ifindex);
+            new.router_page = Some(page);
+            let mut cur = s.outside.lock().unwrap();
+            if cur.route == route && *s.state.lock().unwrap() != State::Off {
+                run_all(
+                    new.up(s.ifindex)
+                        .into_iter()
+                        .filter(|c| !before.contains(c))
+                        .collect(),
+                );
+                *cur = new;
+            }
+        }
+        self.engine.reconnect();
     }
 }
 
@@ -615,21 +699,17 @@ pub struct Hold {
     session: Arc<wintun::Session>,
     reader: Option<JoinHandle<()>>,
     _adapter: Arc<wintun::Adapter>,
-    bypass: Vec<Ipv4Addr>,
+    ifindex: u32,
+    /// The relays and the travel router's page stay outside (the local network stays direct).
+    outside: Outside,
     probe: Vec<Ipv4Addr>,
     ports: Vec<u16>,
-    route: DefaultRoute,
     /// Use <VPN>: that VPN takes the held traffic.
     plane: Arc<Plane>,
 }
 
 impl Hold {
-    fn start(
-        wintun: &wintun::Wintun,
-        order: &[Relay],
-        route: DefaultRoute,
-        bypass: &[Ipv4Addr],
-    ) -> Result<Hold, String> {
+    fn start(wintun: &wintun::Wintun, order: &[Relay], outside: Outside) -> Result<Hold, String> {
         let adapter = open_adapter(wintun)?;
         let ifindex = adapter.get_adapter_index().map_err(|e| e.to_string())?;
         let session = Arc::new(
@@ -637,8 +717,13 @@ impl Hold {
                 .start_session(wintun::MAX_RING_CAPACITY)
                 .map_err(|e| e.to_string())?,
         );
-        run_all(hold_commands(ifindex, Some(route.gateway), bypass));
-        let plane = Plane::new(session.clone(), ifindex, route.gateway, bypass);
+        run_all(hold_commands(ifindex, &outside));
+        let plane = Plane::new(
+            session.clone(),
+            ifindex,
+            outside.route.gateway,
+            &outside.bypass,
+        );
         let reader = {
             let (session, plane) = (session.clone(), plane.clone());
             std::thread::spawn(move || {
@@ -655,10 +740,10 @@ impl Hold {
             session,
             reader: Some(reader),
             _adapter: adapter,
-            bypass: bypass.to_vec(),
+            ifindex,
+            outside,
             probe: addresses(order),
             ports,
-            route,
             plane,
         })
     }
@@ -670,7 +755,7 @@ impl Hold {
 
     /// The default route when traffic was held: another one means another network.
     pub fn route(&self) -> DefaultRoute {
-        self.route
+        self.outside.route
     }
 
     /// Use <VPN>: [`Plane::apply`] with that VPN as the exit gives it the held traffic.
@@ -684,7 +769,7 @@ impl Hold {
         if let Some(r) = self.reader.take() {
             let _ = r.join();
         }
-        run_all(down_commands(&self.bypass));
+        run_all(self.outside.down(self.ifindex));
     }
 }
 
@@ -699,4 +784,75 @@ impl Drop for Hold {
 /// Runs the Name Resolution Policy commands for the server VPNs' domains.
 pub fn apply_dns_rules(cmds: Vec<Vec<String>>) {
     run_all(cmds);
+}
+
+/// Windows tells the app about network changes (an interface up or down, a route added or gone):
+/// each one posts `message` to the window, which looks at the default route again soon after. Our
+/// own route changes notify too; the default route stays the same then.
+pub struct NetworkEvents {
+    handles: Vec<windows_sys::Win32::Foundation::HANDLE>,
+    _context: Box<(isize, u32)>,
+}
+
+unsafe extern "system" fn notify_interface(
+    context: *const core::ffi::c_void,
+    _row: *const windows_sys::Win32::NetworkManagement::IpHelper::MIB_IPINTERFACE_ROW,
+    _kind: windows_sys::Win32::NetworkManagement::IpHelper::MIB_NOTIFICATION_TYPE,
+) {
+    post_change(context);
+}
+
+unsafe extern "system" fn notify_route(
+    context: *const core::ffi::c_void,
+    _row: *const windows_sys::Win32::NetworkManagement::IpHelper::MIB_IPFORWARD_ROW2,
+    _kind: windows_sys::Win32::NetworkManagement::IpHelper::MIB_NOTIFICATION_TYPE,
+) {
+    post_change(context);
+}
+
+unsafe fn post_change(context: *const core::ffi::c_void) {
+    if let Some(&(hwnd, message)) = (context as *const (isize, u32)).as_ref() {
+        windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW(hwnd as _, message, 0, 0);
+    }
+}
+
+impl NetworkEvents {
+    /// `hwnd` gets `message` on each change (IPv4 interfaces and routes).
+    pub fn start(hwnd: isize, message: u32) -> NetworkEvents {
+        use windows_sys::Win32::NetworkManagement::IpHelper::{
+            NotifyIpInterfaceChange, NotifyRouteChange2,
+        };
+        use windows_sys::Win32::Networking::WinSock::AF_INET;
+        let context = Box::new((hwnd, message));
+        let ctx = &*context as *const (isize, u32) as *const core::ffi::c_void;
+        let mut handles = vec![];
+        unsafe {
+            let mut h = std::ptr::null_mut();
+            if NotifyIpInterfaceChange(AF_INET, Some(notify_interface), ctx, 0, &mut h) == 0 {
+                handles.push(h);
+            }
+            let mut h = std::ptr::null_mut();
+            if NotifyRouteChange2(AF_INET, Some(notify_route), ctx, 0, &mut h) == 0 {
+                handles.push(h);
+            }
+        }
+        NetworkEvents {
+            handles,
+            _context: context,
+        }
+    }
+
+    /// Whether Windows took both registrations (otherwise the default route is only polled).
+    pub fn active(&self) -> bool {
+        self.handles.len() == 2
+    }
+}
+
+impl Drop for NetworkEvents {
+    fn drop(&mut self) {
+        use windows_sys::Win32::NetworkManagement::IpHelper::CancelMibChangeNotify2;
+        for h in self.handles.drain(..) {
+            unsafe { CancelMibChangeNotify2(h) };
+        }
+    }
 }

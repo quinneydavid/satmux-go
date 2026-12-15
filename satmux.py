@@ -43,7 +43,7 @@ import urllib.parse
 import urllib.request
 import zlib
 
-__version__ = "0.9.2"
+__version__ = "0.9.3"
 
 HDR_FMT = "!BIH"
 HDR_LEN = struct.calcsize(HDR_FMT)
