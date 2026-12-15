@@ -172,11 +172,14 @@ function uplinkRow(u) {
 }
 
 // Satmux Can't Connect: the uplink reaches the internet, no relay does. Every device on the main
-// network lands here (web pages go to the router page) until one of these is chosen.
+// network lands here (web pages go to the router page) until one of these is chosen. VPNs on the
+// router come first (S.vpns: none unless set up in uci).
 function screenBlocked() {
 	const k = colors();
+	const vpns = S.vpns || [];
 	let h = `<div class="card status" style="margin-top:48px">${I.shield(k.warn, false)}<div class="t">Satmux Can’t Connect</div><div class="d">The plane’s Wi-Fi blocks Satmux.</div></div>`;
-	h += '<button class="primary" type="button" data-act="try_again">Try Again</button><div class="gap"></div>';
+	h += vpns.map(v => `<button class="primary" type="button" data-act="use_vpn" data-id="${esc(v.id)}">Use ${esc(v.name)}</button>`).join('');
+	h += `<button class="${vpns.length ? 'second' : 'primary'}" type="button" data-act="try_again">Try Again</button><div class="gap"></div>`;
 	h += '<div class="group"><button class="row textbtn danger" type="button" data-act="use_direct">Use Without Satmux</button></div><div class="foot">Traffic won’t be protected.</div>';
 	return h;
 }
@@ -188,6 +191,7 @@ function screenHome() {
 	const login = S.login;
 	let title, detail, color, ok = true;
 	if (S.mode === 'off') { title = 'Off'; detail = 'Not Connected'; color = k.muted; ok = false; }
+	else if (S.reach === 'direct' && S.reach_vpn) { title = 'Connected'; detail = S.reach_vpn; color = k.good; }
 	else if (S.reach === 'direct') { title = 'Not Protected'; detail = 'Without Satmux'; color = k.warn; ok = false; }
 	else if (up) { title = 'Connected'; detail = uplinkName(up); color = k.good; }
 	else if (S.uplinks.some(u => u.state === 'portal' || u.state === 'login')) { const p = S.uplinks.find(u => u.state === 'portal' || u.state === 'login'); title = 'Login Required'; detail = p.ssid; color = k.warn; ok = false; }
@@ -367,11 +371,14 @@ function screenSecond() {
 	return h + '<div class="foot">Devices rejoin when the name changes.</div>';
 }
 
+// Home and your servers, then the VPNs on them that carry everything.
 function screenSecondExit() {
-	const n = S.networks.shared;
-	let h = back('#second', 'Second Network') + '<h1>Exit</h1><div class="group">';
-	h += (S.exits || []).map(e => `<button class="row" type="button" data-act="exit" data-id="${esc(e.id)}"><span class="name">${esc(e.name)}</span>${e.id === n.exit ? `<span style="color:var(--accent)">${I.check}</span>` : ''}</button>`).join('');
-	return h + '</div>';
+	const n = S.networks.shared, exits = S.exits || [];
+	const row = e => `<button class="row" type="button" data-act="exit" data-id="${esc(e.id)}"><span class="name">${esc(e.name)}</span>${e.id === n.exit ? `<span style="color:var(--accent)">${I.check}</span>` : ''}</button>`;
+	const vpns = exits.filter(e => e.vpn);
+	let h = back('#second', 'Second Network') + '<h1>Exit</h1><div class="group">' + exits.filter(e => !e.vpn).map(row).join('') + '</div>';
+	if (vpns.length) h += '<div class="gap"></div><div class="head">VPNs</div><div class="group">' + vpns.map(row).join('') + '</div>';
+	return h;
 }
 
 function screenEditNet(which) {
@@ -564,6 +571,7 @@ document.addEventListener('click', async e => {
 	switch (a) {
 	case 'try_again': await act('try_again', {}, 'Trying again…'); break;
 	case 'use_direct': await act('use_direct', {}, 'Not protected'); break;
+	case 'use_vpn': await act('use_vpn', {id: el.dataset.id}); break;
 	case 'exit': if (el.dataset.id !== S.networks.shared.exit && await act('shared_exit', {exit: el.dataset.id})) location.hash = '#second'; break;
 	case 'power': await act('mode', {mode: S.mode === 'off' ? 'satmux' : 'off'}); break;
 	case 'login': await act('login', {uplink: el.dataset.id}); break;

@@ -24,7 +24,7 @@ the same way.
 | WAN Ethernet | a wired uplink, preferred when it is up |
 | LAN Ethernet | the main network |
 | Wi-Fi `satmux-XXXX` | the main network: internet through satmux at the fastest relay, and the home LAN (AmneziaWG) |
-| Wi-Fi `satmux-XXXX-home` | the second network: internet through its exit (Home, the profile's own relay, or one of your servers), its own password, off until switched on; only with a home connection |
+| Wi-Fi `satmux-XXXX-home` | the second network: internet through its exit (Home, the profile's own relay, one of your servers, or a VPN on one of them), its own password, off until switched on; only with a home connection |
 | `satmux0` | the client's TUN device: UDP from the main network to the relay |
 | `satmux1` | the second network's client's TUN device |
 
@@ -37,9 +37,11 @@ hears less of ours.
 `XXXX` is the last four characters of the router's serial number (GL.iNet factory data,
 `/proc/gl-hw-info/device_sn`; the MAC address if there is none), so the name matches the label and
 no two routers broadcast the same one. The main network starts with the Wi-Fi password printed on
-the label. The second network (Settings › Second Network) has an exit: Home or one of the servers
-you run (the profile's `srv=` list, from satmuxctl's Your Servers). Its name follows the main one and
-its exit (`satmux-XXXX-home`, `satmux-XXXX-parents-house`, cut to 32 bytes) until you give it a name
+the label. The second network (Settings › Second Network) has an exit: Home, one of the servers
+you run (the profile's `srv=` list, from satmuxctl's Your Servers), or a VPN on one of them that
+carries everything (the profile's `vpn=` list, exit `1`; listed under VPNs, uci `vpn:<id>`). Its name
+follows the main one and its exit (`satmux-XXXX-home`, `satmux-XXXX-parents-house`,
+`satmux-XXXX-work`, cut to 32 bytes) until you give it a name
 of its own (`option custom_name '1'`); typing the followed name again makes it follow. Changing the
 exit keeps its password. It gets a new password the first time it is switched on, shown once on the
 page. The two networks are never bridged. It has its own fixed /24 (`SHARED_NET` in
@@ -90,6 +92,18 @@ keep our networks. Adapters with an in-kernel driver: MediaTek MT7610U (`kmod-mt
   profile falls back to home. TCP from `br-shared` is redirected to it on port 18083, and its UDP
   uses `satmux1` (mark `0x5a04`, table 203, `ip rule` priority 102). It needs the Rust client; with
   the Python client the second network exits at the fastest relay like the main one.
+- **A VPN as the second network's exit** (`satmux.shared.exit` `vpn:<id>`, from a `vpn=<server>~<id>~
+  <label>~1~<cidrs>` entry whose server is the home relay or a `srv=` entry): the client connects to
+  that server and runs with `--vpn-exit <id>`. It sends `POST /vpn/select {"exit": "<id>"}` to the
+  server's tunnel gateway (`stats_url`, port 8445) from `satmux1` (`SO_BINDTODEVICE`, so the gateway
+  sees the tunnel address) each time the device comes up or gets a new address, every 5 minutes,
+  and every 10 s until the server answers (docs/PROTOCOL.md 3.5). The server routes only packet
+  mode through a VPN, so all traffic from `br-shared` to the internet (TCP too, no stream redirect,
+  QUIC allowed) is marked `0x5a04` and goes into `satmux1`. An `unreachable` default (metric 4096) in
+  table 203 keeps it from leaving directly while `satmux1` is down. It needs `satmux1` (`option vpn
+  '1'`); without it the second network exits at the VPN's server in stream mode. DNS still comes from
+  the router. The server keeps one choice per device: the main network's UDP through that same
+  server takes the VPN too.
 - Wi-Fi off on the router page (`option wifi '0'`) turns our networks off: devices connect by
   Ethernet only. Turning it on again brings the second network back as it was.
 - The client is the Rust one (`/usr/bin/satmux-client`, package `satmux-client`) when it is
@@ -130,6 +144,18 @@ keep our networks. Adapters with an in-kernel driver: MediaTek MT7610U (`kmod-mt
   changes (another uplink, or Wi-Fi joined to another network). A carrier coming back ends it too.
   Login pages stay Login Required; no internet stays No Internet Connection. The second network is
   not guarded.
+- **Use <VPN>** on Can't Connect: VPNs on the router, above Try Again. VPNs on your servers need
+  Satmux to reach them, so only VPNs the router runs itself qualify, and a router has none by
+  default. One is a uci section naming an OpenWrt interface that carries everything (e.g. `proto
+  wireguard` with `kmod-wireguard` and `wireguard-tools`, `route_allowed_ips '0'`, in the wan zone):
+
+      config vpn 'office'
+      	option label 'Office'
+      	option network 'wgoffice'
+
+  `use_vpn {"id": "office"}` (open while blocked, like `use_direct`) runs `guard.sh direct wgoffice`:
+  login mode's rules with no end through that interface (no gateway needed for `proto wireguard`),
+  until the uplink network changes. The page then shows Connected · Office.
 
 ## The router page
 
@@ -148,13 +174,14 @@ Requests:
 | `GET state` | everything the page shows: setup step, mode, uplinks, networks, devices, latency, speed tests |
 | `GET scan` | Wi-Fi networks in range (`ubus call iwinfo scan`), strongest first |
 | `GET diagnostics.txt` | the state plus the satmux log, MAC addresses shortened |
-| `POST <action>` | `setup_wifi`, `profile`, `setup_done`, `mode` (`satmux`, `off`), `join`, `login`, `login_stop`, `device`, `forget`, `network`, `shared`, `shared_exit`, `try_again`, `use_direct`, `lan`, `settings`, `password`, `speedtest`, `restart`, `erase` |
+| `POST <action>` | `setup_wifi`, `profile`, `setup_done`, `mode` (`satmux`, `off`), `join`, `login`, `login_stop`, `device`, `forget`, `network`, `shared`, `shared_exit`, `try_again`, `use_direct`, `use_vpn`, `lan`, `settings`, `password`, `speedtest`, `restart`, `erase` |
 
 Access: until first setup sets the router password, the page is open to the home network. After
 that it needs a session (`POST signin`, an `HttpOnly`, `SameSite=Strict` cookie, 7 days), and every
 change needs the page token (`X-Satmux-Token`, an HMAC of the session). The second network gets
 403 on everything. While Satmux Can't Connect, an unsigned device on the main network gets
-`{"signin": true, "blocked": true, "token": ..}` and may post `try_again` or `use_direct`. The router
+`{"signin": true, "blocked": true, "token": .., "vpns": [..]}` and may post `try_again`, `use_direct`
+or `use_vpn`. The router
 password is also the `root` password (the GL.iNet admin page, SSH).
 
 First setup takes three steps: the Wi-Fi name and password plus the router password; the router's key

@@ -3,8 +3,8 @@ import NetworkExtension
 import SatmuxProtocol
 import SatmuxTunnelCore
 
-/// Statistics from the tunnel extension: polled every two seconds (every second while Statistics
-/// is open), turned into the live samples, the tiles and the widgets' round trip.
+/// Statistics from the tunnel extension: polled every two seconds (every second while Home or
+/// Details is visible), turned into the live samples, the tiles and the widgets' round trip.
 extension TunnelController {
     /// The widgets show the round trip; they are redrawn only when it moved by a quarter or more.
     private func updateWidgetRoundTrip(_ rtt: Double?) {
@@ -13,6 +13,25 @@ extension TunnelController {
         if let old = state.ms, abs(Double(ms - old)) < Double(max(old, 1)) * 0.25 { return }
         state.ms = ms
         state.save()
+    }
+
+    func beginFastPolling() {
+        let wasFast = fastPolling
+        fastPollingCount += 1
+        if !wasFast && fastPolling { restartStatsTimerIfRunning() }
+    }
+
+    func endFastPolling() {
+        let wasFast = fastPolling
+        fastPollingCount = max(0, fastPollingCount - 1)
+        if wasFast && !fastPolling { restartStatsTimerIfRunning() }
+    }
+
+    private func restartStatsTimerIfRunning() {
+        guard statsTimer != nil else { return }
+        statsTimer?.invalidate()
+        statsTimer = nil
+        startStatsTimer()
     }
 
     func startStatsTimer() {
@@ -53,8 +72,8 @@ extension TunnelController {
                 checkForLoginPage()
             }
         }
-        live.append(LiveSample(time: now, rttMs: new.rttMs, downBps: down, upBps: up))
-        live.removeAll { now.timeIntervalSince($0.time) > 60 }
+        let sample = LiveSample(time: now, rttMs: new.rttMs, downBps: down, upBps: up)
+        live = LiveSampleWindow.append(sample, to: live)
         if homePlace == nil, let url = new.statsURL { fetchHomePlace(statsURL: url) }
         if regions == nil, let url = new.statsURL, !regionsAsked {
             regionsAsked = true

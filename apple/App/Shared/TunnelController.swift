@@ -16,7 +16,7 @@ final class TunnelController: ObservableObject {
     @Published var options = StoredProfile.Options()
     /// The VPNs on this device, in the order they are listed.
     @Published var vpns: [VPNProfile] = []
-    /// The last minute of per-second samples for the Live statistics (newest last).
+    /// The last minute of per-second samples for Live throughput (newest last).
     @Published var live: [LiveSample] = []
     /// Where the home relay is ("Singapore"), from its statistics; nil until known.
     @Published var homePlace: String?
@@ -48,24 +48,12 @@ final class TunnelController: ObservableObject {
     var placeAsked = false
     var regionsAsked = false
     var latenciesMeasured: Date?
-    /// Polls every second instead of every two while the statistics screen is open.
-    var fastPolling = false {
-        didSet {
-            guard fastPolling != oldValue, statsTimer != nil else { return }
-            statsTimer?.invalidate()
-            statsTimer = nil
-            startStatsTimer()
-        }
-    }
+    /// Number of visible screens requesting 1 s stats polling (Home, Details).
+    var fastPollingCount = 0
+    /// Polls every second instead of every two while Home or Details is visible.
+    var fastPolling: Bool { fastPollingCount > 0 }
 
-    struct LiveSample: Identifiable, Equatable {
-        let time: Date
-        let rttMs: Double?
-        /// Bits per second since the previous sample.
-        let downBps: Double
-        let upBps: Double
-        var id: Date { time }
-    }
+    typealias LiveSample = LiveThroughputSample
 
     var manager: NETunnelProviderManager?
     private var statusObserver: NSObjectProtocol?
@@ -141,6 +129,7 @@ final class TunnelController: ObservableObject {
                 options = StoredProfile.options(from: proto)
                 vpns = StoredProfile.vpns(from: proto)
                 await migrateIfNeeded()
+                renameClashingVPNs()
             }
             refreshStatus()
         } catch {

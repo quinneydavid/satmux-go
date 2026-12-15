@@ -3,7 +3,8 @@
 # through that uplink only, so the airline's login page sees (and ties the purchase to) that uplink's
 # Wi-Fi address. Then everything goes back through satmux.
 #
-#   login.sh <uci-interface> [minutes]        start (default 5 minutes)
+#   login.sh <uci-interface> [minutes]        start (default 5 minutes); an interface without a gateway
+#                                             (a VPN on the router, e.g. proto wireguard) is routed by device
 #   login.sh --dev <dev> --gw <ip> [minutes]   the same with the device and gateway given (lab, tests)
 #   login.sh --stop                            end it now
 #   login.sh --status                          "<dev> <seconds left>" or nothing
@@ -39,7 +40,8 @@ case "${1:-}" in
 		set +u
 		. /lib/functions/network.sh
 		network_get_device dev "$1" || { echo "no device for $1" >&2; exit 1; }
-		network_get_gateway gw "$1" || { echo "no gateway for $1 (not connected?)" >&2; exit 1; }
+		network_get_gateway gw "$1" || gw=""
+		[ -n "$gw" ] || [ "$(uci -q get "network.$1.proto")" = wireguard ] || { echo "no gateway for $1 (not connected?)" >&2; exit 1; }
 		set -u
 		minutes="${2:-5}" ;;
 esac
@@ -63,7 +65,7 @@ table inet $NFT_TABLE {
 }
 NFT
 # ... and route it out of that uplink only
-ip route replace default via "$gw" dev "$dev" table "$TABLE"
+ip route replace default ${gw:+via "$gw"} dev "$dev" table "$TABLE"
 ip rule add fwmark "$MARK/0xffff" table "$TABLE" priority 100
 if [ "$minutes" = 0 ]; then
 	echo "$dev 0" > "$STATE"

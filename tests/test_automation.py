@@ -191,3 +191,71 @@ def test_calls_are_logged_without_the_token(api, caplog):
     assert "automation POST /api/automation/servers/pair -> 200 from 127.0.0.1" in text
     assert "-> 403 from 127.0.0.1" in text
     assert TOKEN not in text and TOKEN[:-1] not in text
+
+
+TRUSTED = [ctl.ipaddress.ip_network(n) for n in ("198.51.100.0/24", "2001:db8:1::/48")]
+
+
+def test_client_address_without_trusted_proxies():
+    assert ctl.client_address("198.51.100.7", ["203.0.113.9"], []) == "198.51.100.7"
+    assert ctl.client_address("192.0.2.1", [], []) == "192.0.2.1"
+
+
+def test_client_address_behind_trusted_proxy():
+    assert ctl.client_address("198.51.100.7", ["203.0.113.9"], TRUSTED) == "203.0.113.9"
+    assert ctl.client_address("198.51.100.7", [], TRUSTED) == "198.51.100.7"
+    assert ctl.client_address("198.51.100.7", ["not-an-ip"], TRUSTED) == "198.51.100.7"
+
+
+def test_client_address_spoofed_from_untrusted_peer():
+    assert ctl.client_address("192.0.2.1", ["203.0.113.9"], TRUSTED) == "192.0.2.1"
+    assert ctl.client_address("192.0.2.1", ["198.51.100.1, 203.0.113.9"], TRUSTED) == "192.0.2.1"
+
+
+def test_client_address_chain():
+    # the caller sends a fake entry; the proxies append the real caller and themselves
+    xff = ["192.0.2.66, 203.0.113.9, 198.51.100.4"]
+    assert ctl.client_address("198.51.100.7", xff, TRUSTED) == "203.0.113.9"
+    assert ctl.client_address("198.51.100.7", ["192.0.2.66", "203.0.113.9"], TRUSTED) == "203.0.113.9"
+    assert ctl.client_address("198.51.100.7", ["198.51.100.9, 198.51.100.4"], TRUSTED) == "198.51.100.9"
+    assert ctl.client_address("::ffff:198.51.100.7", ["203.0.113.9"], TRUSTED) == "203.0.113.9"
+    assert ctl.client_address("2001:db8:1::5", ["2001:db8:2::9, 2001:db8:1::6"], TRUSTED) == "2001:db8:2::9"
+
+
+def test_trusted_proxies_from_env(monkeypatch, caplog):
+    monkeypatch.delenv("SATMUX_TRUSTED_PROXIES", raising=False)
+    assert ctl.trusted_proxies_from_env() == []
+    monkeypatch.setenv("SATMUX_TRUSTED_PROXIES", " 198.51.100.0/24, ,nope,2001:db8::/32,198.51.100.4")
+    with caplog.at_level(logging.WARNING, logger="satmuxctl"):
+        nets = ctl.trusted_proxies_from_env()
+    assert [str(n) for n in nets] == ["198.51.100.0/24", "2001:db8::/32", "198.51.100.4/32"]
+    assert "nope" in caplog.text
+
+
+def test_forwarded_ignored_without_trusted_proxies(api, caplog):
+    url, auth = api
+    with caplog.at_level(logging.INFO, logger="satmuxctl"):
+        for _ in range(ctl.AUTOMATION_MAX_FAILS):
+            call(url, "/api/automation/state", token="nope", headers={"X-Forwarded-For": "203.0.113.9"})
+    assert "-> 401 from 127.0.0.1" in caplog.text and "203.0.113.9" not in caplog.text
+    assert call(url, "/api/automation/state", headers={"X-Forwarded-For": "203.0.113.10"})[0] == 429
+
+
+@pytest.fixture
+def proxied(auth, monkeypatch):
+    monkeypatch.setenv("SATMUX_TRUSTED_PROXIES", "127.0.0.0/8")
+    srv = serve(auth, TOKEN)
+    yield f"http://127.0.0.1:{srv.server_port}", auth
+    srv.shutdown()
+
+
+def test_lockout_per_client_behind_proxy(proxied, caplog):
+    url, auth = proxied
+    bad, good = {"X-Forwarded-For": "203.0.113.9"}, {"X-Forwarded-For": "203.0.113.10"}
+    with caplog.at_level(logging.INFO, logger="satmuxctl"):
+        for _ in range(ctl.AUTOMATION_MAX_FAILS):
+            assert call(url, "/api/automation/state", token="nope", headers=bad)[0] == 401
+    assert "-> 401 from 203.0.113.9" in caplog.text
+    assert call(url, "/api/automation/state", headers=bad)[0] == 429
+    assert call(url, "/api/automation/state", headers=good)[0] == 200
+    assert call(url, "/api/automation/state")[0] == 200        # the proxy itself

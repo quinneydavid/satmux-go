@@ -84,7 +84,10 @@ without a browser. Unset, every path under it answers 404.
   that carry the login header (`Remote-User`, or `SATMUX_UI_USER_HEADER`) are refused, and the
   token does not open the page's API.
 - **Failed tries are limited:** 10 a minute from one address, then 429 for 10 minutes. Behind a
-  reverse proxy that address is the proxy's.
+  reverse proxy that address is the proxy's, unless `SATMUX_TRUSTED_PROXIES` lists the proxy's
+  network. Then it is the right-most `X-Forwarded-For` entry outside those networks. From any other
+  peer the header is ignored, so a caller can't choose its address. List only your proxies:
+  anything in those networks can set the address it is counted under.
 - **Logged without the token:** each call's method, path, result and source address.
 - **At least 32 characters.** A shorter token leaves the API off. Generate one with
   `openssl rand -hex 32` and keep it in a secret store; it comes from the environment only and the
@@ -92,6 +95,28 @@ without a browser. Unset, every path under it answers 404.
 - **An approved server gets device keys** with the next push, as with Approve on the page. Anyone
   holding the token can add a server that a pairing code reaches, so treat it like the page login,
   and unset it when the tests are done.
+
+## API keys
+
+API keys open `/api/v1/` and `/mcp` ([API.md](API.md)). They are created and revoked on the page
+only, never with a key.
+
+- **Only the hash is kept.** `smx_` and 32 random bytes (base32). satmuxctl stores the SHA-256 of
+  each key with its name, last 4 characters, scopes, dates and last use in `api-keys.json` (mode
+  0600, in the data directory). The key itself is shown once. Last use reaches the disk at most
+  once a minute.
+- **Only the bearer key.** `Authorization: Bearer smx_…`, hashes compared in constant time. An
+  expired or revoked key gets 401. Requests that carry the login header are refused, and a key
+  does not open the page or its API.
+- **Scopes.** Every key can view; Devices, Your Servers, VPNs and Settings each allow their
+  changes. Each call goes to the page's own handler, so it follows the same rules.
+- **Never returned:** device keys, VPN keys, profiles and sign-ins, the relay signing key, other
+  keys, pairing codes in lists, secret settings (not even their last characters). A device link
+  holds the device's key: it comes only from Add Device and Device Link, with the Devices scope.
+- **Failed tries are limited** with the automation token: 10 a minute from one address, then 429
+  for 10 minutes. Behind a reverse proxy that address is the proxy's.
+- **Logged without the key:** each call's key name, method, path, result and source address.
+- **At most 50 keys.** Give each one only the scopes it needs and an expiry.
 
 ## VPN keys
 

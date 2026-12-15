@@ -123,7 +123,7 @@ pub fn chosen<'a>(vpns: &'a [DeviceVpn], exit: Option<&str>) -> Vec<&'a DeviceVp
         .collect()
 }
 
-/// Turning `candidate` on would give a range to two VPNs: "Home and Work both use 198.51.100.0/24."
+/// Turning `candidate` on would give a range to two VPNs: "Lab and Work both use 198.51.100.0/24."
 pub fn conflict(candidate: &DeviceVpn, vpns: &[DeviceVpn]) -> Option<String> {
     let ranges = |v: &DeviceVpn| {
         routed(
@@ -860,23 +860,23 @@ mod tests {
         let conf = |r: &str| {
             format!("[Interface]\nPrivateKey = a\n[Peer]\nPublicKey = b\nAllowedIPs = {r}\n")
         };
-        let mut home = DeviceVpn::from_config("Home.conf", &conf("198.51.100.0/24"), &[]).unwrap();
+        let mut home = DeviceVpn::from_config("Lab.conf", &conf("198.51.100.0/24"), &[]).unwrap();
         home.on = true;
         let work = DeviceVpn::from_config("Work.conf", &conf("198.51.100.7/24"), &[]).unwrap();
         let all = DeviceVpn::from_config("Travel.conf", &conf("0.0.0.0/0"), &[]).unwrap();
         let vpns = vec![home.clone(), work.clone(), all.clone()];
         assert_eq!(
             conflict(&work, &vpns).unwrap(),
-            "Home and Work both use 198.51.100.0/24."
+            "Lab and Work both use 198.51.100.0/24."
         );
         assert_eq!(conflict(&all, &vpns), None);
         assert_eq!(conflict(&home, &vpns), None);
         let ids = |c: Vec<&DeviceVpn>| c.iter().map(|v| v.id.clone()).collect::<Vec<_>>();
-        assert_eq!(ids(chosen(&vpns, None)), ["home"]);
-        assert_eq!(ids(chosen(&vpns, Some("travel"))), ["home", "travel"]);
+        assert_eq!(ids(chosen(&vpns, None)), ["lab"]);
+        assert_eq!(ids(chosen(&vpns, Some("travel"))), ["lab", "travel"]);
         let mut on = vpns.clone();
         on[2].on = true; // on, but it reaches everything: only as the exit
-        assert_eq!(ids(chosen(&on, None)), ["home"]);
+        assert_eq!(ids(chosen(&on, None)), ["lab"]);
     }
 
     fn valid(p: &[u8]) -> bool {

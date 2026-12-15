@@ -3,7 +3,7 @@
 # throwaway relay (its own key, made for this run and deleted after) in a container on this
 # machine; the instrumentation test connects through it and checks DNS, packets and HTTPS. The
 # same container runs a WireGuard server (kernel WireGuard, throwaway keys) for DeviceVPNTest: a
-# VPN on the phone next to Satmux.
+# VPN on the phone next to Satmux. OnDemandConnectTest turns Wi-Fi off and on (Connect On Demand).
 #
 #   scripts/android-lab-connect.sh [--api 34|35] [--latency 600] [--loss 1] [--port 18444] [--wg-port 18451] [--out dir]
 #
@@ -68,7 +68,7 @@ print(json.dumps({
     "instrumentation": {"runner": "app.satmux.test/androidx.test.runner.AndroidJUnitRunner",
                         # hex: adb passes arguments through a shell, which a link's characters don't survive
                         "args": {"profile_hex": profile.encode().hex(), "vpn_hex": vpn.encode().hex(),
-                                 "class": "app.satmux.ConnectTest,app.satmux.DeviceVPNTest"}},
+                                 "class": "app.satmux.ConnectTest,app.satmux.DeviceVPNTest,app.satmux.OnDemandConnectTest"}},
     "post_steps": ["screenshot after", "dumpsys connectivity"],
     "timeout_s": 900,
 }))

@@ -539,11 +539,18 @@ impl Router<'_> {
     }
 
     // ---- the second network (uci "shared"): its exit and its name
-    /// Where the second network can exit: Home (the profile's own relay) and the servers you run
-    /// (the profile's srv=name:port~pin~label), as [(id, name)].
-    pub fn exits(&self) -> Vec<(String, String)> {
-        let mut out = vec![("home".to_string(), "Home".to_string())];
-        for (k, v) in query_pairs(&self.s.read(PROFILE).unwrap_or_default()) {
+    /// Where the second network can exit: Home (the profile's own relay), the servers you run
+    /// (the profile's srv=name:port~pin~label) and the VPNs on them that carry everything
+    /// (vpn=server~id~label~1~cidrs, id "vpn:<id>"), as [(id, name, is a VPN)].
+    pub fn exits(&self) -> Vec<(String, String, bool)> {
+        let link = self.s.read(PROFILE).unwrap_or_default();
+        let mut out = vec![("home".to_string(), "Home".to_string(), false)];
+        let mut servers: Vec<String> = profile_relay(&link).map(|r| r.0).into_iter().collect();
+        let mut vpns: Vec<String> = Vec::new();
+        for (k, v) in query_pairs(&link) {
+            if k == "vpn" {
+                vpns.push(v.clone());
+            }
             let parts: Vec<&str> = v.splitn(3, '~').collect();
             if k != "srv" || parts.len() != 3 {
                 continue;
@@ -555,6 +562,7 @@ impl Router<'_> {
                 continue;
             }
             let label = parts[2].split_whitespace().collect::<Vec<_>>().join(" ");
+            servers.push(host.to_string());
             out.push((
                 host.to_string(),
                 if label.is_empty() {
@@ -562,6 +570,40 @@ impl Router<'_> {
                 } else {
                     label
                 },
+                false,
+            ));
+        }
+        // two fields from the left, two from the right: the label may hold "~"
+        for v in vpns {
+            let p: Vec<&str> = v.split('~').collect();
+            let n = p.len();
+            if n < 5
+                || p[n - 2] != "1"
+                || !servers.iter().any(|s| s == p[0])
+                || !(1..=16).contains(&p[1].len())
+                || !p[1]
+                    .bytes()
+                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
+            {
+                continue;
+            }
+            let id = format!("vpn:{}", p[1]);
+            if out.iter().any(|e| e.0 == id) {
+                continue;
+            }
+            let label = p[2..n - 2]
+                .join("~")
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ");
+            out.push((
+                id,
+                if label.is_empty() {
+                    "VPN".into()
+                } else {
+                    label
+                },
+                true,
             ));
         }
         out
@@ -571,12 +613,18 @@ impl Router<'_> {
         Value::List(
             self.exits()
                 .into_iter()
-                .map(|(id, name)| Value::Obj(obj! {"id" => id, "name" => name}))
+                .map(|(id, name, vpn)| {
+                    let mut o = obj! {"id" => id, "name" => name};
+                    if vpn {
+                        o.set("vpn", true);
+                    }
+                    Value::Obj(o)
+                })
                 .collect(),
         )
     }
 
-    /// The second network's exit: "home" or a server's name (Home when that server is gone).
+    /// The second network's exit: "home", a server's name or "vpn:<id>" (Home when it is gone).
     pub fn shared_exit(&self) -> String {
         let ex = self.opt("satmux.shared.exit", "home");
         if self.exits().iter().any(|e| e.0 == ex) {
@@ -1077,6 +1125,59 @@ impl Router<'_> {
 
     pub fn blocked(&self) -> bool {
         self.reach().get("state").and_then(Value::as_str) == Some("blocked")
+    }
+
+    /// VPNs on this router, for Can't Connect: satmux sections of type vpn naming an OpenWrt interface
+    /// that carries everything (option network, e.g. proto wireguard; option label), as [(id, name)].
+    /// None by default.
+    pub fn router_vpns(&self) -> Vec<(String, String)> {
+        let mut out = Vec::new();
+        for (name, sec) in self.s.uci_show("satmux").iter() {
+            let Some(sec) = sec.as_obj() else { continue };
+            let id = sec_name(name);
+            let ok_id = (1..=32).contains(&id.len())
+                && id.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_');
+            if sec.str(".type") != "vpn" || sec.str("network").is_empty() || !ok_id {
+                continue;
+            }
+            let label = sec
+                .get("label")
+                .map(Value::py_str)
+                .unwrap_or_default()
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ");
+            out.push((
+                id.to_string(),
+                if label.is_empty() {
+                    id.to_string()
+                } else {
+                    label
+                },
+            ));
+        }
+        out
+    }
+
+    pub fn router_vpns_value(&self) -> Value {
+        Value::List(
+            self.router_vpns()
+                .into_iter()
+                .map(|(id, name)| Value::Obj(obj! {"id" => id, "name" => name}))
+                .collect(),
+        )
+    }
+
+    /// The VPN on this router that Can't Connect's choice runs through, by name.
+    fn reach_vpn(&self) -> Value {
+        let reach = self.reach();
+        let Some(id) = reach.get("vpn").and_then(Value::as_str) else {
+            return Value::Null;
+        };
+        self.router_vpns()
+            .into_iter()
+            .find(|v| v.0 == id)
+            .map_or(Value::Null, |v| v.1.into())
     }
 
     /// The uplink carrying traffic, or None.
@@ -1687,7 +1788,8 @@ impl Router<'_> {
         Ok(obj! {
             "setup" => setup, "mode" => mode, "exit" => exit, "has_profile" => has_profile,
             "wifi" => self.flag("satmux.main.wifi", true), "airplane" => self.flag("satmux.main.airplane", false),
-            "reach" => self.reach_state(), "login" => login, "uplinks" => uplinks,
+            "reach" => self.reach_state(), "reach_vpn" => self.reach_vpn(), "vpns" => self.router_vpns_value(),
+            "login" => login, "uplinks" => uplinks,
             "networks" => networks, "exits" => self.exits_value(), "devices" => Value::List(devices), "lan" => lan, "settings" => settings,
             "known_networks" => Value::List(known), "latency" => latency, "stats" => stats, "speedtest" => speedtest, "diag" => diag,
         })
@@ -2167,6 +2269,7 @@ impl Router<'_> {
             "shared_exit" => self.a_shared_exit(b),
             "try_again" => self.a_try_again(),
             "use_direct" => self.a_use_direct(),
+            "use_vpn" => self.a_use_vpn(b),
             _ => err_at("Unknown action.", 404),
         }?;
         Ok(Value::Obj(obj! {"ok" => true}))
@@ -2400,6 +2503,30 @@ impl Router<'_> {
         };
         self.s.spawn(&[GUARD, "direct", &up.iface]);
         self.set_reach(obj! {"state" => "direct", "since" => self.s.now(), "uplink" => up.key})?;
+        Ok(())
+    }
+
+    /// Can't Connect: Use <VPN>, a VPN on this router: everything leaves through its interface, until
+    /// the uplink network changes.
+    fn a_use_vpn(&self, b: &Obj) -> R<()> {
+        if !self.blocked() {
+            return err("Satmux is connected.");
+        }
+        let Some(id) = b
+            .get("id")
+            .and_then(Value::as_str)
+            .filter(|id| self.router_vpns().iter().any(|v| v.0 == *id))
+        else {
+            return err("Unknown VPN.");
+        };
+        let Some(up) = self.active_uplink() else {
+            return err("No internet connection.");
+        };
+        let net = self.opt(&format!("satmux.{id}.network"), "");
+        self.s.spawn(&[GUARD, "direct", &net]);
+        self.set_reach(
+            obj! {"state" => "direct", "since" => self.s.now(), "uplink" => up.key, "vpn" => id},
+        )?;
         Ok(())
     }
 

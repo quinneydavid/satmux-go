@@ -140,23 +140,37 @@ pub fn parse_regions(doc: &Value) -> HashMap<String, Region> {
         .unwrap_or_default()
 }
 
+/// Region cities by a host's first label, until the region list is known.
+pub const KNOWN_CITIES: [(&str, &str); 8] = [
+    ("us", "New York"),
+    ("usw", "Los Angeles"),
+    ("dfw", "Dallas"),
+    ("de", "Frankfurt"),
+    ("gb", "London"),
+    ("sg", "Singapore"),
+    ("jp", "Tokyo"),
+    ("au", "Sydney"),
+];
+
+/// The exits' names, which a VPN may not take: Automatic, Home, the regions, the user's servers.
+pub fn exit_names(p: Option<&Profile>, regions: &HashMap<String, Region>) -> Vec<String> {
+    let mut out: Vec<String> = ["Automatic", "Home"].map(String::from).to_vec();
+    out.extend(KNOWN_CITIES.iter().map(|(_, c)| c.to_string()));
+    out.extend(regions.values().map(|r| r.city.clone()));
+    if let Some(p) = p {
+        out.extend(p.relays.iter().map(|r| city(&r.host, regions)));
+        out.extend(p.servers.iter().map(|s| s.label.clone()));
+    }
+    out
+}
+
 /// The city of a Satmux region: from the region list, else from its host's first label.
 pub fn city(host: &str, regions: &HashMap<String, Region>) -> String {
     if let Some(r) = regions.get(&host.to_lowercase()) {
         return r.city.clone();
     }
     let key = host.split('.').next().unwrap_or("").to_lowercase();
-    let known = [
-        ("us", "New York"),
-        ("usw", "Los Angeles"),
-        ("dfw", "Dallas"),
-        ("de", "Frankfurt"),
-        ("gb", "London"),
-        ("sg", "Singapore"),
-        ("jp", "Tokyo"),
-        ("au", "Sydney"),
-    ];
-    known
+    KNOWN_CITIES
         .iter()
         .find(|(k, _)| *k == key)
         .map(|(_, c)| c.to_string())

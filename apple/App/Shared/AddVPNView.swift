@@ -86,7 +86,7 @@ struct AddVPNView: View {
     @ViewBuilder private func details(_ config: WireGuardConfig) -> some View {
         Section {
             LabeledContent("Name") {
-                TextField("Name", text: $name, prompt: Text("Home"))
+                TextField("Name", text: $name, prompt: Text("Required"))
                     .labelsHidden()
                     .multilineTextAlignment(.trailing)
             }
@@ -118,8 +118,7 @@ struct AddVPNView: View {
         error = nil
         text = candidate
         parsed = config
-        let hostName = config.server.flatMap { IPv4Header.parse($0) == nil && !$0.contains(":") ? Self.niceName($0) : nil }
-        name = fileName.map(Self.niceName) ?? hostName ?? "VPN"
+        name = VPNNaming.free(VPNNaming.suggestedName(server: config.server, fileName: fileName), among: controller.vpnNamesTaken())
         addresses = config.ipv4AllowedIPs.joined(separator: ", ")
         dns = config.dns.joined(separator: ", ")
     }
@@ -131,18 +130,15 @@ struct AddVPNView: View {
             error = "Address not valid."
             return
         }
-        var vpn = VPNProfile(id: UUID().uuidString, name: name.trimmingCharacters(in: .whitespaces), config: config)
+        let name = self.name.trimmingCharacters(in: .whitespaces)
+        guard !VPNNaming.isTaken(name, among: controller.vpnNamesTaken()) else {
+            error = "Name already used."
+            return
+        }
+        var vpn = VPNProfile(id: UUID().uuidString, name: name, config: config)
         vpn.reaches = reaches
         vpn.dns = servers
         controller.addVPN(vpn, config: text)
         dismiss()
-    }
-
-    /// "home-wg" -> "Home Wg", "vpn.example.com" -> "Vpn".
-    static func niceName(_ raw: String) -> String {
-        let first = raw.split(separator: ".").first.map(String.init) ?? raw
-        let words = first.split(whereSeparator: { $0 == "-" || $0 == "_" || $0 == " " })
-        let name = words.map { $0.prefix(1).uppercased() + $0.dropFirst() }.joined(separator: " ")
-        return name.isEmpty ? "VPN" : name
     }
 }

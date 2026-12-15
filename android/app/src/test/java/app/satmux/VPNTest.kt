@@ -37,8 +37,64 @@ class VPNTest {
         assertNull(WireGuardConfig.parse("[Interface]\nPrivateKey = x\n"))
         assertEquals("203.0.113.4", WireGuardConfig.parse(wg.replace("vpn.example.com:51820", "203.0.113.4:51820"))!!.server)
         assertEquals("2001:db8::1", WireGuardConfig.parse(wg.replace("vpn.example.com:51820", "[2001:db8::1]:51820"))!!.server)
-        assertEquals("Home Wg", WireGuardConfig.niceName("home-wg"))
-        assertEquals("Vpn", WireGuardConfig.niceName("vpn.example.com"))
+    }
+
+    @Test
+    fun suggestedNames() {
+        assertEquals("Firewalla", VPNNaming.suggestedName("k7xq2m9p4v.d.firewalla.example"))
+        assertEquals("Office", VPNNaming.suggestedName("office.example.com"))
+        assertEquals("VPN", VPNNaming.suggestedName("vpn.example.com"))
+        assertEquals("Home VPN", VPNNaming.suggestedName("home.example.net"))
+        assertEquals("VPN", VPNNaming.suggestedName("198.51.100.7"))
+        assertEquals("VPN", VPNNaming.suggestedName("2001:db8::1"))
+        assertEquals("VPN", VPNNaming.suggestedName(null))
+        assertEquals("home wg", VPNNaming.suggestedName("office.example.com", "home-wg.conf"))
+        assertEquals("Home VPN", VPNNaming.suggestedName("office.example.com", "Home.conf"))
+    }
+
+    @Test
+    fun namesMayNotEqualAnExitOrAnotherVPN() {
+        val exits = listOf("Automatic", "Home", "Singapore", "Parents’ House")
+        assertTrue(VPNNaming.isTaken(" home ", exits))
+        assertTrue(VPNNaming.isTaken("SINGAPORE", exits))
+        assertFalse(VPNNaming.isTaken("Office", exits))
+        assertEquals("Home VPN", VPNNaming.free("Home", exits))
+        assertEquals("Home VPN 2", VPNNaming.free("Home", exits + "Home VPN"))
+        fun vpn(id: String, name: String) = VPNProfile(id, name, "WireGuard", "", listOf("198.51.100.0/24"), emptyList(), true, false)
+        val renamed = VPNNaming.renamingClashes(listOf(vpn("a", "Home"), vpn("b", "Office"), vpn("c", "office"), vpn("d", "Tokyo")), exits + "Tokyo")!!
+        assertEquals(listOf("Home VPN", "Office", "office VPN", "Tokyo VPN"), renamed.map { it.name })
+        assertNull(VPNNaming.renamingClashes(renamed, exits + "Tokyo"))
+    }
+
+    @Test
+    fun yourVPNsOnHome() {
+        val lab = VPNProfile("lab", "Firewalla", "WireGuard", "", listOf("192.0.2.0/24"), emptyList(), true, false)
+        val travel = VPNProfile("travel", "Travel", "WireGuard", "", listOf("0.0.0.0/0"), emptyList(), false, true)
+        val office = RelayVPN("vpn.example.com", "office", "Office", false, listOf("198.51.100.0/24", "203.0.113.0/25"))
+        val away = RelayVPN("vpn.example.com", "full", "Away", true, listOf("0.0.0.0/0"))
+        fun rows(connected: Boolean, device: String? = null, server: String? = null, off: Set<String> = emptySet(), exit: ExitChoice = ExitChoice.Automatic) =
+            YourVPNs.rows(
+                listOf(lab, travel), listOf(office, away), exit, connected, off,
+                device?.let { mapOf("lab" to it) } ?: emptyMap(), server?.let { mapOf(office.key to it) } ?: emptyMap(),
+            )
+        // only VPNs that reach some addresses; off or disconnected: their addresses, dimmed
+        val idle = rows(false)
+        assertEquals(listOf("Firewalla", "Office"), idle.map { it.name })
+        assertEquals(listOf("192.0.2.0/24", "198.51.100.0/24, 203.0.113.0/25"), idle.map { it.detail })
+        assertEquals(listOf(YourVPNRow.Tone.SECONDARY, YourVPNRow.Tone.SECONDARY), idle.map { it.tone })
+        assertEquals(listOf("Connecting…", "Connecting…"), rows(true).map { it.detail })
+        val up = rows(true, "up", "up")
+        assertEquals(listOf("192.0.2.0/24", "198.51.100.0/24, 203.0.113.0/25"), up.map { it.detail })
+        assertEquals(YourVPNRow.Tone.PRIMARY, up[0].tone)
+        val failed = rows(true, "error", "error")
+        assertEquals(listOf("Not Reachable", "Not Reachable"), failed.map { it.detail })
+        assertEquals(YourVPNRow.Tone.ALERT, failed[1].tone)
+        val off = rows(true, server = "up", off = setOf(office.key))
+        assertFalse(off[1].on)
+        assertEquals(YourVPNRow.Tone.SECONDARY, off[1].tone)
+        // the split VPN chosen as the exit carries everything: not a row
+        assertEquals(listOf("Office"), rows(true, exit = ExitChoice.Vpn("lab")).map { it.name })
+        assertTrue(YourVPNs.rows(listOf(travel), listOf(away), ExitChoice.Automatic, true, emptySet()).isEmpty())
     }
 
     @Test

@@ -996,19 +996,75 @@ def test_second_network_name_follows_until_you_name_it():
 INIT = ROOT / "router/openwrt/satmux/files/etc/init.d/satmux"
 
 
-def test_second_network_client_connects_to_its_exit():
+def init_fn(name, link, ex):
+    """One of the init script's profile functions, run on a profile and an exit."""
     text = INIT.read_text()
-    fns = "\n".join(re.search(rf"^{n}\(\) {{\n.*?^}}\n", text, re.M | re.S).group(0) for n in ("home_profile", "exit_profile"))
+    fns = "\n".join(re.search(rf"^{n}\(\) {{\n.*?^}}\n", text, re.M | re.S).group(0)
+                    for n in ("home_profile", "exit_vpn", "exit_profile"))
+    return subprocess.run(["sh", "-c", fns + f'{name} "$1" "$2"', "sh", link.strip(), ex],
+                          capture_output=True, text=True, check=True).stdout.strip()
 
+
+def test_second_network_client_connects_to_its_exit():
     def profile(ex):
-        return subprocess.run(["sh", "-c", fns + 'exit_profile "$1" "$2"', "sh", SRV_PROFILE.strip(), ex],
-                              capture_output=True, text=True, check=True).stdout.strip()
+        return init_fn("exit_profile", SRV_PROFILE, ex)
 
     assert profile("home") == SRV_PROFILE.strip().replace(f"&relay=relay.example.com:8444~{PIN}", "")
     # kd=1: the client derives the server's key from its name
     assert profile(PARENTS) == f"satmux://{'11' * 32}@{PARENTS}:8444?pin={'cd' * 32}&name=Router&proto=5&kd=1"
     assert profile("office.vpn.example.com") == f"satmux://{'11' * 32}@office.vpn.example.com:993?pin={'ef' * 32}&name=Router&proto=5&kd=1"
     assert profile("gone.example.com") == ""
+
+
+# VPNs on your servers (vpn=server~id~label~exit~cidrs): only those that carry everything, on a server the
+# router can reach, are exits
+VPN_PROFILE = (SRV_PROFILE.strip()
+               + f"&vpn={PARENTS}~7c2e9a41~Work~1~0.0.0.0/0,::/0"
+               + f"&vpn={PARENTS}~3f9a1c2e~Office%20LAN~0~198.51.100.0/24"
+               + "&vpn=home.example.com~77b0d4aa~Cabin%7E%20Exit~1~0.0.0.0/0"
+               + "&vpn=gone.example.com~5d1e0c3b~Elsewhere~1~0.0.0.0/0"
+               + f"&vpn={PARENTS}~BAD~Bad~1~0.0.0.0/0"
+               + f"&vpn={PARENTS}~7c2e9a41~Again~1~0.0.0.0/0\n")
+
+
+def test_second_network_exits_through_a_vpn_that_carries_everything():
+    r, fs = second_network()
+    fs.files[api.PROFILE] = VPN_PROFILE
+    assert r.state()["exits"] == [{"id": "home", "name": "Home"}, {"id": PARENTS, "name": "Parents’ House"},
+                                  {"id": "office.vpn.example.com", "name": "Office"},
+                                  {"id": "vpn:7c2e9a41", "name": "Work", "vpn": True},
+                                  {"id": "vpn:77b0d4aa", "name": "Cabin~ Exit", "vpn": True}]
+    r.act("shared", {"enabled": True})
+    fs.spawned.clear()
+    r.act("shared_exit", {"exit": "vpn:7c2e9a41"})
+    # named after the VPN; its client restarts on the VPN's server
+    assert fs.u["satmux.shared.exit"] == "vpn:7c2e9a41" and fs.u["wireless.satmux_shared_radio1.ssid"] == "Home-work"
+    assert fs.spawned == [[api.WIFI_RELOAD], ["/etc/init.d/satmux", "restart"]]
+    assert r.state()["networks"]["shared"]["exit"] == "vpn:7c2e9a41"
+    r.act("shared_exit", {"exit": "vpn:77b0d4aa"})
+    assert fs.u["wireless.satmux_shared_radio1.ssid"] == "Home-cabin-exit"
+    for gone in ("vpn:3f9a1c2e", "vpn:5d1e0c3b", "vpn:BAD", "vpn:"):
+        with pytest.raises(api.ApiError, match="Unknown exit."):
+            r.act("shared_exit", {"exit": gone})
+    # a VPN no longer in the profile: Home
+    fs.files[api.PROFILE] = SRV_PROFILE
+    assert r.state()["networks"]["shared"]["exit"] == "home" and r.state()["networks"]["shared"]["ssid"] == "Home-home"
+
+
+def test_second_network_client_on_a_vpn_exit_connects_to_its_server():
+    home = VPN_PROFILE.strip().replace(f"&relay=relay.example.com:8444~{PIN}", "")
+    assert init_fn("exit_profile", VPN_PROFILE, "vpn:77b0d4aa") == home
+    assert init_fn("exit_profile", VPN_PROFILE, "vpn:7c2e9a41").startswith(
+        f"satmux://{'11' * 32}@{PARENTS}:8444?pin={'cd' * 32}&name=Router&proto=5&kd=1&vpn=")
+    # the client chooses the VPN only when it carries everything and its server is in the profile
+    assert init_fn("exit_vpn", VPN_PROFILE, "vpn:7c2e9a41") == PARENTS
+    assert init_fn("exit_vpn", VPN_PROFILE, "vpn:77b0d4aa") == "home.example.com"
+    for ex in ("vpn:3f9a1c2e", "vpn:0000", "vpn:BAD", "vpn:", "home", PARENTS):
+        assert init_fn("exit_vpn", VPN_PROFILE, ex) == ""
+    for ex in ("vpn:3f9a1c2e", "vpn:5d1e0c3b", "vpn:0000"):
+        assert init_fn("exit_profile", VPN_PROFILE, ex) == ""
+    text = INIT.read_text()
+    assert '--vpn-exit "$hvpn"' in text and "unreachable default metric 4096" in text
 
 
 # ---------------------------------------------------------------- Airplane Mode (the side switch)
@@ -1117,7 +1173,7 @@ def test_use_without_satmux_from_any_device_until_the_network_changes(monkeypatc
     assert r.watch() == "blocked"
     # not signed in: the page shows Can't Connect, and only its two choices work
     status, _, doc = call(r, "GET", "state")
-    assert doc == {"signin": True, "blocked": True, "token": r.csrf(None)}
+    assert doc == {"signin": True, "blocked": True, "token": r.csrf(None), "vpns": []}
     status, _, doc = call(r, "GET", "state", remote=f"{SHARED}.12")
     assert status == 403
     status, _, doc = call(r, "POST", "use_direct", {})
@@ -1136,6 +1192,36 @@ def test_use_without_satmux_from_any_device_until_the_network_changes(monkeypatc
     # another network: satmux again
     fs.u["wireless.satmux_sta.ssid"] = "Lounge"
     assert r.watch() == "ok" and fs.spawned[-1] == [api.GUARD, "off"] and r.state()["reach"] == "ok"
+
+
+def test_cant_connect_offers_the_vpns_on_the_router():
+    r, fs = cant_connect()
+    done(r, fs)
+    fs.files[api.PROFILE] = VPN_PROFILE
+    assert r.watch() == "blocked"
+    # VPNs on your servers need Satmux to reach them: none to offer
+    status, _, doc = call(r, "GET", "state")
+    assert doc["vpns"] == [] and r.state()["vpns"] == []
+    with pytest.raises(api.ApiError, match="Unknown VPN."):
+        r.act("use_vpn", {"id": "7c2e9a41"})
+    # a VPN interface on the router
+    fs.u.update({"satmux.office": "vpn", "satmux.office.label": " Office  VPN ", "satmux.office.network": "wgoffice",
+                 "satmux.half": "vpn", "satmux.half.label": "No Interface"})
+    status, _, doc = call(r, "GET", "state")
+    assert doc["vpns"] == [{"id": "office", "name": "Office VPN"}]
+    status, _, doc = call(r, "POST", "use_vpn", {"id": "office"})
+    assert status == 401
+    status, _, doc = call(r, "POST", "use_vpn", {"id": "half"}, token=r.csrf(None))
+    assert status == 400 and doc == {"error": "Unknown VPN."}
+    status, _, doc = call(r, "POST", "use_vpn", {"id": "office"}, token=r.csrf(None))
+    assert status == 200 and fs.spawned[-1] == [api.GUARD, "direct", "wgoffice"]
+    st = r.state()
+    assert st["reach"] == "direct" and st["reach_vpn"] == "Office VPN" and st["vpns"] == [{"id": "office", "name": "Office VPN"}]
+    with pytest.raises(api.ApiError, match="Satmux is connected."):
+        r.act("use_vpn", {"id": "office"})
+    # another network: satmux again
+    fs.u["wireless.satmux_sta.ssid"] = "Lounge"
+    assert r.watch() == "ok" and fs.spawned[-1] == [api.GUARD, "off"] and r.state()["reach_vpn"] is None
 
 
 @pytest.mark.skipif(not RUST, reason="compares the Rust API with routerapi.py")
@@ -1168,7 +1254,8 @@ ODD_ACTIONS = [
     ("shared_exit", {"exit": "office.vpn.example.com"}), ("shared_exit", {"exit": 5}), ("shared_exit", {"exit": "nope.example.com"}),
     ("network", {"net": "shared", "ssid": "Den"}), ("shared_exit", {"exit": "home"}), ("network", {"net": "shared", "ssid": "x" * 33}),
     ("network", {"net": "shared", "ssid": "x" * 27 + "-home"}), ("network", {"net": "home", "ssid": "Cabin"}),
-    ("mode", {"mode": "off"}), ("try_again", {}), ("use_direct", {}),
+    ("mode", {"mode": "off"}), ("try_again", {}), ("use_direct", {}), ("use_vpn", {"id": "office"}), ("use_vpn", {}),
+    ("shared_exit", {"exit": "vpn:7c2e9a41"}), ("shared_exit", {"exit": "vpn:3f9a1c2e"}), ("network", {"net": "home", "ssid": "Den"}),
     ("device", {"mac": "A4:83:E7:12:4F:01", "name": "  Anna’s iPhone  ", "paused": 0}), ("device", {"mac": None}),
     ("device", {"mac": "f0:18:98:3a:c2:11", "reserved": True, "reserved_ip": "192.0.2.255"}),
     ("device", {"mac": "f0:18:98:3a:c2:11", "reserved": True, "reserved_ip": " 192.0.2.77 ", "name": "Work Mac (2)"}),
@@ -1191,8 +1278,9 @@ ODD_ACTIONS = [
 def test_rust_acts_like_python():
     (py, pfs), (rs, rfs) = busy_router(pyapi), busy_router(api)
     for fs in (pfs, rfs):
-        fs.files[api.PROFILE] = SRV_PROFILE
+        fs.files[api.PROFILE] = VPN_PROFILE
         fs.u["wireless.satmux_shared_radio1"] = "wifi-iface"
+        fs.u.update({"satmux.office": "vpn", "satmux.office.label": "Office", "satmux.office.network": "wgoffice"})
     for action, body in ODD_ACTIONS:
         out = []
         for r in (py, rs):

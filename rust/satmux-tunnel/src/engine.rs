@@ -261,11 +261,7 @@ impl Engine {
 
     /// After a network change or wake: drop every carrier and dial again at once.
     pub fn reconnect(&self) {
-        let list: Vec<Arc<Carrier>> = self.inner.carriers();
-        for c in list {
-            c.close();
-        }
-        self.inner.redial.notify_waiters();
+        self.inner.reconnect();
     }
 
     pub fn stop(&mut self) {
@@ -305,6 +301,14 @@ impl Drop for Engine {
 }
 
 impl Inner {
+    /// After a network change or wake: drop every carrier and dial again at once.
+    pub fn reconnect(&self) {
+        for c in self.carriers() {
+            c.close();
+        }
+        self.redial.notify_waiters();
+    }
+
     pub fn carriers(&self) -> Vec<Arc<Carrier>> {
         self.slots
             .lock()

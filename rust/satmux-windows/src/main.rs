@@ -23,16 +23,17 @@ mod app {
     use std::net::Ipv4Addr;
     use std::path::PathBuf;
     use std::sync::mpsc;
-    use std::time::{Duration, Instant};
+    use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
     use satmux_windows::device_vpns::{self, Spec};
     use satmux_windows::exits::{self, ExitChoice, Region};
     use satmux_windows::menu::{self, Action, Item, Mark, Status, View};
+    use satmux_windows::network::{self, Step, Watch};
     use satmux_windows::relay_vpns::{self, Doc};
-    use satmux_windows::settings::{DeviceVpn, Settings};
-    use satmux_windows::win::{self, Hold, Outcome, Plane, Tunnel};
+    use satmux_windows::settings::{self, DeviceVpn, Settings};
+    use satmux_windows::win::{self, Hold, NetworkEvents, Outcome, Plane, Tunnel};
     use satmux_windows::wireguard::RunConfig;
-    use satmux_windows::{http, parse_link, plan, Link};
+    use satmux_windows::{http, parse_link, plan, DefaultRoute, Link};
     use serde_json::Value;
     use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
     use windows_sys::Win32::System::LibraryLoader::{
@@ -45,9 +46,15 @@ mod app {
     use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
     const WM_TRAY: u32 = WM_APP + 1;
+    /// Windows says an interface or route changed.
+    const WM_NETCHANGE: u32 = WM_APP + 2;
     const TIMER: usize = 1;
     /// How long the network gets before a held connection is tried again.
     const HOLD_RETRY: Duration = Duration::from_secs(20);
+    /// The default route is looked at this often anyway, in case a change notification is missed.
+    const ROUTE_POLL: Duration = Duration::from_secs(5);
+    /// A change notification: look at the default route this soon after (changes come in bursts).
+    const ROUTE_SETTLE: Duration = Duration::from_secs(1);
 
     fn wide(s: &str) -> Vec<u16> {
         s.encode_utf16().chain(Some(0)).collect()
@@ -126,6 +133,12 @@ mod app {
         NetworkChanged(bool),
         /// The servers' addresses, looked up before connecting.
         Known(HashMap<String, Ipv4Addr>),
+        /// The default route now (None: no network), and the `route print` it came from.
+        Route(Option<(String, DefaultRoute)>),
+        /// The routes outside the adapter follow another network now.
+        Rerouted,
+        /// Compression saving share from `/stats.json`, or None.
+        RelayStats(Option<f64>),
     }
 
     struct App {
@@ -144,6 +157,13 @@ mod app {
         regions: HashMap<String, Region>,
         regions_for: Option<String>,
         rtt: Option<f64>,
+        last_bytes: Option<(Instant, u64, u64)>,
+        throughput: Option<(f64, f64)>,
+        connected_since: Option<f64>,
+        alone_since: Option<Instant>,
+        saved_share: Option<f64>,
+        relay_stats_checked: Option<Instant>,
+        relay_stats_fetching: bool,
         vpn_support: HashMap<String, bool>,
         vpn_states: HashMap<String, String>,
         vpn_session: String,
@@ -161,6 +181,15 @@ mod app {
         known: HashMap<String, Ipv4Addr>,
         hold_since: Instant,
         probing: bool,
+        /// Sleep and the default route while connected.
+        watch: Option<Watch>,
+        asleep_since: Option<Instant>,
+        last_tick: Instant,
+        /// A change notification came: look at the default route then.
+        route_check_at: Option<Instant>,
+        route_checked: Instant,
+        route_checking: bool,
+        _network_events: Option<NetworkEvents>,
         tx: mpsc::Sender<Done>,
         rx: mpsc::Receiver<Done>,
         ticks: u64,
@@ -190,7 +219,18 @@ mod app {
             let (tx, rx) = mpsc::channel();
             let link_text = read("link");
             let link = link_text.as_deref().and_then(|l| parse_link(l).ok());
-            let settings = Settings::parse(&read("settings.json").unwrap_or_default());
+            let mut settings = Settings::parse(&read("settings.json").unwrap_or_default());
+            // once: a VPN named like an exit or another VPN becomes "<name> VPN"
+            let profile = link.as_ref().map(|l| &l.profile);
+            let mut exits = exits::exit_names(profile, &HashMap::new());
+            exits.extend(
+                profile
+                    .iter()
+                    .flat_map(|p| p.vpns.iter().map(|v| v.label.clone())),
+            );
+            if settings.rename_clashing_vpns(&exits) {
+                write("settings.json", settings.to_text().as_bytes());
+            }
             Self {
                 hwnd,
                 link_text,
@@ -207,6 +247,13 @@ mod app {
                 regions: HashMap::new(),
                 regions_for: None,
                 rtt: None,
+                last_bytes: None,
+                throughput: None,
+                connected_since: None,
+                alone_since: None,
+                saved_share: None,
+                relay_stats_checked: None,
+                relay_stats_fetching: false,
                 vpn_support: HashMap::new(),
                 vpn_states: HashMap::new(),
                 vpn_session: String::new(),
@@ -220,6 +267,13 @@ mod app {
                 known: HashMap::new(),
                 hold_since: Instant::now(),
                 probing: false,
+                watch: None,
+                asleep_since: None,
+                last_tick: Instant::now(),
+                route_check_at: None,
+                route_checked: Instant::now(),
+                route_checking: false,
+                _network_events: Some(NetworkEvents::start(hwnd as isize, WM_NETCHANGE)),
                 tx,
                 rx,
                 ticks: 0,
@@ -242,6 +296,16 @@ mod app {
         }
 
         fn view(&self) -> View<'_> {
+            let connected_secs = self
+                .connected_since
+                .map(|since| {
+                    let now = SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
+                        .unwrap_or_default()
+                        .as_secs_f64();
+                    (now - since).max(0.0)
+                })
+                .or_else(|| self.alone_since.map(|t| t.elapsed().as_secs_f64()));
             View {
                 profile: self.link.as_ref().map(|l| &l.profile),
                 status: self.status,
@@ -250,6 +314,9 @@ mod app {
                 regions: &self.regions,
                 relay: self.tunnel.as_ref().map(|t| t.relay()),
                 rtt_ms: self.rtt,
+                throughput: self.throughput,
+                saved_share: self.saved_share,
+                connected_secs,
                 vpn_support: &self.vpn_support,
                 vpn_states: &self.vpn_states,
                 device_states: &self.device_states,
@@ -321,8 +388,15 @@ mod app {
             }
             self.server_rules.clear();
             self.server_exit_dns.clear();
+            self.watch = None;
             self.status = Status::Disconnected;
             self.rtt = None;
+            self.last_bytes = None;
+            self.throughput = None;
+            self.connected_since = None;
+            self.alone_since = None;
+            self.saved_share = None;
+            self.relay_stats_checked = None;
             self.vpn_session.clear();
             self.vpn_states.clear();
             self.device_states.clear();
@@ -485,6 +559,7 @@ mod app {
                     match out {
                         Outcome::Up(t) => {
                             self.note(format!("connected through {}", t.relay()));
+                            self.watch = Some(Watch::new(t.route()));
                             self.tunnel = Some(t);
                             self.status = Status::Connected;
                             self.vpn_session.clear();
@@ -527,6 +602,7 @@ mod app {
                             h.stop();
                         }
                         self.alone = None;
+                        self.alone_since = None;
                         self.device_states.clear();
                         close_cant_connect();
                         self.status = Status::Disconnected;
@@ -558,6 +634,7 @@ mod app {
                         Ok(()) => {
                             self.note(format!("{id} alone, no Satmux connection"));
                             self.alone = Some(id);
+                            self.alone_since = Some(Instant::now());
                             self.status = Status::Connected;
                             self.hold_since = Instant::now();
                         }
@@ -577,12 +654,162 @@ mod app {
                             h.stop();
                         }
                         self.alone = None;
+                        self.alone_since = None;
                         self.device_states.clear();
                         self.status = Status::Disconnected;
                         self.connect();
                     }
                 }
                 Done::Known(k) => self.known.extend(k),
+                Done::Route(seen) => self.route_seen(seen),
+                Done::Rerouted => {
+                    if self.tunnel.is_some() {
+                        self.apply_device_vpns();
+                    }
+                }
+                Done::RelayStats(share) => {
+                    self.relay_stats_fetching = false;
+                    self.relay_stats_checked = Some(Instant::now());
+                    if self.tunnel.is_some() {
+                        self.saved_share = share;
+                    }
+                }
+            }
+        }
+
+        // MARK: Sleep and another network
+
+        fn suspended(&mut self) {
+            self.asleep_since = Some(Instant::now());
+            self.note("going to sleep");
+        }
+
+        /// The PC woke (`gap`: the timer stopped that long, without a wake message).
+        fn resumed(&mut self, gap: Option<Duration>) {
+            let slept = gap
+                .or_else(|| self.asleep_since.take().map(|t| t.elapsed()))
+                .unwrap_or_default();
+            self.asleep_since = None;
+            self.note(format!("woke after {} s", slept.as_secs()));
+            // the network may come back as another one
+            self.route_check_at = Some(Instant::now() + ROUTE_SETTLE);
+            if self.hold.is_some() {
+                self.hold_since = Instant::now() - HOLD_RETRY;
+            }
+            let ready = self.carriers_ready();
+            if let (Some(w), true) = (&mut self.watch, self.tunnel.is_some()) {
+                let steps = w.resumed(Instant::now(), slept, ready);
+                self.run_steps(steps, String::new());
+            }
+        }
+
+        fn carriers_ready(&self) -> u64 {
+            self.tunnel
+                .as_ref()
+                .map(|t| t.stats()["carriersReady"].as_u64().unwrap_or(0))
+                .unwrap_or(0)
+        }
+
+        /// Windows says something changed: look at the default route soon.
+        fn network_event(&mut self) {
+            if self.route_check_at.is_none() {
+                self.route_check_at = Some(Instant::now() + ROUTE_SETTLE);
+            }
+        }
+
+        fn check_route(&mut self) {
+            if self.route_checking || self.connecting {
+                return;
+            }
+            if self.tunnel.is_none() && (self.hold.is_none() || self.probing) {
+                self.route_check_at = None;
+                return;
+            }
+            let due = self.route_check_at.is_some_and(|t| Instant::now() >= t)
+                || self.route_checked.elapsed() >= ROUTE_POLL;
+            if !due {
+                return;
+            }
+            self.route_check_at = None;
+            self.route_checking = true;
+            let tx = self.tx.clone();
+            std::thread::spawn(move || {
+                let _ = tx.send(Done::Route(win::current_network()));
+            });
+        }
+
+        fn route_seen(&mut self, seen: Option<(String, DefaultRoute)>) {
+            self.route_checking = false;
+            self.route_checked = Instant::now();
+            let route = seen.as_ref().map(|(_, r)| *r);
+            // held: another network gets a fresh start (it may not block Satmux)
+            if let Some(h) = &self.hold {
+                if route.is_some_and(|r| r != h.route()) && !self.probing {
+                    self.note("another network: connecting again");
+                    if let Some(mut h) = self.hold.take() {
+                        h.stop();
+                    }
+                    self.alone = None;
+                    self.alone_since = None;
+                    self.device_states.clear();
+                    close_cant_connect();
+                    self.status = Status::Disconnected;
+                    self.connect();
+                }
+                return;
+            }
+            if self.tunnel.is_none() {
+                return;
+            }
+            let Some(w) = &mut self.watch else {
+                return;
+            };
+            let was_lost = w.lost();
+            let steps = w.route_seen(Instant::now(), route);
+            match route {
+                None if !was_lost => self.note("no network"),
+                Some(r) if !steps.is_empty() => self.note(format!(
+                    "network: gateway {}, this PC {}",
+                    r.gateway, r.local
+                )),
+                _ => {}
+            }
+            let print = seen.map(|(p, _)| p).unwrap_or_default();
+            self.run_steps(steps, print);
+        }
+
+        fn run_steps(&mut self, steps: Vec<Step>, route_print: String) {
+            let rerouting = steps.iter().any(|s| matches!(s, Step::Reroute { .. }));
+            for step in steps {
+                match step {
+                    // the carriers dial again and the VPNs start again once the routes moved
+                    Step::Reroute { route, force } => {
+                        let Some(r) = self.tunnel.as_ref().and_then(|t| t.rerouter()) else {
+                            continue;
+                        };
+                        let (tx, print) = (self.tx.clone(), route_print.clone());
+                        std::thread::spawn(move || {
+                            r.apply(route, &print, force);
+                            let _ = tx.send(Done::Rerouted);
+                        });
+                    }
+                    Step::Redial if !rerouting => {
+                        self.note("reconnecting");
+                        if let Some(t) = &self.tunnel {
+                            t.redial();
+                        }
+                    }
+                    Step::RestartVpns if !rerouting => self.apply_device_vpns(),
+                    Step::Redial | Step::RestartVpns => {}
+                    Step::Reselect => {
+                        self.note("reconnected");
+                        self.vpn_session.clear();
+                    }
+                    Step::StartOver => {
+                        self.note("no relay answers on this network: connecting again");
+                        self.reconnect();
+                    }
+                }
             }
         }
 
@@ -726,6 +953,11 @@ mod app {
         // MARK: Every 250 ms
 
         fn tick(&mut self) {
+            let gap = self.last_tick.elapsed();
+            self.last_tick = Instant::now();
+            if gap > network::TIMER_GAP {
+                self.resumed(Some(gap));
+            }
             while let Ok(d) = self.rx.try_recv() {
                 self.done(d);
             }
@@ -754,14 +986,42 @@ mod app {
                     });
                 }
             }
+            self.check_route();
             if let Some(t) = &self.tunnel {
                 let stats = t.stats();
                 self.rtt = stats["rttMs"].as_f64();
+                self.connected_since = stats["connectedSince"].as_f64();
+                let bytes_down = stats["bytesDown"].as_u64().unwrap_or(0);
+                let bytes_up = stats["bytesUp"].as_u64().unwrap_or(0);
+                let now = Instant::now();
+                self.throughput = Some(match self.last_bytes {
+                    Some((prev_t, prev_down, prev_up)) => {
+                        let secs = now.duration_since(prev_t).as_secs_f64().max(0.5);
+                        (
+                            bytes_down.saturating_sub(prev_down) as f64 * 8.0 / secs,
+                            bytes_up.saturating_sub(prev_up) as f64 * 8.0 / secs,
+                        )
+                    }
+                    None => (0.0, 0.0),
+                });
+                self.last_bytes = Some((now, bytes_down, bytes_up));
                 let ready = stats["carriersReady"].as_u64().unwrap_or(0);
-                self.status = if ready > 0 {
+                let steps = match &mut self.watch {
+                    Some(w) => w.tick(Instant::now(), ready),
+                    None => vec![],
+                };
+                let reconnecting = self.watch.as_ref().is_some_and(|w| w.reconnecting());
+                self.status = if ready > 0 && !reconnecting {
                     Status::Connected
                 } else {
                     Status::Reconnecting
+                };
+                if !steps.is_empty() {
+                    self.run_steps(steps, String::new());
+                    return;
+                }
+                let Some(t) = &self.tunnel else {
+                    return;
                 };
                 let relay = t.relay().to_lowercase();
                 if self.regions_for.as_deref() != Some(relay.as_str()) {
@@ -778,6 +1038,25 @@ mod app {
                                     let _ = tx.send(Done::Regions(exits::parse_regions(&v)));
                                 }
                             }
+                        });
+                    }
+                }
+                let stats_stale = self
+                    .relay_stats_checked
+                    .is_none_or(|checked| checked.elapsed() >= Duration::from_secs(10));
+                if ready > 0 && stats_stale && !self.relay_stats_fetching {
+                    if let Some(base) = t.stats_url() {
+                        self.relay_stats_fetching = true;
+                        let tx = self.tx.clone();
+                        std::thread::spawn(move || {
+                            let share = http::with_path(&base, "/stats.json?minutes=60")
+                                .and_then(|url| {
+                                    http::request("GET", &url, None, Duration::from_secs(8)).ok()
+                                })
+                                .filter(|r| r.status == 200)
+                                .and_then(|r| serde_json::from_str::<Value>(&r.body).ok())
+                                .and_then(|v| menu::parse_compression_saved_share(&v));
+                            let _ = tx.send(Done::RelayStats(share));
                         });
                     }
                 }
@@ -885,6 +1164,19 @@ mod app {
             }
         }
 
+        /// Names a VPN may not take: the exits' and the other VPNs'.
+        fn vpn_names_taken(&self) -> Vec<String> {
+            let profile = self.link.as_ref().map(|l| &l.profile);
+            let mut out = exits::exit_names(profile, &self.regions);
+            out.extend(self.settings.device_vpns.iter().map(|v| v.name.clone()));
+            out.extend(
+                profile
+                    .iter()
+                    .flat_map(|p| p.vpns.iter().map(|v| v.label.clone())),
+            );
+            out
+        }
+
         fn add_vpn(&mut self, path: PathBuf) {
             let text = match std::fs::read_to_string(&path) {
                 Ok(t) => t,
@@ -902,6 +1194,7 @@ mod app {
                 .unwrap_or_default();
             match DeviceVpn::from_config(&name, &text, &taken) {
                 Ok(mut v) => {
+                    v.name = settings::free_name(&v.name, &self.vpn_names_taken());
                     if let Err(e) = RunConfig::parse(&text) {
                         return post(Ui::Alert(e));
                     }
@@ -1465,6 +1758,22 @@ mod app {
             WM_TIMER => {
                 with_app(|a| a.tick());
                 0
+            }
+            WM_NETCHANGE => {
+                with_app(|a| a.network_event());
+                0
+            }
+            WM_POWERBROADCAST => {
+                match w as u32 {
+                    PBT_APMSUSPEND => {
+                        with_app(|a| a.suspended());
+                    }
+                    PBT_APMRESUMEAUTOMATIC | PBT_APMRESUMESUSPEND => {
+                        with_app(|a| a.resumed(None));
+                    }
+                    _ => {}
+                }
+                1
             }
             WM_QUERYENDSESSION => 1,
             WM_ENDSESSION => {

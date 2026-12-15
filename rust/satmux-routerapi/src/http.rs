@@ -138,12 +138,13 @@ fn handle_inner(
             if blocked {
                 doc.set("blocked", true);
                 doc.set("token", r.csrf(None)?);
+                doc.set("vpns", r.router_vpns_value());
             }
             return Ok((200, json::dumps(&Value::Obj(doc))));
         }
         let open = blocked
             && method == "POST"
-            && (path == "try_again" || path == "use_direct")
+            && (path == "try_again" || path == "use_direct" || path == "use_vpn")
             && crate::crypto::same(token.unwrap_or("").as_bytes(), r.csrf(None)?.as_bytes());
         if !open {
             return Err(e);

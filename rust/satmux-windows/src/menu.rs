@@ -7,7 +7,7 @@ use satmux_core::Profile;
 
 use crate::exits::{self, ExitChoice, ExitOption, Region};
 use crate::relay_vpns;
-use crate::settings::Settings;
+use crate::settings::{ipv4_prefix, Settings};
 
 /// VPNs on this PC (WireGuard, AmneziaWG) run (`device_vpns`); false lists them greyed as "Not
 /// Available".
@@ -77,6 +77,12 @@ pub enum Item {
     Separator,
 }
 
+/// All IPv4 traffic: 0.0.0.0/0, or its two halves.
+fn covers_everything(cidrs: &[String]) -> bool {
+    let p: Vec<(u32, u8)> = cidrs.iter().filter_map(|c| ipv4_prefix(c)).collect();
+    p.iter().any(|(_, l)| *l == 0) || (p.contains(&(0, 1)) && p.contains(&(0x8000_0000, 1)))
+}
+
 fn act(label: impl Into<String>, action: Action) -> Item {
     Item::Action {
         label: label.into(),
@@ -85,6 +91,77 @@ fn act(label: impl Into<String>, action: Action) -> Item {
         mark: Mark::None,
         checked: false,
     }
+}
+
+/// Throughput in Mbps or kbps: "14.2 Mbps", "850 kbps", "0 kbps".
+pub fn format_mbps(bits_per_second: f64) -> String {
+    let bps = if bits_per_second.is_finite() && bits_per_second > 0.0 {
+        bits_per_second
+    } else {
+        0.0
+    };
+    if bps >= 1_000_000.0 {
+        format!("{:.1} Mbps", bps / 1_000_000.0)
+    } else {
+        format!("{:.0} kbps", bps / 1_000.0)
+    }
+}
+
+/// Compression saving percentage ("31%"), or None when non-finite.
+pub fn format_saved_percent(share: f64) -> Option<String> {
+    if !share.is_finite() {
+        return None;
+    }
+    let pct = (share * 100.0).round().clamp(0.0, 100.0) as u64;
+    Some(format!("{pct}%"))
+}
+
+/// Session duration: "1h 12m", "8m", "45s".
+pub fn format_connected_for(seconds: f64) -> String {
+    let total = if seconds.is_finite() && seconds > 0.0 {
+        seconds as u64
+    } else {
+        0
+    };
+    if total < 60 {
+        format!("{total}s")
+    } else if total < 3_600 {
+        format!("{}m", total / 60)
+    } else if total < 86_400 {
+        let hours = total / 3_600;
+        let minutes = (total % 3_600) / 60;
+        if minutes > 0 {
+            format!("{hours}h {minutes}m")
+        } else {
+            format!("{hours}h")
+        }
+    } else {
+        let days = total / 86_400;
+        let hours = (total % 86_400) / 3_600;
+        if hours > 0 {
+            format!("{days}d {hours}h")
+        } else {
+            format!("{days}d")
+        }
+    }
+}
+
+/// Compression saving share (0..1) from the relay's `/stats.json` window.
+pub fn parse_compression_saved_share(value: &serde_json::Value) -> Option<f64> {
+    let window = value.get("window")?;
+    let num = |k: &str| {
+        window
+            .get(k)
+            .and_then(|v| v.as_f64())
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .unwrap_or(0.0)
+    };
+    let payload = num("payload_up") + num("payload_down");
+    if payload <= 0.0 {
+        return None;
+    }
+    let on_wire = num("dwire_up") + num("dwire_down");
+    Some((payload - on_wire).max(0.0) / payload)
 }
 
 /// Everything the menu shows.
@@ -98,6 +175,12 @@ pub struct View<'a> {
     /// The relay the tunnel runs through.
     pub relay: Option<&'a str>,
     pub rtt_ms: Option<f64>,
+    /// Download and upload bits per second, while connected.
+    pub throughput: Option<(f64, f64)>,
+    /// Compression saving share from `/stats.json` (0..1), until known.
+    pub saved_share: Option<f64>,
+    /// Seconds since the session connected.
+    pub connected_secs: Option<f64>,
     /// Whether a server runs VPNs (by host, lower-cased); unknown until asked.
     pub vpn_support: &'a HashMap<String, bool>,
     /// A server-run VPN's state ("up", "connecting", "error") by key.
@@ -242,6 +325,35 @@ impl View<'_> {
         }
     }
 
+    /// "↓ 14.2 Mbps  ↑ 2.1 Mbps", while connected.
+    pub fn throughput_line(&self) -> Option<String> {
+        if !self.connected() {
+            return None;
+        }
+        let (down, up) = self.throughput?;
+        Some(format!("↓ {}  ↑ {}", format_mbps(down), format_mbps(up)))
+    }
+
+    /// "612 ms · Saved 31% · 1h 12m", while connected.
+    pub fn stats_summary_line(&self) -> Option<String> {
+        if !self.connected() {
+            return None;
+        }
+        let mut parts = Vec::new();
+        if self.alone.is_none() {
+            if let Some(ms) = self.rtt_ms {
+                parts.push(exits::format_ms(ms));
+            }
+            if let Some(saved) = self.saved_share.and_then(format_saved_percent) {
+                parts.push(format!("Saved {saved}"));
+            }
+        }
+        if let Some(secs) = self.connected_secs {
+            parts.push(format_connected_for(secs));
+        }
+        (!parts.is_empty()).then(|| parts.join(" · "))
+    }
+
     pub fn build(&self) -> Vec<Item> {
         let Some(p) = self.profile else {
             return vec![
@@ -257,10 +369,22 @@ impl View<'_> {
             Status::Disconnected => act("Connect", Action::Connect),
             _ => act("Disconnect", Action::Disconnect),
         };
-        vec![
-            Item::Label(self.status_line()),
-            Item::Separator,
-            toggle,
+        let mut items = vec![Item::Label(self.status_line())];
+        if let Some(line) = self.throughput_line() {
+            items.push(Item::Label(line));
+        }
+        if let Some(line) = self.stats_summary_line() {
+            items.push(Item::Label(line));
+        }
+        items.push(Item::Separator);
+        items.push(toggle);
+        let yours = self.your_vpns(p);
+        if !yours.is_empty() {
+            items.push(Item::Separator);
+            items.push(Item::Label("Your VPNs".into()));
+            items.extend(yours);
+        }
+        items.extend([
             Item::Separator,
             Item::Submenu {
                 label: "Exit".into(),
@@ -282,7 +406,68 @@ impl View<'_> {
             act("Diagnostics…", Action::Diagnostics),
             Item::Separator,
             act("Quit Satmux", Action::Quit),
-        ]
+        ]);
+        items
+    }
+
+    /// Your VPNs: the VPNs that reach only some addresses, each checked while on. Right of the name:
+    /// its addresses, or while Satmux is connected and it is on, Connecting… or Not Reachable until
+    /// it is up.
+    fn your_vpns(&self, p: &Profile) -> Vec<Item> {
+        fn line(addresses: &[String], state: Option<&str>) -> String {
+            match state {
+                Some("Not Reachable") | Some("error") => "Not Reachable".into(),
+                Some("Connected") | Some("up") | None => {
+                    let text = addresses.join(", ");
+                    if text.chars().count() > 40 {
+                        format!("{}…", text.chars().take(39).collect::<String>())
+                    } else {
+                        text
+                    }
+                }
+                Some(_) => "Connecting…".into(),
+            }
+        }
+        let connected = self.connected();
+        let mut out = Vec::new();
+        for v in self.settings.device_vpns.iter().filter(|v| {
+            DEVICE_VPNS_SUPPORTED
+                && !v.full_tunnel
+                && self.settings.exit != ExitChoice::DeviceVpn(v.id.clone())
+        }) {
+            let state = (connected && v.on)
+                .then(|| self.device_states.get(&v.id).map_or("", String::as_str));
+            out.push(Item::Action {
+                label: format!("{}\t{}", v.name, line(&v.reaches, state)),
+                action: Action::DeviceVpn(v.id.clone(), !v.on),
+                enabled: true,
+                mark: Mark::Check,
+                checked: v.on,
+            });
+        }
+        for v in p
+            .vpns
+            .iter()
+            .filter(|v| !v.exit && !covers_everything(&v.cidrs))
+        {
+            let key = v.key();
+            let on = self.settings.relay_vpn_on(&key);
+            let supported = self.vpn_support.get(&v.server.to_lowercase()) != Some(&false);
+            // the state only counts on the server the tunnel runs through
+            let here = self
+                .relay
+                .is_some_and(|r| r.eq_ignore_ascii_case(&v.server));
+            let state = (connected && on && supported && here)
+                .then(|| self.vpn_states.get(&key).map_or("", String::as_str));
+            out.push(Item::Action {
+                label: format!("{}\t{}", v.label, line(&v.cidrs, state)),
+                action: Action::RelayVpn(key, !on),
+                enabled: supported,
+                mark: Mark::Check,
+                checked: on,
+            });
+        }
+        out
     }
 
     fn exit_row(&self, o: &ExitOption, right: Option<String>) -> Item {
@@ -478,6 +663,9 @@ mod tests {
             regions: &f.regions,
             relay,
             rtt_ms: Some(41.0),
+            throughput: Some((14_200_000.0, 2_100_000.0)),
+            saved_share: Some(0.31),
+            connected_secs: Some(4_320.0),
             vpn_support: &f.support,
             vpn_states: &f.states,
             device_states: &f.device,
@@ -553,8 +741,13 @@ mod tests {
             labels(&items),
             [
                 "[Connected · Automatic · Singapore (Satmux)]",
+                "[↓ 14.2 Mbps  ↑ 2.1 Mbps]",
+                "[41 ms · Saved 31% · 1h 12m]",
                 "-",
                 "Disconnect",
+                "-",
+                "[Your VPNs]",
+                "* Office\t198.51.100.0/24",
                 "-",
                 "Exit >",
                 "VPNs >",
@@ -681,6 +874,74 @@ mod tests {
     }
 
     #[test]
+    fn your_vpns() {
+        let mut f = fixture();
+        let conf = |r: &str| {
+            format!("[Interface]\nPrivateKey = a\n[Peer]\nPublicKey = b\nAllowedIPs = {r}\n")
+        };
+        let mut lab = DeviceVpn::from_config("Lab.conf", &conf("192.0.2.0/24"), &[]).unwrap();
+        lab.on = true;
+        f.settings.device_vpns.push(lab);
+        f.settings
+            .device_vpns
+            .push(DeviceVpn::from_config("Travel.conf", &conf("0.0.0.0/0"), &[]).unwrap());
+        let p = profile();
+        let yours = |f: &Fixture, status, relay| {
+            let items = view(f, &p, status, relay).build();
+            let at = items
+                .iter()
+                .position(|i| i == &Item::Label("Your VPNs".into()))
+                .unwrap();
+            labels(&items[at + 1..at + 3]).to_vec()
+        };
+        // off, or not connected: the addresses; VPNs that carry everything are exits, not here
+        assert_eq!(
+            yours(&f, Status::Disconnected, None),
+            ["* Lab\t192.0.2.0/24", "* Office\t198.51.100.0/24"]
+        );
+        // connected and on: Connecting… until up, then the addresses again
+        assert_eq!(
+            yours(&f, Status::Connected, Some("home.example.com")),
+            ["* Lab\tConnecting…", "* Office\tConnecting…"]
+        );
+        f.device.insert("lab".into(), "Not Reachable".into());
+        f.states
+            .insert("home.example.com~office".into(), "up".into());
+        assert_eq!(
+            yours(&f, Status::Connected, Some("home.example.com")),
+            ["* Lab\tNot Reachable", "* Office\t198.51.100.0/24"]
+        );
+        f.settings.set_relay_vpn("home.example.com~office", false);
+        let items = view(&f, &p, Status::Connected, Some("home.example.com")).build();
+        assert!(labels(&items)
+            .iter()
+            .any(|i| i == "Office\t198.51.100.0/24"));
+        // a toggle sends the opposite of its state, connected or not
+        let office = items
+            .iter()
+            .find_map(|i| match i {
+                Item::Action { label, action, .. } if label.starts_with("Office") => Some(action),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(
+            office,
+            &Action::RelayVpn("home.example.com~office".into(), true)
+        );
+        // no VPN that reaches only some addresses: no section
+        let mut g = fixture();
+        g.settings.set_relay_vpn("x", true);
+        let bare = Profile::parse(&format!(
+            "satmux://{}@home.example.com?pin={}&kd=1",
+            "22".repeat(16),
+            "11".repeat(32)
+        ))
+        .unwrap();
+        let items = view(&g, &bare, Status::Connected, None).build();
+        assert!(!items.contains(&Item::Label("Your VPNs".into())));
+    }
+
+    #[test]
     fn without_a_link() {
         let (f, p) = (fixture(), profile());
         let v = View {
@@ -698,5 +959,101 @@ mod tests {
                 "Quit Satmux"
             ]
         );
+    }
+
+    #[test]
+    fn formats_live_stats() {
+        assert_eq!(format_mbps(0.0), "0 kbps");
+        assert_eq!(format_mbps(-100.0), "0 kbps");
+        assert_eq!(format_mbps(f64::NAN), "0 kbps");
+        assert_eq!(format_mbps(850_000.0), "850 kbps");
+        assert_eq!(format_mbps(2_100_000.0), "2.1 Mbps");
+        assert_eq!(format_mbps(14_200_000.0), "14.2 Mbps");
+
+        assert_eq!(format_saved_percent(0.0).as_deref(), Some("0%"));
+        assert_eq!(format_saved_percent(-0.2).as_deref(), Some("0%"));
+        assert_eq!(format_saved_percent(0.312).as_deref(), Some("31%"));
+        assert_eq!(format_saved_percent(0.316).as_deref(), Some("32%"));
+        assert_eq!(format_saved_percent(1.4).as_deref(), Some("100%"));
+        assert_eq!(format_saved_percent(f64::NAN), None);
+
+        assert_eq!(format_connected_for(-5.0), "0s");
+        assert_eq!(format_connected_for(0.0), "0s");
+        assert_eq!(format_connected_for(45.9), "45s");
+        assert_eq!(format_connected_for(60.0), "1m");
+        assert_eq!(format_connected_for(8.0 * 60.0 + 19.0), "8m");
+        assert_eq!(format_connected_for(3_600.0), "1h");
+        assert_eq!(format_connected_for(3_600.0 + 12.0 * 60.0 + 5.0), "1h 12m");
+        assert_eq!(format_connected_for(86_400.0), "1d");
+        assert_eq!(format_connected_for(86_400.0 + 3.0 * 3_600.0), "1d 3h");
+    }
+
+    #[test]
+    fn parses_compression_saved_share() {
+        let v = serde_json::json!({
+            "window": {
+                "payload_up": 70_000,
+                "payload_down": 330_000,
+                "dwire_up": 50_000,
+                "dwire_down": 226_000
+            }
+        });
+        let share = parse_compression_saved_share(&v).unwrap();
+        assert!((share - 0.31).abs() < 1e-6);
+        assert_eq!(format_saved_percent(share).as_deref(), Some("31%"));
+        assert_eq!(
+            parse_compression_saved_share(&serde_json::json!({"window": {"payload_up": 0}})),
+            None
+        );
+        assert_eq!(parse_compression_saved_share(&serde_json::json!({})), None);
+        assert_eq!(
+            parse_compression_saved_share(
+                &serde_json::json!({"window": {"payload_up": 100, "dwire_up": 150}})
+            ),
+            Some(0.0)
+        );
+    }
+
+    #[test]
+    fn live_stats_lines_in_menu() {
+        let (f, p) = (fixture(), profile());
+        let v = View {
+            rtt_ms: Some(612.0),
+            throughput: Some((14_200_000.0, 2_100_000.0)),
+            saved_share: Some(0.31),
+            connected_secs: Some(4_320.0),
+            ..view(&f, &p, Status::Connected, Some("sg.example.com"))
+        };
+        assert_eq!(
+            v.throughput_line().as_deref(),
+            Some("↓ 14.2 Mbps  ↑ 2.1 Mbps")
+        );
+        assert_eq!(
+            v.stats_summary_line().as_deref(),
+            Some("612 ms · Saved 31% · 1h 12m")
+        );
+        // Saved omitted until known
+        let no_saved = View {
+            saved_share: None,
+            connected_secs: Some(45.0),
+            ..v
+        };
+        assert_eq!(
+            no_saved.stats_summary_line().as_deref(),
+            Some("612 ms · 45s")
+        );
+        // Direct VPN alone: latency and saved omitted
+        let alone = View {
+            alone: Some("travel"),
+            ..v
+        };
+        assert_eq!(alone.stats_summary_line().as_deref(), Some("1h 12m"));
+        // Disconnected: neither line appears
+        let off = View {
+            status: Status::Disconnected,
+            ..v
+        };
+        assert_eq!(off.throughput_line(), None);
+        assert_eq!(off.stats_summary_line(), None);
     }
 }

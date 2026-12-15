@@ -41,21 +41,23 @@ import app.satmux.ExitOption
 import app.satmux.Format
 import app.satmux.R
 import app.satmux.RelayVPN
+import app.satmux.YourVPNRow
 
 /** The screens pushed from Home and Settings. */
 sealed class Screen {
     data object Exit : Screen()
     data object AllRegions : Screen()
     data object Settings : Screen()
-    data object Statistics : Screen()
+    data object Details : Screen()
     data object Diagnostics : Screen()
     data object ControlPage : Screen()
     data object About : Screen()
+    data object OnDemand : Screen()
     data class Vpn(val id: String) : Screen()
     data class RelayVpn(val key: String) : Screen()
 }
 
-/** Status, the exit, Connect, three tiles, Statistics. */
+/** Status, live throughput and tiles (while connected), Your VPNs, Details. */
 @Composable
 fun HomeScreen(model: AppModel, open: (Screen) -> Unit, onOpenLoginPage: () -> Unit) {
     LaunchedEffect(Unit) { model.measureLatencies() }
@@ -69,18 +71,40 @@ fun HomeScreen(model: AppModel, open: (Screen) -> Unit, onOpenLoginPage: () -> U
                 StatusCard(model) { open(Screen.Exit) }
             }
         }
-        Section {
-            val live = model.live.lastOrNull()?.takeIf { model.isConnected }
-            Tiles(
-                listOf(
-                    "Download" to live?.let { Format.mbps(it.downBps) },
-                    "Upload" to live?.let { Format.mbps(it.upBps) },
-                    "Quality" to model.quality?.title,
-                ),
-            )
+        if (model.isConnected && !model.status.cantConnect) {
+            Section {
+                LiveStatsCard(model.live)
+            }
+            Section {
+                Tiles(
+                    listOf(
+                        "Latency" to model.latencyText,
+                        "Saved" to model.savedText,
+                        "Connected For" to model.connectedForText,
+                    ),
+                )
+            }
         }
-        Section(footer = model.homeNetworkLine) {
-            ValueRow("Statistics", onClick = { open(Screen.Statistics) })
+        val yourVPNs = model.yourVPNRows
+        if (yourVPNs.isNotEmpty()) {
+            Section(header = "Your VPNs") {
+                Rows(yourVPNs) { row ->
+                    ToggleRow(
+                        row.name,
+                        row.on,
+                        enabled = row.enabled,
+                        subtitle = row.detail,
+                        subtitleColor = when (row.tone) {
+                            YourVPNRow.Tone.PRIMARY -> MaterialTheme.colorScheme.onSurface
+                            YourVPNRow.Tone.SECONDARY -> MaterialTheme.colorScheme.onSurfaceVariant
+                            YourVPNRow.Tone.ALERT -> MaterialTheme.colorScheme.error
+                        },
+                    ) { model.setYourVPN(row, it) }
+                }
+            }
+        }
+        Section {
+            ValueRow("Details", onClick = { open(Screen.Details) })
         }
         MessageText(model.message ?: model.status.message ?: model.server.message)
     }
@@ -195,7 +219,7 @@ private fun ExitRow(model: AppModel, option: ExitOption, fastest: Boolean = fals
     ) { model.choose(option.choice) }
 }
 
-/** VPNs; Statistics, Diagnostics; Control Page, About. */
+/** VPNs; Details, Diagnostics, Connect On Demand; Control Page, About. */
 @Composable
 fun SettingsScreen(model: AppModel, open: (Screen) -> Unit, back: () -> Unit, onAddVPN: () -> Unit) {
     Page("Settings", onBack = back) {
@@ -222,9 +246,11 @@ fun SettingsScreen(model: AppModel, open: (Screen) -> Unit, back: () -> Unit, on
             }
         }
         Section {
-            ValueRow("Statistics", onClick = { open(Screen.Statistics) })
+            ValueRow("Details", onClick = { open(Screen.Details) })
             RowDivider()
             ValueRow("Diagnostics", onClick = { open(Screen.Diagnostics) })
+            RowDivider()
+            ValueRow("Connect On Demand", if (model.onDemand.on) "On" else "Off", onClick = { open(Screen.OnDemand) })
         }
         Section {
             ValueRow("Control Page", p?.host.orEmpty(), onClick = { open(Screen.ControlPage) })
@@ -327,12 +353,12 @@ fun ConnectFrom(model: AppModel, server: String?) {
 
 /** Latency, connections, throughput and data, from this device. */
 @Composable
-fun StatisticsScreen(model: AppModel, back: () -> Unit) {
-    Page("Statistics", onBack = back) {
+fun DetailsScreen(model: AppModel, back: () -> Unit) {
+    Page("Details", onBack = back) {
         val s = model.stats
         if (s == null) {
             Text(
-                "Connect to see statistics.",
+                "Not connected.",
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 textAlign = TextAlign.Center,
                 modifier = Modifier.fillMaxWidth().padding(top = 40.dp),

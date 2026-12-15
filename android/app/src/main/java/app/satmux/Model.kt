@@ -72,15 +72,85 @@ data class Stats(
     }
 }
 
+/** A second of traffic as Home and Details show it. */
+data class LiveSample(val time: Long, val rttMs: Double?, val downBps: Double, val upBps: Double)
+
+/** Rolling 60-second window for the Home throughput chart. */
+object LiveWindow {
+    const val DURATION_MS = 60_000L
+    const val MAX_SAMPLES = 60
+
+    fun append(
+        samples: List<LiveSample>,
+        sample: LiveSample,
+        windowMs: Long = DURATION_MS,
+        limit: Int = MAX_SAMPLES,
+    ): List<LiveSample> {
+        val kept = (samples + sample).filter { entry ->
+            val age = sample.time - entry.time
+            age in 0..windowMs
+        }
+        return if (kept.size > limit) kept.takeLast(limit) else kept
+    }
+
+    /** Upper bound for the throughput chart Y axis (in bits per second), always positive. */
+    fun yCeilingBps(samples: List<LiveSample>): Double {
+        val peak = samples.maxOfOrNull { maxOf(it.downBps, it.upBps) } ?: 0.0
+        val safe = if (peak.isFinite() && peak > 0) peak else 0.0
+        return maxOf(100_000.0, safe * 1.1)
+    }
+}
+
+/** Compression saving share from the relay's `/stats.json` window. */
+object RelayStatsSummary {
+    fun parseCompressionSavedShare(json: String): Double? {
+        val window = runCatching { JSONObject(json).optJSONObject("window") }.getOrNull() ?: return null
+        val payload = window.optLong("payload_up") + window.optLong("payload_down")
+        if (payload <= 0L) return null
+        val onWire = window.optLong("dwire_up") + window.optLong("dwire_down")
+        val saved = maxOf(0L, payload - onWire)
+        return saved.toDouble() / payload.toDouble()
+    }
+}
+
 object Format {
     /** "35 ms". */
     fun ms(v: Double): String = "${Math.round(v)} ms"
 
     /** "4.2 Mbps", "850 kbps", "12 Mbps". */
-    fun mbps(bitsPerSecond: Double): String = when {
-        bitsPerSecond < 1_000_000 -> String.format(Locale.US, "%.0f kbps", bitsPerSecond / 1000)
-        bitsPerSecond < 10_000_000 -> String.format(Locale.US, "%.1f Mbps", bitsPerSecond / 1_000_000)
-        else -> String.format(Locale.US, "%.0f Mbps", bitsPerSecond / 1_000_000)
+    fun mbps(bitsPerSecond: Double): String {
+        val bps = if (bitsPerSecond.isFinite() && bitsPerSecond > 0) bitsPerSecond else 0.0
+        return when {
+            bps < 1_000_000 -> String.format(Locale.US, "%.0f kbps", bps / 1000)
+            bps < 10_000_000 -> String.format(Locale.US, "%.1f Mbps", bps / 1_000_000)
+            else -> String.format(Locale.US, "%.0f Mbps", bps / 1_000_000)
+        }
+    }
+
+    /** Compression saving percentage ("31%"), or null until known. */
+    fun savedPercent(share: Double?): String? {
+        if (share == null || !share.isFinite()) return null
+        val percent = Math.round(share * 100.0).toInt().coerceIn(0, 100)
+        return "$percent%"
+    }
+
+    /** Session duration for the "Connected For" tile: "1h 12m", "8m", "45s". */
+    fun connectedFor(seconds: Double): String {
+        val total = if (seconds.isFinite() && seconds > 0) seconds.toLong() else 0L
+        return when {
+            total < 60 -> "${total}s"
+            total < 3_600 -> "${total / 60}m"
+            total < 86_400 -> {
+                val hours = total / 3_600
+                val minutes = (total % 3_600) / 60
+                if (minutes > 0) "${hours}h ${minutes}m" else "${hours}h"
+            }
+            else -> {
+                val days = total / 86_400
+                val hours = (total % 86_400) / 3_600
+                if (hours > 0) "${days}d ${hours}h" else "${days}d"
+            }
+        }
     }
 
     fun bytes(n: Long): String {

@@ -35,16 +35,17 @@ import app.satmux.ui.AddVPNState
 import app.satmux.ui.AllRegionsScreen
 import app.satmux.ui.CantConnectScreen
 import app.satmux.ui.ControlPageScreen
+import app.satmux.ui.DetailsScreen
 import app.satmux.ui.DiagnosticsScreen
 import app.satmux.ui.ExitScreen
 import app.satmux.ui.FirstRunScreen
+import app.satmux.ui.OnDemandScreen
 import app.satmux.ui.HomeScreen
 import app.satmux.ui.PasteDialog
 import app.satmux.ui.RelayVpnScreen
 import app.satmux.ui.SatmuxTheme
 import app.satmux.ui.Screen
 import app.satmux.ui.SettingsScreen
-import app.satmux.ui.StatisticsScreen
 import app.satmux.ui.VpnScreen
 import com.google.zxing.BinaryBitmap
 import com.google.zxing.RGBLuminanceSource
@@ -82,6 +83,7 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
         model = AppModel(this, ::connect)
+        OnDemand.start(this)
         intent?.let { open(it) }
         setContent {
             SatmuxTheme {
@@ -115,11 +117,12 @@ class MainActivity : ComponentActivity() {
                 null -> HomeScreen(model, open, onOpenLoginPage = ::openLoginPage)
                 Screen.Exit -> ExitScreen(model, open, back)
                 Screen.AllRegions -> AllRegionsScreen(model, back)
-                Screen.Settings -> SettingsScreen(model, open, back, onAddVPN = { addVPN = AddVPNState() })
-                Screen.Statistics -> StatisticsScreen(model, back)
+                Screen.Settings -> SettingsScreen(model, open, back, onAddVPN = { addVPN = AddVPNState { model.vpnNamesTaken() } })
+                Screen.Details -> DetailsScreen(model, back)
                 Screen.Diagnostics -> DiagnosticsScreen(model, back)
                 Screen.ControlPage -> ControlPageScreen(model, back, onScan = { scan(vpn = false) }, onPaste = { pasting = true })
                 Screen.About -> AboutScreen(back)
+                Screen.OnDemand -> OnDemandScreen(model, back)
                 is Screen.Vpn -> VpnScreen(model, top.id, back)
                 is Screen.RelayVpn -> RelayVpnScreen(model, top.key, back)
             }

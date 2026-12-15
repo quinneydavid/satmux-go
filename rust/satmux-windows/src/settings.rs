@@ -109,6 +109,85 @@ pub fn ipv4_prefix(text: &str) -> Option<(u32, u8)> {
     Some((u32::from(ip) & mask, l))
 }
 
+/// Add VPN's name: the file's name without its extension, else the server's first label
+/// ("office.example.com" is Office), or its domain's when the first looks random
+/// ("k7xq2m9p4v.d.firewalla.example" is Firewalla). Never Home.
+pub fn suggested_name(server: &str, file_name: &str) -> String {
+    let words = |t: &str| -> Vec<String> {
+        t.split(['-', '_', ' '])
+            .filter(|w| !w.is_empty())
+            .map(String::from)
+            .collect()
+    };
+    let base = file_name.rsplit(['/', '\\']).next().unwrap_or("");
+    let stem = match base.rfind('.') {
+        Some(dot) if dot > 0 && base.len() - dot <= 6 => &base[..dot],
+        _ => base,
+    };
+    let mut name = words(stem).join(" ");
+    let host = server.trim().trim_matches('.');
+    if name.is_empty() && !host.is_empty() && host.parse::<std::net::IpAddr>().is_err() {
+        let labels: Vec<&str> = host.split('.').filter(|l| !l.is_empty()).collect();
+        let mut first = labels.first().copied().unwrap_or("");
+        let random = first.chars().count() > 8
+            || (first.chars().any(|c| c.is_ascii_digit())
+                && first.chars().any(char::is_alphabetic));
+        if random && labels.len() >= 3 {
+            first = labels[labels.len() - 2];
+        }
+        name = words(first)
+            .iter()
+            .map(|w| {
+                if w.eq_ignore_ascii_case("vpn") {
+                    "VPN".to_string()
+                } else {
+                    let mut c = w.chars();
+                    c.next()
+                        .map(|f| f.to_uppercase().chain(c).collect())
+                        .unwrap_or_default()
+                }
+            })
+            .collect::<Vec<String>>()
+            .join(" ");
+    }
+    let name: String = name.chars().take(NAME_MAX).collect();
+    match name.as_str() {
+        "" => "VPN".into(),
+        n if n.eq_ignore_ascii_case("home") => "Home VPN".into(),
+        _ => name,
+    }
+}
+
+pub const NAME_MAX: usize = 40;
+
+/// True when `name` equals one of `taken`, in any case.
+pub fn name_taken(name: &str, taken: &[String]) -> bool {
+    let name = name.trim().to_lowercase();
+    taken.iter().any(|t| t.trim().to_lowercase() == name)
+}
+
+/// `name`, or "<name> VPN", "<name> VPN 2"... when it is taken.
+pub fn free_name(name: &str, taken: &[String]) -> String {
+    if !name_taken(name, taken) {
+        return name.to_string();
+    }
+    let base = if name.to_lowercase().ends_with(" vpn") {
+        name.to_string()
+    } else {
+        format!(
+            "{} VPN",
+            name.chars().take(NAME_MAX - 4).collect::<String>()
+        )
+    };
+    let (mut out, mut n) = (base.clone(), 2);
+    while name_taken(&out, taken) {
+        let keep = NAME_MAX - 1 - n.to_string().len();
+        out = format!("{} {n}", base.chars().take(keep).collect::<String>());
+        n += 1;
+    }
+    out
+}
+
 /// A VPN added on this PC.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DeviceVpn {
@@ -123,16 +202,10 @@ pub struct DeviceVpn {
 }
 
 impl DeviceVpn {
-    /// From a config file: its name is the file's name ("Office.conf" is "Office").
+    /// From a config file: its name is the file's name ("Office.conf" is "Office"), else the server's.
     pub fn from_config(file_name: &str, text: &str, taken: &[String]) -> Result<Self, String> {
         let c = WireGuardConfig::parse(text).ok_or("Not a WireGuard configuration.")?;
-        let stem = file_name
-            .rsplit(['/', '\\'])
-            .next()
-            .unwrap_or(file_name)
-            .trim_end_matches(".conf")
-            .trim();
-        let name = if stem.is_empty() { "VPN" } else { stem }.to_string();
+        let name = suggested_name(&c.server(), file_name.trim());
         let base: String = name
             .to_lowercase()
             .chars()
@@ -231,6 +304,20 @@ impl Settings {
         serde_json::to_string_pretty(&v).unwrap_or_default()
     }
 
+    /// Once, on load: a VPN named like an exit or an earlier VPN becomes "<name> VPN". True when
+    /// a name changed.
+    pub fn rename_clashing_vpns(&mut self, exit_names: &[String]) -> bool {
+        let mut taken = exit_names.to_vec();
+        let mut changed = false;
+        for v in &mut self.device_vpns {
+            let name = free_name(&v.name, &taken);
+            changed |= name != v.name;
+            v.name = name.clone();
+            taken.push(name);
+        }
+        changed
+    }
+
     pub fn relay_vpn_on(&self, key: &str) -> bool {
         !self.relay_vpns_off.iter().any(|k| k == key)
     }
@@ -286,6 +373,52 @@ mod tests {
             DeviceVpn::from_config("x.conf", "hello", &[]).unwrap_err(),
             "Not a WireGuard configuration."
         );
+    }
+
+    #[test]
+    fn suggested_names() {
+        for (server, file, name) in [
+            ("k7xq2m9p4v.d.firewalla.example", "", "Firewalla"),
+            ("office.example.com", "", "Office"),
+            ("vpn.example.com", "", "VPN"),
+            ("home.example.net", "", "Home VPN"),
+            ("198.51.100.7", "", "VPN"),
+            ("2001:db8::1", "", "VPN"),
+            ("", "", "VPN"),
+            (
+                "office.example.com",
+                "C:\\Users\\me\\lab-net.conf",
+                "lab net",
+            ),
+            ("office.example.com", "Home.conf", "Home VPN"),
+        ] {
+            assert_eq!(suggested_name(server, file), name, "{server} {file}");
+        }
+        let v = DeviceVpn::from_config("", CONF, &[]).unwrap();
+        assert_eq!(v.name, "VPN", "vpn.example.com");
+    }
+
+    #[test]
+    fn names_may_not_equal_an_exit_or_another_vpn() {
+        let exits: Vec<String> = ["Automatic", "Home", "Singapore"]
+            .map(String::from)
+            .to_vec();
+        assert!(name_taken(" home ", &exits));
+        assert!(!name_taken("Office", &exits));
+        assert_eq!(free_name("Office", &exits), "Office");
+        assert_eq!(free_name("Home", &exits), "Home VPN");
+        let more = [exits.clone(), vec!["Home VPN".into()]].concat();
+        assert_eq!(free_name("Home", &more), "Home VPN 2");
+        let mut s = Settings::default();
+        for name in ["Home", "Office", "office", "Singapore"] {
+            let mut v = DeviceVpn::from_config("x.conf", CONF, &[]).unwrap();
+            v.name = name.into();
+            s.device_vpns.push(v);
+        }
+        assert!(s.rename_clashing_vpns(&exits));
+        let names: Vec<&str> = s.device_vpns.iter().map(|v| v.name.as_str()).collect();
+        assert_eq!(names, ["Home VPN", "Office", "office VPN", "Singapore VPN"]);
+        assert!(!s.rename_clashing_vpns(&exits), "once");
     }
 
     #[test]

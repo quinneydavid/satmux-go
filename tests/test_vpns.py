@@ -166,6 +166,48 @@ def test_edit_validation(auth):
         auth.rename_vpn("nope", "x")
 
 
+@pytest.mark.parametrize("host,file,name", [
+    ("k7xq2m9p4v.d.firewalla.example", "", "Firewalla"),
+    ("office.example.com", "", "Office"),
+    ("vpn.example.com", "", "VPN"),
+    ("home.example.net", "", "Home VPN"),
+    ("198.51.100.7", "", "VPN"),
+    ("2001:db8::1", "", "VPN"),
+    ("office.example.com", "C:\\Users\\me\\lab-net.conf", "lab net"),
+    ("office.example.com", "Home.ovpn", "Home VPN"),
+    ("", "", "VPN"),
+])
+def test_suggested_names(host, file, name):
+    assert ctl.vpn_suggested_name(host, file) == name
+
+
+def test_names_may_not_equal_an_exit_or_another_vpn(auth):
+    office = auth.add_vpn("Office", WG_CONF, "vpn.example.com", [])
+    for label in ("Automatic", "home", "Cabin", "Amsterdam", "OFFICE"):
+        with pytest.raises(ctl.CloudError, match="Name already used."):
+            auth.add_vpn(label, WG_CONF, "vpn.example.com", [])
+    lab = auth.add_vpn("Lab", WG_CONF, "vpn.example.com", [])
+    with pytest.raises(ctl.CloudError, match="Name already used."):
+        auth.rename_vpn(lab["id"], "office")
+    assert auth.rename_vpn(office["id"], "office") == "office", "its own name, another case"
+    # the suggestion steps around names in use
+    conf = ctl.parse_vpn_conf(WG_CONF)
+    assert auth.suggest_vpn_name(conf, "Cabin.conf") == "Cabin VPN"
+    assert auth.suggest_vpn_name(conf, "") == "VPN"
+
+
+def test_clashing_names_are_renamed_once(auth):
+    auth.add_vpn("Office", WG_CONF, "vpn.example.com", [])
+    vpns = auth.vpns()
+    vpns[0]["label"] = "Home"
+    vpns.append(dict(vpns[0], id="b", label="home"))
+    vpns.append(dict(vpns[0], id="c", label="Cabin"))
+    auth._save_vpns(vpns)
+    again = ctl.Authority(auth.dir, auth.base)
+    assert [v["label"] for v in again.vpns()] == ["Home VPN", "home VPN 2", "Cabin VPN"]
+    assert [v["label"] for v in ctl.Authority(auth.dir, auth.base).vpns()] == ["Home VPN", "home VPN 2", "Cabin VPN"]
+
+
 def test_each_push_carries_only_its_servers_vpns_signed(auth, tmp_path):
     office = auth.add_vpn("Office", WG_CONF, "vpn.example.com", ["phone"])
     auth.add_vpn("Away", AWG_CONF, "cabin.vpn.example.com", ["phone", "laptop"])
@@ -211,7 +253,7 @@ def test_overlaps_on_the_same_server(auth):
     a = auth.add_vpn("Office", WG_CONF, "vpn.example.com", [])
     b = auth.add_vpn("Lab", WG_CONF.replace("198.51.100.0/24, 203.0.113.128/25", "198.51.100.128/25"), "vpn.example.com", [])
     auth.add_vpn("Exit", AWG_CONF, "vpn.example.com", [])   # an exit overlaps everything by design: never named
-    auth.add_vpn("Cabin", WG_CONF, "cabin.vpn.example.com", [])   # another server: devices use one at a time
+    auth.add_vpn("Cabin LAN", WG_CONF, "cabin.vpn.example.com", [])   # another server: devices use one at a time
     assert auth.vpn_overlaps() == {a["id"]: ["Lab"], b["id"]: ["Office"]}
 
 

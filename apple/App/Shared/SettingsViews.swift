@@ -4,7 +4,7 @@ import SwiftUI
 import UIKit
 #endif
 
-/// VPNs; Statistics, Diagnostics, Connect On Demand; Control Page and About.
+/// VPNs; Details, Diagnostics, Connect On Demand; Control Page and About.
 struct SettingsView: View {
     @EnvironmentObject var controller: TunnelController
 
@@ -12,7 +12,7 @@ struct SettingsView: View {
         Form {
             VPNsSection()
             Section {
-                NavigationLink("Statistics", value: Screen.statistics)
+                NavigationLink("Details", value: Screen.details)
                 NavigationLink("Diagnostics", value: Screen.diagnostics)
                 NavigationLink(value: Screen.onDemand) {
                     LabeledContent("Connect On Demand", value: controller.autoConnect ? "On" : "Off")

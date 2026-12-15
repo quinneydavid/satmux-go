@@ -1,5 +1,6 @@
 package app.satmux.ui
 
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -33,8 +34,13 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.StrokeJoin
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
@@ -42,6 +48,9 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import app.satmux.Format
+import app.satmux.LiveSample
+import app.satmux.LiveWindow
 
 val Green = Color(0xFF34C759)
 val Orange = Color(0xFFFF9500)
@@ -125,7 +134,14 @@ fun <T> Rows(items: List<T>, row: @Composable (T) -> Unit) {
 
 /** Title (and subtitle) on the left, a value on the right; a chevron when it opens something. */
 @Composable
-fun ValueRow(title: String, value: String? = null, subtitle: String? = null, enabled: Boolean = true, onClick: (() -> Unit)? = null) {
+fun ValueRow(
+    title: String,
+    value: String? = null,
+    subtitle: String? = null,
+    enabled: Boolean = true,
+    chevron: Boolean = true,
+    onClick: (() -> Unit)? = null,
+) {
     Row(
         Modifier.fillMaxWidth().then(if (onClick != null && enabled) Modifier.clickable(onClick = onClick) else Modifier)
             .padding(horizontal = 16.dp, vertical = if (subtitle != null) 9.dp else 13.dp),
@@ -139,19 +155,37 @@ fun ValueRow(title: String, value: String? = null, subtitle: String? = null, ena
             Text(value, fontSize = 17.sp, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis,
                 textAlign = TextAlign.End, modifier = Modifier.padding(start = 12.dp).widthIn(max = 220.dp))
         }
-        if (onClick != null) {
+        if (onClick != null && chevron) {
             Text("›", fontSize = 22.sp, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(start = 8.dp))
         }
     }
 }
 
 @Composable
-fun ToggleRow(title: String, checked: Boolean, enabled: Boolean = true, onChange: (Boolean) -> Unit) {
+fun ToggleRow(
+    title: String,
+    checked: Boolean,
+    enabled: Boolean = true,
+    subtitle: String? = null,
+    subtitleColor: Color = Color.Unspecified,
+    onChange: (Boolean) -> Unit,
+) {
     Row(
         Modifier.fillMaxWidth().clickable(enabled = enabled) { onChange(!checked) }.padding(horizontal = 16.dp, vertical = 6.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        Text(title, fontSize = 17.sp, modifier = Modifier.weight(1f))
+        Column(Modifier.weight(1f)) {
+            Text(title, fontSize = 17.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            if (subtitle != null) {
+                Text(
+                    subtitle,
+                    fontSize = 15.sp,
+                    color = if (subtitleColor == Color.Unspecified) MaterialTheme.colorScheme.onSurfaceVariant else subtitleColor,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+        }
         Switch(checked = checked, onCheckedChange = onChange, enabled = enabled)
     }
 }
@@ -227,13 +261,93 @@ fun FieldRow(title: String, value: String, placeholder: String, onChange: (Strin
     }
 }
 
-/** Three numbers side by side: Download, Upload, Quality. */
+/** Live Download (blue) and Upload (orange) figures with a 60-second line chart underneath. */
+@Composable
+fun LiveStatsCard(samples: List<LiveSample>) {
+    val last = samples.lastOrNull()
+    val downColor = MaterialTheme.colorScheme.primary
+    val baselineColor = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f)
+    Column(Modifier.fillMaxWidth().padding(16.dp)) {
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+            Column(Modifier.weight(1f)) {
+                Text("Download", fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Text(
+                    Format.mbps(last?.downBps ?: 0.0),
+                    fontSize = 24.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = downColor,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            Column(Modifier.weight(1f)) {
+                Text("Upload", fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Text(
+                    Format.mbps(last?.upBps ?: 0.0),
+                    fontSize = 24.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = Orange,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+        }
+        Spacer(Modifier.height(12.dp))
+        Canvas(Modifier.fillMaxWidth().height(68.dp)) {
+            val baseY = size.height
+            drawLine(
+                color = baselineColor,
+                start = Offset(0f, baseY),
+                end = Offset(size.width, baseY),
+                strokeWidth = 1.dp.toPx(),
+            )
+            if (samples.isEmpty()) return@Canvas
+            val endTime = samples.last().time
+            val startTime = endTime - LiveWindow.DURATION_MS
+            val yCeiling = LiveWindow.yCeilingBps(samples)
+            val stroke = Stroke(width = 2.dp.toPx(), cap = StrokeCap.Round, join = StrokeJoin.Round)
+            val topPad = 2.dp.toPx()
+            val chartHeight = (size.height - topPad).coerceAtLeast(1f)
+
+            fun xFor(time: Long): Float {
+                val frac = ((time - startTime).toFloat() / LiveWindow.DURATION_MS.toFloat()).coerceIn(0f, 1f)
+                return frac * size.width
+            }
+
+            fun yFor(bps: Double): Float {
+                val safe = if (bps.isFinite() && bps > 0) bps else 0.0
+                val frac = (safe / yCeiling).toFloat().coerceIn(0f, 1f)
+                return baseY - frac * chartHeight
+            }
+
+            fun drawSeries(color: Color, value: (LiveSample) -> Double) {
+                if (samples.size == 1) {
+                    val only = samples[0]
+                    drawCircle(color = color, radius = 2.dp.toPx(), center = Offset(xFor(only.time), yFor(value(only))))
+                    return
+                }
+                val path = Path()
+                samples.forEachIndexed { index, sample ->
+                    val x = xFor(sample.time)
+                    val y = yFor(value(sample))
+                    if (index == 0) path.moveTo(x, y) else path.lineTo(x, y)
+                }
+                drawPath(path = path, color = color, style = stroke)
+            }
+
+            drawSeries(downColor) { it.downBps }
+            drawSeries(Orange) { it.upBps }
+        }
+    }
+}
+
+/** Three numbers side by side: Latency, Saved, Connected For. */
 @Composable
 fun Tiles(items: List<Pair<String, String?>>) {
     Row(Modifier.fillMaxWidth().padding(vertical = 10.dp), horizontalArrangement = Arrangement.SpaceEvenly) {
         items.forEach { (title, value) ->
             Column(Modifier.weight(1f), horizontalAlignment = Alignment.CenterHorizontally) {
-                Text(title, fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Text(title, fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1)
                 Text(value ?: "–", fontSize = 17.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
             }
         }

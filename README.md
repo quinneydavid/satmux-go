@@ -118,6 +118,8 @@ The key authority for your devices and servers, run on Docker or Kubernetes behi
 - **Devices:** add one by type (iPhone or iPad, Android, Mac, Windows PC, Router), QR code or link,
   rename, remove. Status from every server's report ("Connected · Home", "Last seen 2 h ago").
 - **Your Servers, VPNs, Regions** (below) and **Settings** (Cloudflare token and zone, Vultr key).
+- **API Keys** for scripts and assistants: REST and an MCP server, each key limited to what it can
+  change ([docs/API.md](docs/API.md)).
 - Dynamic DNS on Cloudflare for the home relay and your servers; signed keyring pushes to every
   relay.
 
