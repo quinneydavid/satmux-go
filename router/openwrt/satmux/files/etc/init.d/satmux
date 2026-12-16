@@ -27,11 +27,11 @@ PRIVATE4=${SATMUX_PRIVATE:-10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 100.64.0.0
 
 uplink_devices() {
 	# uci interface names -> Linux devices that are up (e.g. wwan -> phy0-sta0)
-	. /lib/functions/network.sh
+	. "${SATMUX_NETWORK_SH:-/lib/functions/network.sh}"
 	local devs="" iface dev
 	for iface in $(uci -q get satmux.main.uplink); do
 		network_get_device dev "$iface" || continue
-		[ -n "$dev" ] && [ "$(cat /sys/class/net/$dev/operstate 2>/dev/null)" != down ] && devs="${devs:+$devs,}$dev"
+		[ -n "$dev" ] && [ "$(cat "${SATMUX_SYS_NET:-/sys/class/net}/$dev/operstate" 2>/dev/null)" != down ] && devs="${devs:+$devs,}$dev"
 	done
 	echo "$devs"
 }
@@ -185,6 +185,8 @@ start_service() {
 	/usr/libexec/satmux/usb-wifi.sh on
 	# Airplane Mode follows the side switch (also at boot, before anyone moves it)
 	/usr/libexec/satmux/airplane.sh
+	# Apply persisted Wi-Fi Range if wireless config drifted (no-op when already in sync)
+	/usr/libexec/satmux/routerapi wifi-range
 	config_load satmux
 	local mode profile_file port carriers profile uplinks client vpn tun=""
 	config_get mode main mode satmux
@@ -193,6 +195,7 @@ start_service() {
 	config_get carriers main carriers 12
 	nft_clear
 	acct_apply
+	(/usr/libexec/satmux/routerapi portal >/dev/null 2>&1 &)
 	[ "$mode" = satmux ] || { logger -t satmux "mode $mode: satmux not started"; return 0; }
 	[ -s "$profile_file" ] || { logger -t satmux "no profile in $profile_file"; return 0; }
 	profile=$(cat "$profile_file")

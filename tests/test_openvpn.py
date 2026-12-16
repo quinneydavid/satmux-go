@@ -112,7 +112,7 @@ def test_scripts_and_unknown_options_are_removed_and_named(pki):
     assert c["removed"] == ["up", "down", "script-security", "plugin", "route-up", "setenv", "iproute", "config",
                             "management", "connection-x"]
     cfg = c["openvpn"]["config"]
-    assert not any(w in cfg for w in ("/bin/sh", "up.sh", "x.so", "script-security", "/etc/passwd", "7505"))
+    assert not any(w in cfg for w in ("/bin/sh", "up.sh", "x.so", "script-security", "/etc/passwd", "management "))
     assert ctl.vpn_preview(c)["removed"] == c["removed"]
 
 

@@ -36,7 +36,7 @@ description = "router API: vendor LAN address and the -home subnet"
 condition = "AND"
 regexTarget = "line"
 paths = ['''^router/openwrt/satmux/files/usr/share/satmux/routerapi\.py$''', '''^rust/satmux-routerapi/src/router\.rs$''']
-regexes = ['''^(const )?(SHARED_NET|GL_LAN_IP)(: &str)? = "192\.168\.(10|8)\.1";?$''']
+regexes = ['''^(pub )?(const )?(SHARED_NET|GL_LAN_IP)(: &str)? = "192\.168\.(10|8)\.1";?$''']
 
 [[allowlists]]
 description = "router package: private ranges and the -home subnet on upgrade"
@@ -46,6 +46,7 @@ paths = [
   '''^router/openwrt/satmux/files/etc/init\.d/satmux$''',
   '''^router/openwrt/satmux/files/usr/libexec/satmux/login\.sh$''',
   '''^router/openwrt/satmux/files/usr/libexec/satmux/guard\.sh$''',
+  '''^router/openwrt/satmux/files/usr/libexec/satmux/portal\.sh$''',
   '''^router/openwrt/satmux/files/etc/uci-defaults/90-satmux$''',
 ]
 regexes = [
@@ -77,9 +78,11 @@ description = "private ranges kept off the relay, the proxy and the home tunnel"
 condition = "AND"
 regexTarget = "line"
 paths = ['''^deploy/relay-vm\.sh$''', '''^bin/satmux-macos$''', '''^apple/App/Tunnel/HomeNetwork\.swift$''', '''^rust/satmux-relay/src/policy\.rs$''',
+         '''^rust/satmux-routerapi/src/signin\.rs$''',
          '''^apple/SatmuxKit/Sources/SatmuxProtocol/VPNs\.swift$''', '''^android/app/src/main/java/app/satmux/VPNs\.kt$''']
 regexes = [
   '''^PRIVATE="10\.0\.0\.0/8, 172\.16\.0\.0/12, 192\.168\.0\.0/16, ''',
+  '''^const PRIVATE4: &str = "10\.0\.0\.0/8, 172\.16\.0\.0/12, 192\.168\.0\.0/16, ''',
   '''^    public static let privateRanges = \["10\.0\.0\.0/8", "172\.16\.0\.0/12", "192\.168\.0\.0/16"\]$''',
   '''bypass=\(127\.0\.0\.1 localhost "\*\.local" 169\.254/16 10\.0\.0\.0/8 172\.16\.0\.0/12 192\.168\.0\.0/16\)''',
   '''privateRanges = RouteSet\(parsing: \["10\.0\.0\.0/8", "172\.16\.0\.0/12", "192\.168\.0\.0/16"\]\)''',
@@ -113,3 +116,10 @@ regexes = [
   '''cfg\["gateway"\] == "10\.77\.0\.1"''',
   '''for bad in \("ip=10\.0\.0\.5", "ip=192\.168\.1\.1", ''',
 ]
+
+[[allowlists]]
+description = "router tests: the private ranges the pop-up rules must exclude"
+condition = "AND"
+regexTarget = "line"
+paths = ['''^tests/test_routerapi\.py$''']
+regexes = ['''for cidr in \("10\.0\.0\.0/8", "172\.16\.0\.0/12", "192\.168\.0\.0/16", ''']

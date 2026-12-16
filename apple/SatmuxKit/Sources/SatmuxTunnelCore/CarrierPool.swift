@@ -250,5 +250,5 @@ public final class CarrierPool {
 }
 
 public enum SatmuxVersion {
-    public static let string = "0.9.3"
+    public static let string = "0.9.4"
 }

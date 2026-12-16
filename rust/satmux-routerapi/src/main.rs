@@ -11,7 +11,9 @@
 mod crypto;
 mod http;
 mod json;
+mod plane;
 mod router;
+mod signin;
 mod sys;
 mod uci;
 
@@ -25,13 +27,19 @@ fn main() {
     match args.get(1).map(String::as_str).unwrap_or("") {
         "sample" => {
             let s = RealSys::default();
-            let _ = Router { s: &s }.sample();
+            let _ = Router { s: &s }.sample_run();
+        }
+        "portal" => {
             let s = RealSys::default();
-            let _ = Router { s: &s }.watch();
+            let _ = Router { s: &s }.sync_portal(true);
         }
         "airplane" => {
             let s = RealSys::default();
             Router { s: &s }.airplane(args.get(2).map(String::as_str) == Some("on"));
+        }
+        "wifi-range" => {
+            let s = RealSys::default();
+            let _ = Router { s: &s }.apply_wifi_range();
         }
         "serve" => {
             if let Err(e) = http::serve(args.get(2).map_or(http::API_SOCK, String::as_str)) {
@@ -133,6 +141,11 @@ fn call(r: &Router, name: &str, args: &[Value], kwargs: &Obj) -> R<Value> {
             Value::List(vec![Value::Obj(lat), Value::Obj(d)])
         }
         "watch" => r.watch()?.into(),
+        "sync_portal" => r
+            .sync_portal(arg(0, "fresh").is_some_and(|v| v.truthy()))?
+            .into(),
+        "portal_state" => r.portal_state().into(),
+        "sample_run" => r.sample_run()?.into(),
         "airplane" => {
             r.airplane(arg(0, "on").is_some_and(|v| v.truthy()));
             Value::Null
@@ -148,9 +161,39 @@ fn call(r: &Router, name: &str, args: &[Value], kwargs: &Obj) -> R<Value> {
             r.place_aps(s(0, "sta").as_deref());
             Value::Null
         }
+        "name_presets" => Value::List(
+            r.name_presets(s(0, "first_name").as_deref())
+                .into_iter()
+                .map(Value::from)
+                .collect(),
+        ),
+        "wifi_range" => r.wifi_range().into(),
+        "short_txpower" => Value::Int(r.short_txpower(&s(0, "radio").unwrap_or_default())),
+        "apply_wifi_range" => r.apply_wifi_range().into(),
         "uplinks" => r.uplinks(arg(0, "fresh").is_some_and(|v| v.truthy()))?,
         "scan" => r.scan(&s(0, "uplink").unwrap_or_else(|| "wifi".into())),
         "diagnostics_txt" => r.diagnostics_txt()?.into(),
+        "signin_trace_json" => r.signin_trace_json().into(),
+        "saved_signins" => r.saved_signins(),
+        "sta_mac" => r
+            .sta_mac(&s(0, "uplink").unwrap_or_else(|| "wifi".into()))
+            .into(),
+        "auto_signin" => {
+            r.auto_signin()?;
+            Value::Null
+        }
+        "plane_wifi" => r
+            .plane_wifi(&s(0, "ssid").unwrap_or_default())
+            .map(Value::Obj)
+            .unwrap_or(Value::Null),
+        "auto_join_plane" => r.auto_join_plane()?,
+        "plane_maintain" => {
+            let mut o = Obj::new();
+            for (k, v) in r.plane_maintain()? {
+                o.set(k, v);
+            }
+            Value::Obj(o)
+        }
         "parse_uci_show" => Value::Obj(uci::parse_uci_show(&s(0, "text").unwrap_or_default())),
         "handle" => {
             let env = arg(0, "env")
@@ -271,5 +314,22 @@ mod tests {
             s.run(&["sh", "-c", "echo hi; exit 3"], None, 5.0),
             (3, "hi\n".to_string())
         );
+    }
+
+    #[test]
+    fn try_lock_stops_overlapping_runs() {
+        let dir = std::env::temp_dir().join(format!("routerapi-lock-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let lock = dir.join("sample.lock");
+        let path = lock.to_str().unwrap();
+        let (s1, s2) = (RealSys::default(), RealSys::default());
+        use sys::Sys;
+        assert!(s1.try_lock(path));
+        assert!(!s1.try_lock(path));
+        assert!(!s2.try_lock(path));
+        s1.unlock(path);
+        assert!(s2.try_lock(path));
+        s2.unlock(path);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

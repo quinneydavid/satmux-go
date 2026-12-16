@@ -10,17 +10,20 @@
 # The router page answers on port 8089 with a redirect to itself (/etc/nginx/gl-conf.d/satmux.conf).
 NFT_TABLE=satmux_guard
 PAGE_PORT=8089
-DIRECT=/tmp/satmux-direct
+DIRECT=${SATMUX_DIRECT:-/tmp/satmux-direct}
 PRIVATE4=${SATMUX_PRIVATE:-10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 100.64.0.0/10, 169.254.0.0/16, 127.0.0.0/8}
 
 off() {
-	nft delete table inet "$NFT_TABLE" 2>/dev/null
+	cleared=0
+	nft delete table inet "$NFT_TABLE" 2>/dev/null && cleared=1
 	[ -f "$DIRECT" ] && SATMUX_LOGIN_STATE="$DIRECT" /usr/libexec/satmux/login.sh --stop
 	return 0
 }
 
 case "${1:-}" in
-	off) off ;;
+	off)
+		off
+		[ "$cleared" = 1 ] && logger -t satmux "can't connect cleared" 2>/dev/null ;;
 	block)
 		off
 		set=""

@@ -10,7 +10,7 @@ uci -q set network.wwan2.metric=25
 uci -q get satmux.main.uplink | grep -qw wwan2 || { uci -q add_list satmux.main.uplink=wwan2; uci commit satmux; }
 # wwan, wwan2 and tethering belong to the wan firewall zone
 for z in $(uci -q show firewall | sed -n "s/^firewall\.\([^.]*\)\.name='wan'$/\1/p"); do
-	for n in wwan tethering; do
+	for n in wwan wwan2 tethering; do
 		uci -q get "firewall.$z.network" | grep -qw "$n" || uci -q add_list "firewall.$z.network=$n"
 	done
 	# satmux0, the client's TUN device for UDP: forwarded to like an uplink
@@ -40,6 +40,12 @@ if uci -q get firewall.satmux_shared >/dev/null; then
 	uci -q set firewall.satmux_shared_tcp.proto=tcp
 	uci -q set firewall.satmux_shared_tcp.dest_port='18082 18083'
 	uci -q set firewall.satmux_shared_tcp.target=ACCEPT
+	uci -q set firewall.satmux_shared_portal=rule
+	uci -q set firewall.satmux_shared_portal.name='satmux shared portal'
+	uci -q set firewall.satmux_shared_portal.src=shared
+	uci -q set firewall.satmux_shared_portal.proto=tcp
+	uci -q set firewall.satmux_shared_portal.dest_port='8089'
+	uci -q set firewall.satmux_shared_portal.target=ACCEPT
 	fwreload=1
 fi
 # routers set up before 0.8.6: the shared network becomes <name>-home, which exits through the home
@@ -83,15 +89,38 @@ if uci -q get switch-button.@main[0] >/dev/null && [ "$(uci -q get switch-button
 	uci -q set switch-button.@main[0].func=satmux
 	uci commit switch-button
 fi
+# Keep stable MAC addresses on Wi-Fi uplinks (no GL repeater MAC randomization)
+if uci -q get repeater.@main[0] >/dev/null; then
+	uci -q set repeater.@main[0].random_mac=0
+	uci commit repeater
+fi
+for pair in satmux_sta:sta_mac satmux_sta2:sta2_mac; do
+	sec=${pair%%:*}
+	opt=${pair#*:}
+	cur_mac=$(uci -q get "wireless.$sec.macaddr")
+	saved_mac=$(uci -q get "satmux.main.$opt")
+	if [ "$cur_mac" = random ]; then
+		if [ -n "$saved_mac" ]; then
+			uci -q set "wireless.$sec.macaddr=$saved_mac"
+		else
+			uci -q delete "wireless.$sec.macaddr"
+		fi
+		uci commit wireless
+	fi
+done
+mkdir -p "${IPKG_INSTROOT:-}/etc/satmux/signin" 2>/dev/null || true
+chmod 700 "${IPKG_INSTROOT:-}/etc/satmux/signin" 2>/dev/null || true
 uci commit network
 uci commit firewall
 [ -n "${fwreload:-}" ] && [ -z "${IPKG_INSTROOT:-}" ] && /etc/init.d/firewall reload >/dev/null 2>&1
 # not in the background: a job left behind by opkg over ssh dies with the session
 [ -n "$reload" ] && [ -z "${IPKG_INSTROOT:-}" ] && { ubus call network reload; wifi reload; } >/dev/null 2>&1
-# satmux.router: the name the satmux page's Set Up Router opens
+# satmux.router (router page) and portal.satmux.router (airline sign-in proxy on its own origin)
 ip=$(uci -q get network.lan.ipaddr | cut -d/ -f1)  # gitleaks:allow
 uci -q del_list "dhcp.@dnsmasq[0].address=/satmux.router/$ip"
 uci -q add_list "dhcp.@dnsmasq[0].address=/satmux.router/$ip"
+uci -q del_list "dhcp.@dnsmasq[0].address=/portal.satmux.router/$ip"
+uci -q add_list "dhcp.@dnsmasq[0].address=/portal.satmux.router/$ip"
 uci commit dhcp
 sed -i '/routerapi.py sample/d' /etc/crontabs/root 2>/dev/null   # the old line ran routerapi.py itself
 grep -q "satmux/routerapi sample" /etc/crontabs/root 2>/dev/null || echo "* * * * * /usr/libexec/satmux/routerapi sample" >> /etc/crontabs/root

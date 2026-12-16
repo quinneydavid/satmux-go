@@ -11,8 +11,13 @@ def load(api, binary):
     m.__dict__.update(api.__dict__)
 
     def state_of(fs):
-        return {"u": fs.u, "files": fs.files, "cmds": [[k, rc, out] for k, (rc, out) in fs.cmds.items()], "now": fs.t,
-                "ran": fs.ran, "spawned": fs.spawned, "lists": [list(x) for x in getattr(fs, "lists", [])]}
+        return {"u": fs.u, "files": fs.files, "modes": getattr(fs, "modes", {}),
+                "cmds": [[k, rc, out] for k, (rc, out) in fs.cmds.items()],
+                "seq": [[k, [[rc, out] for rc, out in q]] for k, q in getattr(fs, "seq", {}).items()],
+                "now": fs.t, "ran": fs.ran, "ran_inputs": list(getattr(fs, "ran_inputs", [])),
+                "spawned": fs.spawned, "lists": [list(x) for x in getattr(fs, "lists", [])],
+                "slept": list(getattr(fs, "slept", [])), "locks": list(getattr(fs, "locks", [])),
+                "at": [[t, dict(files)] for t, files in getattr(fs, "at", [])]}
 
     def call(fs, name, *args, **kwargs):
         doc = {"state": state_of(fs) if fs else {}, "call": name, "args": list(args), "kwargs": kwargs}
@@ -24,9 +29,18 @@ def load(api, binary):
             fs.u.update(st["u"])
             fs.files.clear()
             fs.files.update(st["files"])
+            fs.modes.clear()
+            fs.modes.update(st.get("modes", {}))
+            fs.seq.clear()
+            fs.seq.update({k: [(rc, o) for rc, o in q] for k, q in st.get("seq", [])})
             fs.ran[:] = st["ran"]
+            fs.ran_inputs[:] = st.get("ran_inputs", [])
             fs.spawned[:] = st["spawned"]
             fs.lists = [tuple(x) for x in st["lists"]]
+            fs.t = st["now"]
+            fs.slept[:] = st["slept"]
+            fs.locks[:] = st["locks"]
+            fs.at[:] = [(t, dict(files)) for t, files in st["at"]]
         e = out["error"]
         if e and e["kind"] == "api":
             raise api.ApiError(e["msg"], e["status"])

@@ -24,6 +24,12 @@
 #                                     web page (Apple's and Android's checks too) shows the form;
 #                                     hijack: DNS answers point at the page; redirect: HTTPS gets a
 #                                     self-signed certificate. "Messaging" reaches a few chat services
+#   sudo scripts/lab/plane-wifi.sh portal krisflyer [--minutes N] [--dns open|hijack]
+#                                     [--mode form|seat|spa] [--switch] [--garden a.com,b.com]
+#                                     # HTTPS portal with KrisFlyer number + password (form),
+#                                     seat + last name (seat), or JS fetch JSON SPA (spa), session
+#                                     cookie, rotating CSRF token, optional second "switch device"
+#                                     step (--switch); sessions expire after N minutes (default 3)
 #   sudo scripts/lab/plane-wifi.sh portal status | kick <mac|all>  # sessions and time left | end them
 #   sudo scripts/lab/plane-wifi.sh scenario walled                 # airline page, 3-minute sessions: sign in,
 #                                     run out, sign in again; three rounds
@@ -487,6 +493,395 @@ servers[0].serve_forever()
 PY
 }
 
+# HTTPS airline-portal variants (portal krisflyer): HTTP redirects to HTTPS, form (member+password),
+# seat (seat+last name), or spa (page JS posts JSON via fetch), with session cookie, rotating CSRF
+# token, optional second "switch device" step, and MAC session expiring after N minutes.
+krisflyer_py() {
+  cat <<'PY'
+import html, http.server, json, os, re, secrets, socket, socketserver, ssl, struct, subprocess, threading, time, urllib.parse
+
+IP = os.environ["PORTAL_IP"]
+HOST = os.environ.get("PORTAL_HOST") or "portal.example.com"
+HTTP_PORT = int(os.environ["PORTAL_PORT"])
+TLS_PORT = int(os.environ["PORTAL_TLS_PORT"])
+DNS_PORT = int(os.environ["PORTAL_DNS_PORT"])
+MINUTES = int(os.environ.get("PORTAL_MINUTES") or 3)
+MODE = os.environ.get("PORTAL_MODE") or "form"
+if MODE == "json":
+    MODE = "spa"
+SWITCH_STEP = os.environ.get("PORTAL_SWITCH") == "1"
+GARDEN = [d.strip(".").lower() for d in os.environ.get("PORTAL_GARDEN", "").split(",") if d.strip(".")]
+HIJACK = os.environ.get("PORTAL_HIJACK") == "1"
+UPSTREAM = os.environ.get("PORTAL_UPSTREAM") or IP
+LOG = os.environ.get("PORTAL_LOG", "/run/plane-wifi-signin.log")
+MEMBER_RE = re.compile(r"^[A-Za-z0-9]{6,16}$")
+SEAT_RE = re.compile(r"^([1-9][0-9]?)([A-HJK])$")
+NAME_RE = re.compile(r"^[A-Za-z][A-Za-z' -]{0,39}$")
+TOKENS = {}
+SWITCH_TOKENS = {}
+LOCK = threading.Lock()
+
+
+def log(line):
+    with open(LOG, "a") as f:
+        f.write("%d %s\n" % (time.time(), line))
+
+
+def mac_of(ip):
+    out = subprocess.run(["ip", "neigh", "show", ip], capture_output=True, text=True).stdout
+    m = re.search(r"lladdr ([0-9a-f:]{17})", out)
+    return m.group(1) if m else None
+
+
+STYLE = """<style>
+body{margin:0;font-family:-apple-system,system-ui,sans-serif;background:#f2f2f7;color:#1c1c1e}
+.card{max-width:340px;margin:10vh auto;background:#fff;border-radius:14px;padding:28px 24px;box-shadow:0 1px 3px #0002}
+h1{font-size:22px;margin:0 0 20px;text-align:center}label{display:block;font-size:13px;color:#6e6e73;margin:14px 0 6px}
+input[type=text],input[type=password]{width:100%;box-sizing:border-box;font-size:17px;padding:10px 12px;border:1px solid #d1d1d6;border-radius:10px}
+button{width:100%;margin-top:22px;font-size:17px;padding:12px;border:0;border-radius:10px;background:#0a66d6;color:#fff;cursor:pointer}
+.err{color:#c62a23;font-size:15px;margin-top:14px;text-align:center}.d{color:#6e6e73;text-align:center}
+</style>"""
+
+
+def issue_token():
+    sid = secrets.token_hex(12)
+    csrf = secrets.token_hex(16)
+    with LOCK:
+        TOKENS[sid] = (csrf, time.time() + 300)
+        if len(TOKENS) > 256:
+            now = time.time()
+            for k in [k for k, (_, exp) in TOKENS.items() if exp < now]:
+                TOKENS.pop(k, None)
+    return sid, csrf
+
+
+def issue_switch(sid, label):
+    tok = secrets.token_hex(16)
+    with LOCK:
+        SWITCH_TOKENS[sid] = (tok, label, time.time() + 300)
+    return tok
+
+
+def form_page(csrf, err="", v1="", v2=""):
+    if MODE == "seat":
+        fields = (
+            '<label for="seat">Seat Number</label>'
+            '<input id="seat" type="text" name="seat" value="%s" placeholder="14A" autocapitalize="characters">'
+            '<label for="last_name">Last Name</label>'
+            '<input id="last_name" type="text" name="last_name" value="%s" placeholder="Tan">'
+            % (html.escape(v1), html.escape(v2))
+        )
+    else:
+        fields = (
+            '<label for="member">KrisFlyer Number</label>'
+            '<input id="member" type="text" name="member" value="%s" placeholder="8001234567">'
+            '<label for="password">Password</label>'
+            '<input id="password" type="password" name="password">'
+            % html.escape(v1)
+        )
+    return ("""<!doctype html><head><meta name=viewport content="width=device-width"><title>KrisWorld Wi-Fi</title>%s</head>
+<body><div class=card><h1>KrisWorld Wi-Fi</h1><form method="post" action="/auth">
+<input type="hidden" name="csrf_token" value="%s">%s%s<button type="submit">Sign In</button></form></div></body>""" % (
+        STYLE, html.escape(csrf), fields,
+        '<div class="err">%s</div>' % html.escape(err) if err else "",
+    )).encode()
+
+
+def switch_page(switch_token, err=""):
+    return ("""<!doctype html><head><meta name=viewport content="width=device-width"><title>KrisWorld Wi-Fi</title>%s</head>
+<body><div class=card><h1>Switch Device</h1><p class=d>Another device is signed in with this pass.</p>
+<form method="post" action="/switch"><input type="hidden" name="switch_token" value="%s">
+<input type="hidden" name="confirm" value="yes">%s<button type="submit">Switch Device</button></form></div></body>""" % (
+        STYLE, html.escape(switch_token),
+        '<div class="err">%s</div>' % html.escape(err) if err else "",
+    )).encode()
+
+
+def spa_page(csrf):
+    return ("""<!doctype html><head><meta name=viewport content="width=device-width">
+<meta name="csrf-token" content="%s"><title>KrisWorld Wi-Fi</title>%s</head>
+<body><div class=card id=view><h1>KrisWorld Wi-Fi</h1>
+<form id=f><label for=seat>Seat Number</label><input id=seat name=seat type=text placeholder="14A">
+<label for=last_name>Last Name</label><input id=last_name name=last_name type=text placeholder="Tan">
+<div class=err id=err></div><button type=submit>Sign In</button></form></div>
+<script>
+var tok=document.querySelector('meta[name="csrf-token"]').content;
+document.getElementById('f').addEventListener('submit',function(e){
+  e.preventDefault();
+  fetch('/api/auth',{method:'POST',headers:{'Content-Type':'application/json','X-CSRF-Token':tok},
+    body:JSON.stringify({seat:document.getElementById('seat').value,last_name:document.getElementById('last_name').value,csrf_token:tok})
+  }).then(function(r){return r.json();}).then(function(d){
+    if(d.ok){document.getElementById('view').innerHTML='<h1>Connected</h1><p class=d>KrisWorld Wi-Fi</p>';}
+    else if(d.switch_required){
+      document.getElementById('view').innerHTML='<h1>Switch Device</h1><p class=d>Another device is signed in.</p><button id=sw>Switch Device</button>';
+      document.getElementById('sw').onclick=function(){
+        fetch('/api/switch',{method:'POST',headers:{'Content-Type':'application/json','X-CSRF-Token':tok},
+          body:JSON.stringify({confirm:true,switch_token:d.switch_token})
+        }).then(function(r){return r.json();}).then(function(d2){
+          if(d2.ok)document.getElementById('view').innerHTML='<h1>Connected</h1><p class=d>KrisWorld Wi-Fi</p>';
+        });
+      };
+    }else{document.getElementById('err').textContent=d.error||'Sign-in failed.';}
+  });
+});
+</script></body>""" % (html.escape(csrf), STYLE)).encode()
+
+
+def done_page(left):
+    when = "Until landing" if not left else "%d min left" % max(1, left // 60)
+    return ("""<!doctype html><head><meta name=viewport content="width=device-width"><title>KrisWorld Wi-Fi</title>%s</head>
+<body><div class=card><h1>Connected</h1><p class=d>KrisWorld Wi-Fi</p><p class=d>%s</p></div></body>""" % (STYLE, when)).encode()
+
+
+def get_cookie(hdr, name):
+    for part in (hdr or "").split(";"):
+        k, _, v = part.strip().partition("=")
+        if k == name:
+            return v
+    return ""
+
+
+def grant_access(client_ip, mac, label):
+    secs = MINUTES * 60 if MINUTES else 0
+    subprocess.run(["ipset", "-exist", "add", "plane_ok", mac, "timeout", str(secs)], check=True)
+    try:
+        subprocess.run(["conntrack", "-D", "-s", client_ip], capture_output=True, timeout=5)
+    except (OSError, subprocess.SubprocessError):
+        pass
+    log("signin %s %s %s seconds=%d" % (mac, client_ip, label, secs))
+    return secs
+
+
+class HttpRedirect(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *a):
+        pass
+
+    def do_GET(self):
+        self.send_response(302)
+        self.send_header("Location", "https://%s:%d/login" % (HOST, TLS_PORT))
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
+    do_POST = do_GET
+
+
+class HttpsPortal(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *a):
+        pass
+
+    def reply(self, code, body=b"", cookie=None, loc=None, ctype="text/html; charset=utf-8"):
+        self.send_response(code)
+        if loc:
+            self.send_header("Location", loc)
+        if cookie:
+            self.send_header("Set-Cookie", "kw_sid=%s; Path=/; HttpOnly" % cookie)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def reply_json(self, code, doc, cookie=None):
+        self.reply(code, json.dumps(doc).encode(), cookie=cookie, ctype="application/json")
+
+    def do_GET(self):
+        if self.path not in ("/", "/login"):
+            return self.reply(302, loc="https://%s:%d/login" % (HOST, TLS_PORT))
+        sid, csrf = issue_token()
+        page = spa_page(csrf) if MODE == "spa" else form_page(csrf)
+        self.reply(200, page, cookie=sid)
+
+    def do_POST(self):
+        n = int(self.headers.get("Content-Length") or 0)
+        raw = self.rfile.read(min(n, 8192)).decode(errors="replace")
+        ct = (self.headers.get("Content-Type") or "").lower()
+        is_json = "json" in ct or self.path.startswith("/api/")
+        if "json" in ct:
+            try:
+                f = {k: str(v).strip() if k != "password" else str(v) for k, v in json.loads(raw or "{}").items()}
+            except ValueError:
+                f = {}
+        else:
+            f = {k: (v[0] if k == "password" else v[0].strip()) for k, v in urllib.parse.parse_qs(raw).items()}
+        sid = get_cookie(self.headers.get("Cookie"), "kw_sid")
+
+        # Step 2: Switch Device confirmation
+        if self.path in ("/switch", "/api/switch"):
+            stoken = f.get("switch_token", "")
+            with LOCK:
+                expected, label, exp = SWITCH_TOKENS.pop(sid, (None, "", 0))
+            if not expected or time.time() > exp or not secrets.compare_digest(stoken, expected):
+                if is_json:
+                    return self.reply_json(403, {"ok": False, "error": "Switch session expired."})
+                nsid, ncsrf = issue_token()
+                return self.reply(403, form_page(ncsrf, "Session expired. Try again."), cookie=nsid)
+            mac = mac_of(self.client_address[0])
+            if not mac:
+                if is_json:
+                    return self.reply_json(400, {"ok": False, "error": "Can't find your device."})
+                return self.reply(200, switch_page(issue_switch(sid, label), "Can't find your device."))
+            secs = grant_access(self.client_address[0], mac, label)
+            if is_json:
+                return self.reply_json(200, {"ok": True, "seconds": secs})
+            return self.reply(200, done_page(secs))
+
+        # Step 1: Primary credentials (KrisFlyer or Seat + Last Name)
+        csrf = f.get("csrf_token") or self.headers.get("X-CSRF-Token") or ""
+        with LOCK:
+            expected, exp = TOKENS.pop(sid, (None, 0))
+        if not expected or time.time() > exp or not secrets.compare_digest(csrf, expected):
+            nsid, ncsrf = issue_token()
+            if is_json:
+                return self.reply_json(403, {"ok": False, "error": "Session expired.", "csrf_token": ncsrf}, cookie=nsid)
+            return self.reply(403, form_page(ncsrf, "Session expired. Try again.", f.get("member", "")), cookie=nsid)
+
+        if MODE in ("seat", "spa"):
+            seat, last = f.get("seat", "").upper(), f.get("last_name", "")
+            err = ("Enter your seat, like 14A." if not SEAT_RE.match(seat) else
+                   "Enter your last name." if not NAME_RE.match(last) else "")
+            label = "seat=%s" % seat
+            v1, v2 = seat, last
+        else:
+            member, pw = f.get("member", ""), f.get("password", "")
+            err = ("Enter your KrisFlyer number." if not MEMBER_RE.match(member) else
+                   "Enter your password." if len(pw) < 4 else "")
+            label = "member=****%s" % member[-4:]
+            v1, v2 = member, ""
+
+        mac = None if err else mac_of(self.client_address[0])
+        if not err and not mac:
+            err = "Can't find your device. Try again."
+        if err:
+            nsid, ncsrf = issue_token()
+            if is_json:
+                return self.reply_json(400, {"ok": False, "error": err, "csrf_token": ncsrf}, cookie=nsid)
+            return self.reply(200, form_page(ncsrf, err, v1, v2), cookie=nsid)
+
+        if SWITCH_STEP:
+            stoken = issue_switch(sid, label)
+            if is_json:
+                return self.reply_json(200, {"ok": False, "switch_required": True, "switch_token": stoken})
+            return self.reply(200, switch_page(stoken))
+
+        secs = grant_access(self.client_address[0], mac, label)
+        if is_json:
+            return self.reply_json(200, {"ok": True, "seconds": secs})
+        self.reply(200, done_page(secs))
+
+
+def under(name, domains):
+    name = name.lower().strip(".")
+    return any(name == g or name.endswith("." + g) for g in domains)
+
+
+def skip_name(pkt, i):
+    while True:
+        n = pkt[i]
+        if n == 0:
+            return i + 1
+        if n & 0xC0 == 0xC0:
+            return i + 2
+        i += n + 1
+
+
+def addresses(reply):
+    out = []
+    try:
+        an = struct.unpack("!H", reply[6:8])[0]
+        i = skip_name(reply, 12) + 4
+        for _ in range(an):
+            i = skip_name(reply, i)
+            rtype, _, _, rdlen = struct.unpack("!HHIH", reply[i:i + 10])
+            i += 10
+            if rtype == 1 and rdlen == 4:
+                out.append(socket.inet_ntoa(reply[i:i + 4]))
+            i += rdlen
+    except (IndexError, struct.error):
+        pass
+    return out
+
+
+def forward(pkt, name):
+    u = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    u.settimeout(3)
+    try:
+        u.sendto(pkt, (UPSTREAM, 53))
+        reply = u.recv(4096)
+    except OSError:
+        return None
+    finally:
+        u.close()
+    if under(name, GARDEN):
+        for a in addresses(reply):
+            subprocess.run(["ipset", "-exist", "add", "plane_garden", a], capture_output=True)
+    return reply
+
+
+def qname(pkt):
+    i, labels = 12, []
+    while pkt[i]:
+        labels.append(pkt[i + 1:i + 1 + pkt[i]].decode(errors="replace"))
+        i += pkt[i] + 1
+    qtype = struct.unpack("!H", pkt[i + 1:i + 3])[0]
+    return ".".join(labels), qtype, i + 5
+
+
+def answer(pkt, hijack):
+    try:
+        name, qtype, end = qname(pkt)
+    except (IndexError, struct.error):
+        return None
+    # Always resolve the portal's own hostname to this server so clients reach it over TLS
+    if name.lower().strip(".") != HOST.lower() and (not hijack or under(name, GARDEN)):
+        return forward(pkt, name)
+    head = pkt[:2] + b"\x81\x80" + pkt[4:6] + (b"\x00\x01" if qtype == 1 else b"\x00\x00") + b"\x00\x00\x00\x00"
+    body = pkt[12:end]
+    if qtype == 1:
+        body += b"\xc0\x0c\x00\x01\x00\x01\x00\x00\x00\x0a\x00\x04" + socket.inet_aton(IP)
+    return head + body
+
+
+class Dns(socketserver.BaseRequestHandler):
+    def handle(self):
+        data, sock = self.request
+        a = answer(data, HIJACK)
+        if a:
+            sock.sendto(a, self.client_address)
+
+
+class DnsTcp(socketserver.StreamRequestHandler):
+    def handle(self):
+        head = self.rfile.read(2)
+        if len(head) < 2:
+            return
+        a = answer(self.rfile.read(struct.unpack("!H", head)[0]), HIJACK)
+        if a:
+            self.wfile.write(struct.pack("!H", len(a)) + a)
+
+
+class TU(socketserver.ThreadingMixIn, socketserver.UDPServer):
+    allow_reuse_address = True
+
+
+class TT(socketserver.ThreadingMixIn, socketserver.TCPServer):
+    allow_reuse_address = True
+    daemon_threads = True
+
+
+http_srv = http.server.ThreadingHTTPServer((IP, HTTP_PORT), HttpRedirect)
+tls_srv = http.server.ThreadingHTTPServer((IP, TLS_PORT), HttpsPortal)
+ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+ctx.load_cert_chain(os.environ["PORTAL_CERT"], os.environ["PORTAL_KEY"])
+tls_srv.socket = ctx.wrap_socket(tls_srv.socket, server_side=True, do_handshake_on_connect=False)
+servers = [http_srv, tls_srv, TU((IP, DNS_PORT), Dns), TT((IP, DNS_PORT), DnsTcp)]
+for s in servers[1:]:
+    threading.Thread(target=s.serve_forever, daemon=True).start()
+log("krisflyer portal up on http://%s:%d -> https://%s:%d/login (mode=%s, switch=%s, minutes=%d)" % (
+    IP, HTTP_PORT, HOST, TLS_PORT, MODE, int(SWITCH_STEP), MINUTES))
+servers[0].serve_forever()
+PY
+}
+
 PORTAL_ENV=/run/plane-wifi-portal.env
 PORTAL_DIR=/run/plane-wifi-portal
 SIGNIN_LOG=/run/plane-wifi-signin.log
@@ -589,6 +984,61 @@ portal_airline_on() {
   echo "airline login page on: seat and name first; sessions $len, HTTPS $https, DNS $dns"
 }
 
+portal_krisflyer_on() {
+  local minutes=3 dns=open mode=form switch_step=0 garden="$GARDEN_DEFAULT" host=portal.example.com d a
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --minutes) minutes="${2:-}"; shift ;; --dns) dns="${2:-}"; shift ;;
+      --mode) mode="${2:-}"; shift ;; --switch) switch_step=1 ;;
+      --garden) garden="$garden,${2:-}"; shift ;;
+      *) die "unknown option $1" ;;
+    esac
+    shift
+  done
+  case "$minutes" in ""|*[!0-9]*) die "--minutes: a number" ;; esac
+  case "$dns" in open|hijack) ;; *) die "--dns: open or hijack" ;; esac
+  case "$mode" in form|seat|spa|json) ;; *) die "--mode: form, seat, or spa" ;; esac
+  [ -z "$(portal_mode)" ] || die "a login page is already on: portal off first"
+  command -v openssl >/dev/null || die "openssl needed for portal krisflyer"
+  ipset -exist create plane_ok hash:mac timeout 0
+  ipset -exist create plane_garden hash:ip
+  for d in ${garden//,/ }; do for a in $(resolve4 "$d"); do ipset -exist add plane_garden "$a"; done; done
+  iptables -w -N PLANE_PORTAL 2>/dev/null || iptables -w -F PLANE_PORTAL
+  iptables -w -A PLANE_PORTAL -p udp --dport 53 -j RETURN
+  iptables -w -A PLANE_PORTAL -p tcp --dport 53 -j RETURN
+  iptables -w -A PLANE_PORTAL -m set --match-set plane_ok src -j RETURN
+  iptables -w -A PLANE_PORTAL -p tcp --dport 443 -m set --match-set plane_garden dst -j RETURN
+  iptables -w -A PLANE_PORTAL -p tcp -j REJECT --reject-with tcp-reset
+  iptables -w -A PLANE_PORTAL -j REJECT
+  iptables -w -I PLANE 1 -j PLANE_PORTAL
+  mkdir -p "$PORTAL_DIR"
+  openssl req -x509 -newkey rsa:2048 -nodes -days 3 -subj "/CN=$host" \
+    -keyout "$PORTAL_DIR/key.pem" -out "$PORTAL_DIR/cert.pem" >/dev/null 2>&1 || die "openssl failed"
+  iptables -w -t nat -N PLANE_PORTAL_NAT 2>/dev/null || iptables -w -t nat -F PLANE_PORTAL_NAT
+  iptables -w -t nat -A PLANE_PORTAL_NAT -m set --match-set plane_ok src -j RETURN
+  iptables -w -t nat -A PLANE_PORTAL_NAT -p tcp --dport 80 -j DNAT --to-destination "$LAPTOP_IP:$PORTAL_PORT"
+  local p
+  for p in udp tcp; do
+    iptables -w -t nat -A PLANE_PORTAL_NAT -p "$p" --dport 53 -j DNAT --to-destination "$LAPTOP_IP:$PORTAL_DNS_PORT"
+  done
+  iptables -w -t nat -I PREROUTING 1 -i "$PLANE" -j PLANE_PORTAL_NAT
+  : > "$SIGNIN_LOG"
+  local hijack=0
+  [ "$dns" = hijack ] && hijack=1
+  PORTAL_IP="$LAPTOP_IP" PORTAL_HOST="$host" PORTAL_PORT="$PORTAL_PORT" PORTAL_TLS_PORT="$PORTAL_TLS_PORT" \
+    PORTAL_DNS_PORT="$PORTAL_DNS_PORT" PORTAL_HIJACK="$hijack" PORTAL_MINUTES="$minutes" \
+    PORTAL_MODE="$mode" PORTAL_SWITCH="$switch_step" PORTAL_GARDEN="$garden" \
+    PORTAL_LOG="$SIGNIN_LOG" PORTAL_CERT="$PORTAL_DIR/cert.pem" PORTAL_KEY="$PORTAL_DIR/key.pem" \
+    nohup python3 -c "$(krisflyer_py)" >/run/plane-wifi-portal.log 2>&1 &
+  echo $! > /run/plane-wifi-portal.pid
+  printf 'MODE=krisflyer\nMINUTES=%s\nHTTPS=tls\nDNS=%s\nFORM=%s\nSWITCH=%s\n' "$minutes" "$dns" "$mode" "$switch_step" > "$PORTAL_ENV"
+  wait_listen "$PORTAL_PORT" || die "the login page did not start (see /run/plane-wifi-portal.log)"
+  wait_listen "$PORTAL_TLS_PORT" || die "the HTTPS login page did not start (see /run/plane-wifi-portal.log)"
+  local len="until landing"
+  [ "$minutes" = 0 ] || len="$minutes min"
+  echo "krisflyer login page on: https://$host:$PORTAL_TLS_PORT/login ($mode${switch_step:+, switch=$switch_step}); sessions $len, DNS $dns"
+}
+
 portal_off() {
   [ -f /run/plane-wifi-portal.pid ] && kill "$(cat /run/plane-wifi-portal.pid)" 2>/dev/null || true
   rm -f /run/plane-wifi-portal.pid "$PORTAL_ENV"
@@ -617,7 +1067,7 @@ portal_status() {
   mode="$(portal_mode)"
   [ -n "$mode" ] || { echo "login page off"; return 0; }
   echo "login page: $mode"
-  if [ "$mode" = airline ]; then
+  if [ "$mode" = airline ] || [ "$mode" = krisflyer ]; then
     local m len
     m=$(sed -n 's/^MINUTES=//p' "$PORTAL_ENV"); len="$m min"
     [ "$m" = 0 ] && len="until landing"
@@ -634,7 +1084,8 @@ portal_status() {
 }
 
 portal_kick() {
-  [ "$(portal_mode)" = airline ] || die "kick works with: portal airline"
+  local mode; mode="$(portal_mode)"
+  [ "$mode" = airline ] || [ "$mode" = krisflyer ] || die "kick works with: portal airline | krisflyer"
   if [ "$1" = all ]; then
     ipset flush plane_ok; ipset flush plane_msg; echo "everyone signed out"
   else
@@ -648,10 +1099,11 @@ cmd_portal() {
   case "${1:-on}" in
     on) portal_simple_on ;;
     airline) shift; portal_airline_on "$@" ;;
+    krisflyer) shift; portal_krisflyer_on "$@" ;;
     off) portal_off ;;
     status) portal_status ;;
     kick) portal_kick "${2:?portal kick <mac|all>}" ;;
-    *) die "portal on|airline|off|status|kick" ;;
+    *) die "portal on|airline|krisflyer|off|status|kick" ;;
   esac
 }
 

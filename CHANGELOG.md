@@ -1,5 +1,99 @@
 # Changelog
 
+## 0.9.4 (2026-12-16)
+
+- **Router: discreet Wi-Fi options.** All three are optional (defaults unchanged), implemented across
+  both Python (`routerapi.py`) and Rust (`satmux-routerapi`) APIs, the router page, `demo.js`, and
+  `/etc/init.d/satmux`:
+  - **Phone-hotspot name presets** (`GET name_presets`, `state.name_presets`): each network's edit
+    screen keeps free text and offers **Pixel 9**, **Galaxy S24**, **AndroidAP_&lt;4 digits&gt;**
+    (deterministic per router), and **&lt;First Name&gt;’s iPhone** when a first name is typed.
+    Picking one fills the Name field and applies on Save; on the second network, saving a preset
+    turns off follows-exit just like any custom name.
+  - **Hide Network Name** (`POST network {"net", "hidden"}`, `wireless.satmux_<net>_<radio>.hidden`):
+    per-network switch on both the main and second network screens without disturbing follows-exit
+    naming.
+  - **Wi-Fi Range** (`satmux.main.wifi_range`: `normal` | `short`, **Settings › Wi-Fi Range**):
+    **Short** lowers AP transmit power (target 4 dBm, clamped to the radio's hardware limits via
+    `ubus call iwinfo txpowerlist`, never 0) and runs the router's own networks on 5 GHz only
+    (2.4 GHz AP interfaces off). With the uplink on 5 GHz, they run on 2.4 GHz instead, so the
+    uplink's radio keeps full power.
+    **Normal** restores prior AP placement and transmit power; `/etc/init.d/satmux` syncs the
+    persisted setting on start via `routerapi wifi-range`.
+- **Router: knows plane Wi-Fi networks.**
+  - Ships `/usr/share/satmux/plane-wifi.json` (89 SSID/wildcard entries across all 31 major airlines
+    plus zero-portal and Starlink carriers, including `"intranet-only"` cabin portals such as
+    `ScootHub`, `Garuda Entertainment`, `Jetstar Entertainment+` and `FREE airasia wifi`).
+  - Auto-join (`satmux.main.join_plane`, on by default, **Settings › Join Plane Wi-Fi Automatically**):
+    when Wi-Fi uplinks are down, scans and joins the strongest open known plane `"internet"` SSID
+    (built-in Wi-Fi first, USB Wi-Fi second) with a pinned MAC, never auto-joining `"intranet-only"`
+    networks and always letting existing user choices and `join_known` networks win.
+  - Airline labels and intranet-only handling: Home and uplink screens display `<Airline> · <SSID>`
+    (e.g. `Singapore Airlines · KrisWorld`); `"intranet-only"` uplinks show **No Internet on This
+    Plane** and skip captive-portal check and replay loops.
+  - Plane mode on known plane networks (`routerapi`, Python and Rust): pins the uplink MAC, sends a
+    light HTTP keepalive every few minutes while online (4 min default; 3 min for Telekom FlyNet /
+    Turkish recipes), backs off exponentially on probe timeouts without a portal redirect (satellite
+    gap — no sign-in replay and no Can't Connect until probes answer again), and feeds the airline's
+    recipe and portal hint host from `plane-wifi.json` into Remember Sign-In replay.
+- **Router: Remember Sign-In for airline Wi-Fi.**
+  - Stable uplink MACs: `routerapi` (Python and Rust) pins a deterministic locally-administered MAC
+    on `satmux_sta` (`wifi`) and `satmux_sta2` (`wifi2`) across reconnects, band changes and
+    reboots; `usb-wifi.sh` and `90-satmux` disable MAC randomization (`repeater.@main[0].random_mac=0`
+    and `macaddr='random'`).
+  - Recording reverse proxy (`POST portal_start`, `http://portal.satmux.router/satmux/portal/<uplink>/<cap>/…`):
+    tapping **Sign In** opens the airline's own HTTP or HTTPS page in the same tab (captive-sheet
+    compatible) on its own origin (`portal.satmux.router`, separate from `satmux.router` so the
+    host-only router session cookie and CSRF token are never exposed to portal JS) under a thin
+    **Remember Sign-In** bar (switch on by default, **Done**, talking to `_bar/remember` and
+    `_bar/done` under the per-sign-in capability, with **Done** navigating back to
+    `http://satmux.router/satmux/`). The router fetches over `--interface` with its own cookie jar,
+    strips CSP/HSTS/X-Frame-Options and upstream cookies, rewrites links/forms/`Location` headers
+    and wraps `fetch`, `XMLHttpRequest.open`, `form.action` and `location` assignments to the portal
+    host(s) (home-LAN clients only, only while that uplink is in sign-in with an unguessable
+    capability expiring with the sign-in or after 15 min idle, same registrable domain and redirect
+    hosts, no private or router/portal destinations). Whatever the airline asks (seat number, last
+    name, loyalty login, voucher, terms, switch-device step) is recorded in order and saved only
+    once the captive check passes (**Signed in · Remembered** on Home). **Open in Browser** remains
+    as the fallback.
+  - Payment pages (card-like fields such as `cc-number`, `cvc`, `exp`, or payment provider hosts)
+    still work through the proxy and are never saved or replayed.
+  - Automatic replay in `watch()` (Python and Rust): detects a captive portal on an uplink with a
+    saved sign-in, re-fetches live hidden/CSRF tokens and replays over `--interface` with a fresh
+    `/tmp` cookie jar, logging `satmux: signed in to <ssid>` on success; after 2 failed tries
+    (e.g. a new seat on the next flight), falls back to the captive pop-up so signing in again
+    replaces the saved recording.
+  - Storage and management: recipes saved in `/etc/satmux/signin/<hash>.json` (mode `0600`, root
+    only); secrets are never returned by the API or shown on the page. **Settings › Sign-Ins**
+    lists remembered networks with **Forget** (`POST forget_signin`), and **Erase Router** removes
+    them all. Redacted traces (URLs, field names and status codes, never secret or card values) are
+    written to `/tmp/satmux-signin-trace.json` and downloadable from Diagnostics (`GET signin-trace.json`).
+  - Lab: `scripts/lab/plane-wifi.sh portal krisflyer` adds HTTPS portal variants (`--mode form|seat|spa`
+    with JS `fetch` JSON, optional `--switch` second step, session cookie, rotating CSRF token and
+    expiring sessions).
+- **Router: page opens by itself when there's no internet.** When no uplink is up or an uplink
+  needs sign-in (`wifi` or `wifi2`), `portal.sh` (`inet satmux_portal`, driven by `routerapi` on
+  each watch tick, uplink `ifup`/`ifdown` hotplug, and `join`/`login` actions) redirects LAN HTTP
+  (both LAN networks, excluding private addresses and login mark `0x5a01`) to port 8089 (`302` to
+  `http://satmux.router/satmux/`), and adds temporary `/tmp/dnsmasq.d/satmux-portal.conf` entries
+  for Apple, Android, Windows and Firefox captive checks while offline. Turns off as soon as the
+  router is online, on Use Without Satmux, in Can't Connect (`guard.sh`), or during Sign In. The
+  page opens directly on the Wi-Fi screen when offline and navigates in the same captive sheet on
+  Sign In.
+- Router: while Can't Connect is active, the per-minute check keeps polling every 5 s for ~50 s
+  (with a lock file to prevent overlapping runs) so recovery clears within seconds instead of
+  waiting for the next minute, and logs `satmux: can't connect cleared`.
+- **Router: dual Wi-Fi.** Captive-portal login (`login.sh`, `routerapi` Python and Rust) now tracks
+  and runs per uplink (`wifi` and `wifi2`) so two Wi-Fi uplinks can each sign in to their own
+  portal. Home shows both Wi-Fi uplinks and which uplink needs signing in. `90-satmux` adds `wwan2`
+  to the `wan` firewall zone and `usb-wifi.sh` sets `fils=0` and the built-in radio's country on
+  the USB radio.
+- **Router: optional USB Wi-Fi driver.** Settings › USB Wi-Fi Driver (`usb-wifi-driver.sh`,
+  `usb_driver` state, `install_usb_driver` and `remove_usb_driver` in both Python and Rust APIs)
+  installs or removes the self-consistent 11-package MT7610U driver stack on GL-MG1300 running GL
+  firmware 4.10.x (adapter unplugged during install, reboots automatically). When an `0e8d` adapter
+  is plugged in without a driver, USB Wi-Fi links straight to the driver screen.
+
 ## 0.9.3 (2026-12-15)
 
 - **API Keys.** A new section on the control page: create keys with a name, what they can change

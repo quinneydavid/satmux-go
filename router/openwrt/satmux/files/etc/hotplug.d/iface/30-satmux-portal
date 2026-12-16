@@ -1,0 +1,15 @@
+#!/bin/sh
+# Uplink came up or went down: update the captive-portal redirect right away
+# instead of waiting for the next per-minute watch.
+case "${ACTION:-}" in
+	ifup|ifdown) ;;
+	*) exit 0 ;;
+esac
+matched=0
+for u in $(uci -q get satmux.main.uplink); do
+	[ "$u" = "${INTERFACE:-}" ] && matched=1 && break
+done
+[ "$matched" = 1 ] || exit 0
+rm -f "${SATMUX_UPLINK_CACHE:-/tmp/satmux-uplinks.json}" 2>/dev/null || true
+("${SATMUX_ROUTERAPI_BIN:-/usr/libexec/satmux/routerapi}" portal >/dev/null 2>&1 &)
+exit 0

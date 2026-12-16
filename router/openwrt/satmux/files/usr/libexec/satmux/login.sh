@@ -7,7 +7,7 @@
 #                                             (a VPN on the router, e.g. proto wireguard) is routed by device
 #   login.sh --dev <dev> --gw <ip> [minutes]   the same with the device and gateway given (lab, tests)
 #   login.sh --stop                            end it now
-#   login.sh --status                          "<dev> <seconds left>" or nothing
+#   login.sh --status                          "<dev> <seconds left> [uci-interface]" or nothing
 # Minutes 0: no end, until --stop (Use Without Satmux, guard.sh, with its own SATMUX_LOGIN_STATE).
 set -eu
 STATE=${SATMUX_LOGIN_STATE:-/tmp/satmux-login}
@@ -27,18 +27,20 @@ case "${1:-}" in
 	--stop) stop; exit 0 ;;
 	--status)
 		[ -f "$STATE" ] || exit 0
-		read -r dev until < "$STATE"
-		[ "$until" = 0 ] && { echo "$dev 0"; exit 0; }
+		iface=""
+		read -r dev until iface < "$STATE"
+		[ "$until" = 0 ] && { echo "$dev 0${iface:+ $iface}"; exit 0; }
 		left=$((until - $(date +%s)))
-		if [ "$left" -gt 0 ]; then echo "$dev $left"; else stop; fi
+		if [ "$left" -gt 0 ]; then echo "$dev $left${iface:+ $iface}"; else stop; fi
 		exit 0 ;;
-	--dev) dev="$2"; gw="$4"; minutes="${5:-5}" ;;
+	--dev) iface=""; dev="$2"; gw="$4"; minutes="${5:-5}" ;;
 	"") echo "usage: login.sh <interface> [minutes] | --stop | --status" >&2; exit 2 ;;
 	*)
-		# shellcheck disable=SC1091  # OpenWrt library, present on the router
 		# OpenWrt's network.sh reads globals it never sets (__NETWORK_CACHE): not under set -u
 		set +u
+		# shellcheck disable=SC1091  # OpenWrt library, present on the router
 		. /lib/functions/network.sh
+		iface="$1"
 		network_get_device dev "$1" || { echo "no device for $1" >&2; exit 1; }
 		network_get_gateway gw "$1" || gw=""
 		[ -n "$gw" ] || [ "$(uci -q get "network.$1.proto")" = wireguard ] || { echo "no gateway for $1 (not connected?)" >&2; exit 1; }
@@ -68,12 +70,12 @@ NFT
 ip route replace default ${gw:+via "$gw"} dev "$dev" table "$TABLE"
 ip rule add fwmark "$MARK/0xffff" table "$TABLE" priority 100
 if [ "$minutes" = 0 ]; then
-	echo "$dev 0" > "$STATE"
+	echo "$dev 0${iface:+ $iface}" > "$STATE"
 	logger -t satmux "without satmux: traffic leaves via $dev" 2>/dev/null || true
 	echo "direct on $dev"
 	exit 0
 fi
-echo "$dev $(( $(date +%s) + minutes * 60 ))" > "$STATE"
+echo "$dev $(( $(date +%s) + minutes * 60 ))${iface:+ $iface}" > "$STATE"
 ( sleep $((minutes * 60)); "$0" --status >/dev/null ) >/dev/null 2>&1 &
 logger -t satmux "login mode: web traffic leaves via $dev for $minutes min" 2>/dev/null || true
 echo "login mode on $dev for $minutes min"

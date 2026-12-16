@@ -33,6 +33,7 @@ android {
         if (uploadKeystore != null) {
             create("upload") {
                 storeFile = file(uploadKeystore)
+                System.getenv("SATMUX_UPLOAD_STORE_TYPE")?.let { storeType = it }   // e.g. pkcs12
                 storePassword = System.getenv("SATMUX_UPLOAD_STORE_PASSWORD")
                 keyAlias = System.getenv("SATMUX_UPLOAD_KEY_ALIAS")
                 keyPassword = System.getenv("SATMUX_UPLOAD_KEY_PASSWORD")

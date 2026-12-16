@@ -2,12 +2,15 @@
 
 use crate::json::{self, Obj, Value};
 use crate::obj;
-use crate::router::{ApiError, Kind, Router, SESSION_S};
+use crate::router::{
+    ApiError, Kind, Router, PORTAL_HOST, PORTAL_PROXY_BODY_MAX, PORTAL_PROXY_PREFIX, SESSION_S,
+};
 use crate::sys::{RealSys, Sys};
 use std::io::{BufRead, BufReader, Read, Write};
 
 pub type Env = Obj;
 pub type Reply = (u16, Vec<(String, String)>, String);
+pub type ByteReply = (u16, Vec<(String, String)>, Vec<u8>);
 
 pub const API_SOCK: &str = "/var/run/satmux-api.sock";
 const API_PREFIX: &str = "/cgi-bin/satmux-api";
@@ -88,19 +91,99 @@ fn body_json(body: &str) -> Result<Value, ApiError> {
     json::loads(if body.is_empty() { "{}" } else { body }).map_err(|_| crate::router::bad())
 }
 
-/// One request -> (status, headers, body). Kept apart from stdin/stdout for tests.
-pub fn handle(env: &Env, body: &str, r: &Router) -> Reply {
+/// One request -> (status, headers, body_bytes). Supports binary portal proxy responses.
+pub fn handle_bytes(env: &Env, body: &str, r: &Router) -> ByteReply {
     let mut h = headers();
-    match handle_inner(env, body, r, &mut h) {
-        Ok((status, out)) => (status, h, out),
+    match handle_inner_bytes(env, body, r, &mut h) {
+        Ok((status, custom_h, out)) => (status, custom_h.unwrap_or(h), out),
         Err(e) => {
             let out = match e.kind {
                 Kind::Internal => "{}".to_string(),
                 _ => json::dumps(&Value::Obj(obj! {"error" => e.msg})),
             };
-            (e.status, h, out)
+            (e.status, h, out.into_bytes())
         }
     }
+}
+
+/// One request -> (status, headers, body). Kept apart from stdin/stdout for tests.
+pub fn handle(env: &Env, body: &str, r: &Router) -> Reply {
+    let (status, hs, out) = handle_bytes(env, body, r);
+    (status, hs, String::from_utf8_lossy(&out).into_owned())
+}
+
+/// Normalize HTTP_HOST to a lowercased hostname without port or trailing dot.
+fn request_host(env: &Env) -> String {
+    let raw = env_get(env, "HTTP_HOST")
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    if raw.is_empty()
+        || raw
+            .bytes()
+            .any(|b| b <= 32 || b == 127 || matches!(b, b'/' | b'\\' | b'@' | b','))
+    {
+        return String::new();
+    }
+    if raw.starts_with('[') {
+        let Some(end) = raw.find(']') else {
+            return String::new();
+        };
+        let after = &raw[end + 1..];
+        if !after.is_empty() {
+            let Some(p) = after.strip_prefix(':') else {
+                return String::new();
+            };
+            if p.is_empty() || !p.bytes().all(|b| b.is_ascii_digit()) {
+                return String::new();
+            }
+        }
+        return raw[1..end].trim_end_matches('.').to_string();
+    }
+    let host = if let Some((h, p)) = raw.rsplit_once(':') {
+        if p.is_empty() || !p.bytes().all(|b| b.is_ascii_digit()) {
+            return String::new();
+        }
+        h
+    } else {
+        raw.as_str()
+    };
+    host.trim_end_matches('.').to_string()
+}
+
+#[allow(clippy::type_complexity)]
+fn handle_inner_bytes(
+    env: &Env,
+    body: &str,
+    r: &Router,
+    h: &mut Vec<(String, String)>,
+) -> Result<(u16, Option<Vec<(String, String)>>, Vec<u8>), ApiError> {
+    let path = env_get(env, "PATH_INFO").unwrap_or("").trim_matches('/');
+    let method = env_get(env, "REQUEST_METHOD").unwrap_or("GET");
+    let remote = env_get(env, "REMOTE_ADDR").unwrap_or("");
+    let req_host = request_host(env);
+    // Recording reverse proxy for airline captive portals: /satmux/portal/<uplink>/<cap>/...
+    // Served ONLY on the separate portal origin (portal.satmux.router), authorized by capability.
+    if path == "satmux/portal" || path.starts_with("satmux/portal/") {
+        if req_host != PORTAL_HOST {
+            return crate::router::err_at("Not found.", 404);
+        }
+        if r.client_network(remote)? != "home" {
+            return crate::router::err_at("Not available on this network.", 403);
+        }
+        let tail = path.strip_prefix("satmux/portal/").unwrap_or("");
+        let (uplink, after_u) = tail.split_once('/').unwrap_or((tail, ""));
+        let (cap, rest) = after_u.split_once('/').unwrap_or((after_u, ""));
+        let query = env_get(env, "QUERY_STRING").unwrap_or("");
+        let (st, ph, pb) = r.portal_proxy_request(uplink, cap, rest, query, method, env, body)?;
+        return Ok((st, Some(ph), pb));
+    }
+    // Never serve router API or router-page endpoints on the portal origin.
+    if req_host == PORTAL_HOST || req_host.ends_with(&format!(".{PORTAL_HOST}")) {
+        return crate::router::err_at("Not found.", 404);
+    }
+    let (st, out) = handle_inner(env, body, r, h)?;
+    Ok((st, None, out.into_bytes()))
 }
 
 fn handle_inner(
@@ -161,12 +244,31 @@ fn handle_inner(
             .unwrap_or_else(|| "wifi".into());
         return Ok((200, json::dumps(&r.scan(&uplink))));
     }
+    if method == "GET" && path == "name_presets" {
+        let first = query_get(env_get(env, "QUERY_STRING").unwrap_or(""), "first_name");
+        let list = Value::List(
+            r.name_presets(first.as_deref())
+                .into_iter()
+                .map(Value::from)
+                .collect(),
+        );
+        return Ok((200, json::dumps(&Value::Obj(obj! {"presets" => list}))));
+    }
     if method == "GET" && path == "diagnostics.txt" {
         let txt = r.diagnostics_txt()?;
         h[0].1 = "text/plain; charset=utf-8".into();
         h.push((
             "Content-Disposition".into(),
             "attachment; filename=satmux-diagnostics.txt".into(),
+        ));
+        return Ok((200, txt));
+    }
+    if method == "GET" && path == "signin-trace.json" {
+        let txt = r.signin_trace_json();
+        h[0].1 = "application/json; charset=utf-8".into();
+        h.push((
+            "Content-Disposition".into(),
+            "attachment; filename=satmux-signin-trace.json".into(),
         ));
         return Ok((200, txt));
     }
@@ -188,12 +290,21 @@ fn handle_inner(
 pub fn reason(status: u16) -> &'static str {
     match status {
         200 => "OK",
+        201 => "Created",
+        204 => "No Content",
+        301 => "Moved Permanently",
+        302 => "Found",
+        303 => "See Other",
+        307 => "Temporary Redirect",
+        308 => "Permanent Redirect",
         400 => "Bad Request",
         401 => "Unauthorized",
         403 => "Forbidden",
         404 => "Not Found",
+        405 => "Method Not Allowed",
         409 => "Conflict",
         413 => "Too Large",
+        502 => "Bad Gateway",
         _ => "Error",
     }
 }
@@ -208,24 +319,32 @@ pub fn cgi_main() {
     let n: usize = env_get(&env, "CONTENT_LENGTH")
         .and_then(|v| v.trim().parse().ok())
         .unwrap_or(0);
+    let is_proxy = env_get(&env, "PATH_INFO")
+        .unwrap_or("")
+        .starts_with(&format!("{PORTAL_PROXY_PREFIX}/"));
+    let lim = if is_proxy {
+        PORTAL_PROXY_BODY_MAX
+    } else {
+        20000
+    };
     let mut buf = Vec::new();
     if n > 0 {
         let _ = std::io::stdin()
-            .take(n.min(20000) as u64)
+            .take(n.min(lim) as u64)
             .read_to_end(&mut buf);
     }
     let body = String::from_utf8_lossy(&buf);
     let sys = RealSys::default();
-    let (status, hs, out) = handle(&env, &body, &Router { s: &sys });
+    let (status, hs, out) = handle_bytes(&env, &body, &Router { s: &sys });
     let mut w = String::new();
     w.push_str(&format!("Status: {status} {}\r\n", reason(status)));
     for (k, v) in hs {
         w.push_str(&format!("{k}: {v}\r\n"));
     }
     w.push_str("\r\n");
-    w.push_str(&out);
     let mut o = std::io::stdout().lock();
     let _ = o.write_all(w.as_bytes());
+    let _ = o.write_all(&out);
     let _ = o.flush();
 }
 
@@ -275,7 +394,23 @@ pub fn read_request(f: &mut impl BufRead) -> Result<Option<(Env, Option<String>)
         let h = latin1(&h);
         let (k, v) = h.split_once(':').unwrap_or((&h, ""));
         let k = k.trim().to_uppercase().replace('-', "_");
-        if ["COOKIE", "X_SATMUX_TOKEN", "X_REAL_IP", "CONTENT_LENGTH"].contains(&k.as_str()) {
+        if k == "CONTENT_TYPE" {
+            env.set("CONTENT_TYPE", v.trim());
+        } else if [
+            "HOST",
+            "COOKIE",
+            "X_SATMUX_TOKEN",
+            "X_REAL_IP",
+            "CONTENT_LENGTH",
+            "ACCEPT",
+            "X_CSRF_TOKEN",
+            "X_XSRF_TOKEN",
+            "X_REQUESTED_WITH",
+            "REFERER",
+            "ORIGIN",
+        ]
+        .contains(&k.as_str())
+        {
             extra.set(format!("HTTP_{k}"), v.trim());
         }
     }
@@ -287,7 +422,8 @@ pub fn read_request(f: &mut impl BufRead) -> Result<Option<(Env, Option<String>)
     let (path, query) = target
         .split_once('?')
         .map_or((target, None), |(p, q)| (p, Some(q)));
-    env.set("PATH_INFO", path.strip_prefix(API_PREFIX).unwrap_or(path));
+    let pi = path.strip_prefix(API_PREFIX).unwrap_or(path);
+    env.set("PATH_INFO", pi);
     if let Some(q) = query {
         env.set("QUERY_STRING", q);
     }
@@ -298,13 +434,18 @@ pub fn read_request(f: &mut impl BufRead) -> Result<Option<(Env, Option<String>)
     } else {
         cl.trim().parse().map_err(|_| ())?
     };
-    if n > 20000 {
+    let lim = if pi.starts_with(&format!("{PORTAL_PROXY_PREFIX}/")) {
+        PORTAL_PROXY_BODY_MAX as i64
+    } else {
+        20000
+    };
+    if n > lim {
         return Ok(Some((env, None)));
     }
     let mut buf = Vec::new();
     if n != 0 {
-        let lim = if n < 0 { 20000 } else { n as u64 };
-        f.take(lim).read_to_end(&mut buf).map_err(|_| ())?;
+        let take_n = if n < 0 { lim as u64 } else { n as u64 };
+        f.take(take_n).read_to_end(&mut buf).map_err(|_| ())?;
     }
     Ok(Some((
         env,
@@ -322,9 +463,9 @@ pub fn serve_one(reader: impl Read, mut writer: impl Write, sys: &dyn Sys) {
         None => (
             413,
             vec![("Content-Type".to_string(), "application/json".to_string())],
-            json::dumps(&Value::Obj(obj! {"error" => "Too large."})),
+            json::dumps(&Value::Obj(obj! {"error" => "Too large."})).into_bytes(),
         ),
-        Some(body) => handle(&env, &body, &Router { s: sys }),
+        Some(body) => handle_bytes(&env, &body, &Router { s: sys }),
     };
     let mut head = format!(
         "HTTP/1.0 {status} {}\r\nContent-Length: {}\r\nConnection: close\r\n",
@@ -335,8 +476,8 @@ pub fn serve_one(reader: impl Read, mut writer: impl Write, sys: &dyn Sys) {
         head.push_str(&format!("{k}: {v}\r\n"));
     }
     head.push_str("\r\n");
-    head.push_str(&out);
     let _ = writer.write_all(head.as_bytes());
+    let _ = writer.write_all(&out);
     let _ = writer.flush();
 }
 
