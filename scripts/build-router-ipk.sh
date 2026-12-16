@@ -14,22 +14,24 @@ trap 'rm -rf "$W"' EXIT
 D="$W/data"
 C="$W/control"
 
-for d in usr/share/satmux etc/init.d etc/config etc/gl-switch.d usr/libexec/satmux etc/satmux \
-	www/cgi-bin www/satmux etc/hotplug.d/net etc/hotplug.d/ieee80211 etc/uci-defaults etc/nginx/gl-conf.d; do
+for d in usr/share/satmux etc/init.d etc/config etc/gl-switch.d usr/libexec/satmux etc/satmux etc/satmux/signin \
+	www/cgi-bin www/satmux etc/hotplug.d/net etc/hotplug.d/ieee80211 etc/hotplug.d/iface etc/uci-defaults etc/nginx/gl-conf.d; do
 	mkdir -p "$D/$d"
 done
+chmod 700 "$D/etc/satmux/signin"
 mkdir -p "$C"
-install -m644 "$REPO/satmux.py" "$REPO/VERSION" "$F/usr/share/satmux/routerapi.py" "$F/usr/share/satmux/openssl.cnf" "$D/usr/share/satmux/"
+install -m644 "$REPO/satmux.py" "$REPO/VERSION" "$F/usr/share/satmux/routerapi.py" "$F/usr/share/satmux/plane-wifi.json" "$F/usr/share/satmux/openssl.cnf" "$D/usr/share/satmux/"
 install -m755 "$F/etc/init.d/satmux" "$F/etc/init.d/satmux-api" "$D/etc/init.d/"
 install -m644 "$F/etc/nginx/gl-conf.d/satmux.conf" "$D/etc/nginx/gl-conf.d/"
 install -m600 "$F/etc/config/satmux" "$D/etc/config/"
 install -m755 "$F/etc/gl-switch.d/satmux.sh" "$D/etc/gl-switch.d/"
-install -m755 "$F/usr/libexec/satmux/uplinks.sh" "$F/usr/libexec/satmux/login.sh" "$F/usr/libexec/satmux/usb-wifi.sh" "$F/usr/libexec/satmux/wifi-reload.sh" \
-	"$F/usr/libexec/satmux/airplane.sh" "$F/usr/libexec/satmux/guard.sh" "$F/usr/libexec/satmux/routerapi" "$D/usr/libexec/satmux/"
+install -m755 "$F/usr/libexec/satmux/uplinks.sh" "$F/usr/libexec/satmux/login.sh" "$F/usr/libexec/satmux/usb-wifi.sh" "$F/usr/libexec/satmux/usb-wifi-driver.sh" "$F/usr/libexec/satmux/wifi-reload.sh" \
+	"$F/usr/libexec/satmux/airplane.sh" "$F/usr/libexec/satmux/guard.sh" "$F/usr/libexec/satmux/portal.sh" "$F/usr/libexec/satmux/routerapi" "$D/usr/libexec/satmux/"
 install -m755 "$F/www/cgi-bin/satmux" "$F/www/cgi-bin/satmux-api" "$D/www/cgi-bin/"
 install -m644 "$F/www/satmux/index.html" "$F/www/satmux/app.js" "$D/www/satmux/"
 install -m755 "$F/etc/hotplug.d/net/30-satmux-tether" "$D/etc/hotplug.d/net/"
 install -m755 "$F/etc/hotplug.d/ieee80211/30-satmux-usb-wifi" "$D/etc/hotplug.d/ieee80211/"
+install -m755 "$F/etc/hotplug.d/iface/30-satmux-portal" "$D/etc/hotplug.d/iface/"
 install -m755 "$F/etc/uci-defaults/90-satmux" "$D/etc/uci-defaults/"
 
 SIZE=$(du -sk "$D" | cut -f1)
@@ -66,6 +68,7 @@ cat > "$C/prerm" <<'PR'
 /etc/init.d/satmux-api stop 2>/dev/null
 /etc/init.d/satmux-api disable 2>/dev/null
 /usr/libexec/satmux/guard.sh off 2>/dev/null
+/usr/libexec/satmux/portal.sh off 2>/dev/null
 /usr/libexec/satmux/usb-wifi.sh off   # USB radios off: no adapter left as an access point
 exit 0
 PR

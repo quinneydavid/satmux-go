@@ -6,6 +6,12 @@
 #   usb-wifi.sh on    after plug-in and at every satmux start
 #   usb-wifi.sh off   when satmux is removed: USB radios off
 mode="${1:-on}"
+country=""
+for r in $(uci -q show wireless | sed -n "s/^wireless\.\([^.=]*\)=wifi-device$/\1/p"); do
+	case "$(uci -q get "wireless.$r.path")" in *usb*) continue ;; esac
+	c=$(uci -q get "wireless.$r.country")
+	[ -n "$c" ] && { country="$c"; break; }
+done
 first=""
 for r in $(uci -q show wireless | sed -n "s/^wireless\.\([^.=]*\)=wifi-device$/\1/p"); do
 	case "$(uci -q get "wireless.$r.path")" in *usb*) ;; *) continue ;; esac
@@ -22,6 +28,18 @@ for r in $(uci -q show wireless | sed -n "s/^wireless\.\([^.=]*\)=wifi-device$/\
 			uci -q set wireless.satmux_sta2.disabled=1   # until a network is joined
 		fi
 		uci -q set "wireless.satmux_sta2.device=$r"
+		uci -q set wireless.satmux_sta2.fils=0
+		# keep a stable MAC on the USB uplink (never randomize; portals tie sessions to MAC)
+		cur_mac=$(uci -q get wireless.satmux_sta2.macaddr)
+		saved_mac=$(uci -q get satmux.main.sta2_mac)
+		if [ "$cur_mac" = random ] || [ -z "$cur_mac" ]; then
+			if [ -n "$saved_mac" ]; then
+				uci -q set "wireless.satmux_sta2.macaddr=$saved_mac"
+			elif [ "$cur_mac" = random ]; then
+				uci -q delete wireless.satmux_sta2.macaddr
+			fi
+		fi
+		[ -n "$country" ] && uci -q set "wireless.$r.country=$country"
 	fi
 	if [ "$mode" = on ] && [ "$r" = "$first" ] && [ "$(uci -q get wireless.satmux_sta2.disabled)" = 0 ]; then
 		uci -q set "wireless.$r.disabled=0"

@@ -32,7 +32,8 @@ define Build/Compile
 endef
 
 define Package/satmux/install
-	$(INSTALL_DIR) $(1)/usr/share/satmux $(1)/etc/init.d $(1)/etc/config $(1)/etc/gl-switch.d $(1)/usr/libexec/satmux $(1)/etc/satmux
+	$(INSTALL_DIR) $(1)/usr/share/satmux $(1)/etc/init.d $(1)/etc/config $(1)/etc/gl-switch.d $(1)/usr/libexec/satmux $(1)/etc/satmux $(1)/etc/satmux/signin
+	chmod 700 $(1)/etc/satmux/signin
 	$(INSTALL_DATA) $(CURDIR)/../../../satmux.py $(1)/usr/share/satmux/satmux.py
 	$(INSTALL_BIN) ./files/etc/init.d/satmux $(1)/etc/init.d/satmux
 	$(INSTALL_BIN) ./files/etc/init.d/satmux-api $(1)/etc/init.d/satmux-api
@@ -43,21 +44,25 @@ define Package/satmux/install
 	$(INSTALL_BIN) ./files/usr/libexec/satmux/uplinks.sh $(1)/usr/libexec/satmux/uplinks.sh
 	$(INSTALL_BIN) ./files/usr/libexec/satmux/login.sh $(1)/usr/libexec/satmux/login.sh
 	$(INSTALL_BIN) ./files/usr/libexec/satmux/usb-wifi.sh $(1)/usr/libexec/satmux/usb-wifi.sh
+	$(INSTALL_BIN) ./files/usr/libexec/satmux/usb-wifi-driver.sh $(1)/usr/libexec/satmux/usb-wifi-driver.sh
 	$(INSTALL_BIN) ./files/usr/libexec/satmux/wifi-reload.sh $(1)/usr/libexec/satmux/wifi-reload.sh
 	$(INSTALL_BIN) ./files/usr/libexec/satmux/airplane.sh $(1)/usr/libexec/satmux/airplane.sh
 	$(INSTALL_BIN) ./files/usr/libexec/satmux/guard.sh $(1)/usr/libexec/satmux/guard.sh
+	$(INSTALL_BIN) ./files/usr/libexec/satmux/portal.sh $(1)/usr/libexec/satmux/portal.sh
 	$(INSTALL_BIN) ./files/usr/libexec/satmux/routerapi $(1)/usr/libexec/satmux/routerapi
 	$(INSTALL_DIR) $(1)/www/cgi-bin
 	$(INSTALL_BIN) ./files/www/cgi-bin/satmux $(1)/www/cgi-bin/satmux
 	$(INSTALL_BIN) ./files/www/cgi-bin/satmux-api $(1)/www/cgi-bin/satmux-api
 	$(INSTALL_DATA) ./files/usr/share/satmux/routerapi.py $(1)/usr/share/satmux/routerapi.py
+	$(INSTALL_DATA) ./files/usr/share/satmux/plane-wifi.json $(1)/usr/share/satmux/plane-wifi.json
 	$(INSTALL_DATA) ./files/usr/share/satmux/openssl.cnf $(1)/usr/share/satmux/openssl.cnf
 	$(CP) $(CURDIR)/../../../VERSION $(1)/usr/share/satmux/VERSION
 	$(INSTALL_DIR) $(1)/www/satmux $(1)/etc/hotplug.d/net $(1)/etc/uci-defaults
 	$(INSTALL_DATA) ./files/www/satmux/index.html ./files/www/satmux/app.js $(1)/www/satmux/
 	$(INSTALL_BIN) ./files/etc/hotplug.d/net/30-satmux-tether $(1)/etc/hotplug.d/net/30-satmux-tether
-	$(INSTALL_DIR) $(1)/etc/hotplug.d/ieee80211
+	$(INSTALL_DIR) $(1)/etc/hotplug.d/ieee80211 $(1)/etc/hotplug.d/iface
 	$(INSTALL_BIN) ./files/etc/hotplug.d/ieee80211/30-satmux-usb-wifi $(1)/etc/hotplug.d/ieee80211/30-satmux-usb-wifi
+	$(INSTALL_BIN) ./files/etc/hotplug.d/iface/30-satmux-portal $(1)/etc/hotplug.d/iface/30-satmux-portal
 	$(INSTALL_BIN) ./files/etc/uci-defaults/90-satmux $(1)/etc/uci-defaults/90-satmux
 endef
 
@@ -80,6 +85,7 @@ define Package/satmux/prerm
 /etc/init.d/satmux-api stop 2>/dev/null
 /etc/init.d/satmux-api disable 2>/dev/null
 /usr/libexec/satmux/guard.sh off 2>/dev/null
+/usr/libexec/satmux/portal.sh off 2>/dev/null
 /usr/libexec/satmux/usb-wifi.sh off   # USB radios off: no adapter left as an access point
 exit 0
 endef

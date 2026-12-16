@@ -162,9 +162,17 @@ android-lab: android
 # when SATMUX_UPLOAD_KEYSTORE (+ _STORE_PASSWORD, _KEY_ALIAS, _KEY_PASSWORD) is set, else unsigned.
 android-release: android-image
 	mkdir -p "$(CARGO_CACHE)" "$(GRADLE_CACHE)" "$(GO_CACHE)" && $(ANDROID_DOCKER) $(if $(SATMUX_UPLOAD_KEYSTORE),-v "$(SATMUX_UPLOAD_KEYSTORE)":/upload.jks:ro \
-	  -e SATMUX_UPLOAD_KEYSTORE=/upload.jks -e SATMUX_UPLOAD_STORE_PASSWORD -e SATMUX_UPLOAD_KEY_ALIAS -e SATMUX_UPLOAD_KEY_PASSWORD) $(ANDROID_IMAGE) \
+	  -e SATMUX_UPLOAD_KEYSTORE=/upload.jks -e SATMUX_UPLOAD_STORE_TYPE -e SATMUX_UPLOAD_STORE_PASSWORD -e SATMUX_UPLOAD_KEY_ALIAS -e SATMUX_UPLOAD_KEY_PASSWORD) $(ANDROID_IMAGE) \
 	  sh -c '$(ANDROID_NATIVE) && $(GRADLE) bundleRelease'
 	@ls -l android/app/build/outputs/bundle/release/app-release.aab
+
+# Release APK for GitHub releases: android/app/build/outputs/apk/release/app-release.apk, signed the
+# same way as android-release. scripts/android-signed.sh sets the key from ShipOps' secrets.
+android-apk: android-image
+	mkdir -p "$(CARGO_CACHE)" "$(GRADLE_CACHE)" "$(GO_CACHE)" && $(ANDROID_DOCKER) $(if $(SATMUX_UPLOAD_KEYSTORE),-v "$(SATMUX_UPLOAD_KEYSTORE)":/upload.jks:ro \
+	  -e SATMUX_UPLOAD_KEYSTORE=/upload.jks -e SATMUX_UPLOAD_STORE_TYPE -e SATMUX_UPLOAD_STORE_PASSWORD -e SATMUX_UPLOAD_KEY_ALIAS -e SATMUX_UPLOAD_KEY_PASSWORD) $(ANDROID_IMAGE) \
+	  sh -c '$(ANDROID_NATIVE) && $(GRADLE) assembleRelease'
+	@ls -l android/app/build/outputs/apk/release/app-release*.apk
 
 # The app against a throwaway relay on a lab emulator: connects, then DNS, packets and HTTPS
 # through the tunnel (androidTest ConnectTest). Both APKs in one Gradle run, so they share the

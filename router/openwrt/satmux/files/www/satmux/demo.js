@@ -4,7 +4,7 @@
 (() => {
 	const now = () => Math.floor(Date.now() / 1000);
 	const MB = 1e6, GB = 1e9;
-	const scenarios = {setup: 'First Setup', plane: 'On a Plane', wired: 'Work Laptop', login: 'Logging In', blocked: 'Blocked', airplane: 'Airplane Mode', phone: 'On Phone'};
+	const scenarios = {setup: 'First Setup', plane: 'On a Plane', intranet: 'No Internet', portal: 'Sign-In', dual: 'Dual Wi-Fi', usb_login: 'USB Login', usb_driver: 'Needs Driver', wired: 'Work Laptop', login: 'Logging In', blocked: 'Blocked', airplane: 'Airplane Mode', phone: 'On Phone'};
 	let scenario = 'plane';
 	let S;
 
@@ -47,11 +47,13 @@
 			setup: {step: 4, default_home: 'satmux-7Q3D', default_home_pass: 'h4Kp9xRt2w'},
 			mode: 'satmux', exit: 'Singapore', login: null, has_profile: true, wifi: true, airplane: false, reach: 'ok', reach_vpn: null, vpns: [],
 			uplinks: [
-				{id: 'wifi', kind: 'wifi', ssid: 'Cabin-WiFi', secure: false, state: 'online', connections: 6, latency_ms: 640},
+				{id: 'wifi', kind: 'wifi', ssid: 'KrisWorld', airline: 'Singapore Airlines', plane_kind: 'internet', secure: false, state: 'online', connections: 6, latency_ms: 640, remembered: true},
 				{id: 'phone', kind: 'phone', name: 'iPhone', plugged: true, state: 'standby', carrier: '5G', today: 0},
 				{id: 'ethernet', kind: 'ethernet', state: 'down'},
 			],
-			networks: {home: {ssid: 'satmux-7Q3D', enabled: true}, shared: {ssid: 'satmux-7Q3D-home', enabled: true, available: true, exit: 'home', custom_name: false}},
+			usb_driver: {supported: true, installed: false, busy: false},
+			networks: {home: {ssid: 'satmux-7Q3D', enabled: true, hidden: false}, shared: {ssid: 'satmux-7Q3D-home', enabled: true, available: true, exit: 'home', custom_name: false, hidden: false}},
+			name_presets: ['Pixel 9', 'Galaxy S24', 'AndroidAP_4821'],
 			exits: [{id: 'home', name: 'Home'}, {id: 'parents-house.vpn.example.com', name: 'Parents’ House'}, {id: 'office.vpn.example.com', name: 'Office'},
 				{id: 'vpn:7c2e9a41', name: 'Work', vpn: true}],
 			speedtest: {running: false, phase: '', progress: 0, results: [
@@ -61,8 +63,12 @@
 			latency: {now_ms: 640, typical_ms: [610, 690], series: latencySeries(640)},
 			devices: devices(),
 			lan: {router_ip: '192.0.2.1', dhcp_start: '192.0.2.100', dhcp_end: '192.0.2.249'},
-			settings: {use_phone: true, join_known: true, auto_update: true, vpn: true, version: '0.8.0', update_checked: now() - 3600 * 5, update_available: null},
+			settings: {use_phone: true, join_known: true, join_plane: true, wifi_range: 'normal', auto_update: true, vpn: true, version: '0.8.0', update_checked: now() - 3600 * 5, update_available: null},
 			known_networks: ['Cabin-WiFi', 'Airport-Free-WiFi', 'Hotel-Guest', 'Lounge-Guest', 'Home'],
+			saved_signins: [
+				{ssid: 'KrisWorld', saved_at: now() - 7200},
+				{ssid: 'ACWiFi', saved_at: now() - 86400 * 3},
+			],
 			diag: {relay: 'Singapore (home)', carriers: 12, wanted: 12, streams: 214, rtt_ms: [610, 680], model: 'GL.iNet GL-MG1300', serial: 'MG13A2K07Q3D', firmware: '4.7.0 (OpenWrt 23.05)', uptime: '2 hours, 14 minutes', mem_free: '61 MB'},
 		};
 	}
@@ -71,15 +77,37 @@
 		scenario = name;
 		S = base();
 		const w = S.uplinks[0], p = S.uplinks[1];
-		if (name === 'setup') { S.setup.step = 1; S.has_profile = false; S.networks.shared = {ssid: 'satmux-7Q3D-home', enabled: false, available: false, exit: 'home', custom_name: false}; S.devices = S.devices.slice(0, 1); w.ssid = ''; w.state = 'down'; S.uplinks[2].state = 'online'; }
+		if (name === 'setup') { S.setup.step = 1; S.has_profile = false; S.networks.shared = {ssid: 'satmux-7Q3D-home', enabled: false, available: false, exit: 'home', custom_name: false, hidden: false}; S.devices = S.devices.slice(0, 1); w.ssid = ''; w.state = 'down'; S.uplinks[2].state = 'online'; }
 		if (name === 'wired') {
 			const t = now();
 			S.wifi = false;
 			S.devices = [{mac: '18:65:90:c3:7d:44', name: 'Work Laptop', kind: 'laptop', network: 'home', ip: '192.0.2.20', online: true, rx: 3.3e6, tx: 4.4e5, today_rx: 1.6 * GB, today_tx: 120 * MB, since: t - 6100, reserved: false, paused: false}];
 		}
+		if (name === 'intranet') { S.latency.now_ms = null; w.ssid = 'ScootHub'; w.airline = 'Scoot'; w.plane_kind = 'intranet-only'; w.state = 'intranet'; w.connections = 0; w.remembered = false; delete w.latency_ms; p.plugged = false; p.state = 'down'; }
+		if (name === 'portal') { S.latency.now_ms = null; w.ssid = 'KrisWorld'; w.airline = 'Singapore Airlines'; w.plane_kind = 'internet'; w.state = 'portal'; w.connections = 0; w.remembered = false; p.plugged = false; p.state = 'down'; }
+		if (name === 'remembered') { w.ssid = 'KrisWorld'; w.airline = 'Singapore Airlines'; w.plane_kind = 'internet'; w.state = 'online'; w.connections = 6; w.latency_ms = 640; w.remembered = true; p.plugged = false; p.state = 'down'; }
 		if (name === 'login') { S.latency.now_ms = null; w.state = 'login'; w.connections = 0; S.login = {uplink: 'wifi', seconds: 240}; p.plugged = false; p.state = 'down'; }
 		if (name === 'blocked') { S.reach = 'blocked'; S.latency.now_ms = null; S.diag.carriers = 0; w.ssid = 'Plane-WiFi'; }
 		if (name === 'airplane') { S.airplane = true; S.devices = S.devices.filter(d => d.kind === 'laptop' && d.network === 'home').slice(0, 1); }
+		if (name === 'dual') {
+			S.usb_driver = {supported: true, installed: true, busy: false};
+			S.uplinks.splice(1, 0, {id: 'wifi2', kind: 'wifi', ssid: 'Cabin-Plus', secure: false, state: 'online', connections: 6, latency_ms: 625});
+		}
+		if (name === 'usb_login') {
+			S.usb_driver = {supported: true, installed: true, busy: false};
+			S.uplinks.splice(1, 0, {id: 'wifi2', kind: 'wifi', ssid: 'Cabin-WiFi', secure: false, state: 'login', connections: 0});
+			S.login = {uplink: 'wifi2', seconds: 240};
+		}
+		if (name === 'usb_driver') {
+			S.usb_driver = {supported: true, installed: false, busy: false};
+			S.uplinks.splice(1, 0, {id: 'wifi2', kind: 'wifi', ssid: '', secure: false, state: 'down', connections: 0, needs_driver: true});
+		}
+		if (name === 'usb_installing') {
+			S.usb_driver = {supported: true, installed: false, busy: true};
+		}
+		if (name === 'usb_installed') {
+			S.usb_driver = {supported: true, installed: true, busy: false};
+		}
 		if (name === 'phone') { w.state = 'down'; p.state = 'online'; p.today = 1.2 * GB; p.latency_ms = 58; S.latency = {now_ms: 58, typical_ms: [45, 80], series: latencySeries(60)}; S.devices.forEach(d => { if (d.online) { d.rx *= 0.6; d.tx *= 0.6; } }); }
 	}
 
@@ -116,7 +144,14 @@
 		async get(path) {
 			await wait(120);
 			if (path === 'state') return snapshot();
-			if (path === 'scan') { await wait(900); return {networks: [{ssid: 'Cabin-WiFi', secure: false, signal: 0.9}, {ssid: 'Cabin-Premium', secure: true, signal: 0.8}, {ssid: 'Airport-Free-WiFi', secure: false, signal: 0.5}, {ssid: 'Lounge-Guest', secure: true, signal: 0.35}]}; }
+			if (path === 'scan' || path.startsWith('scan?')) { await wait(900); return {networks: [{ssid: 'KrisWorld', airline: 'Singapore Airlines', plane_kind: 'internet', secure: false, signal: 0.9}, {ssid: 'ScootHub', airline: 'Scoot', plane_kind: 'intranet-only', secure: false, signal: 0.8}, {ssid: 'Airport-Free-WiFi', secure: false, signal: 0.5}, {ssid: 'Lounge-Guest', secure: true, signal: 0.35}]}; }
+			if (path === 'name_presets' || path.startsWith('name_presets?')) {
+				const q = path.includes('?') ? new URLSearchParams(path.slice(path.indexOf('?') + 1)) : new URLSearchParams();
+				const first = (q.get('first_name') || '').trim();
+				const out = [...S.name_presets];
+				if (first) out.push(`${first}’s iPhone`);
+				return {presets: out};
+			}
 			fail('Not found');
 		},
 		async post(action, b) {
@@ -125,6 +160,16 @@
 			switch (action) {
 			case 'mode': S.mode = b.mode; break;
 			case 'login': { const u = S.uplinks.find(x => x.id === b.uplink); u.state = 'login'; S.login = {uplink: u.id, seconds: 300}; break; }
+			case 'portal_start': {
+				const u = S.uplinks.find(x => x.id === (b.uplink || 'wifi')) || S.uplinks[0];
+				if (u.state === 'online') return {online: true, ssid: u.ssid || 'KrisWorld'};
+				return {online: false, ssid: u.ssid || 'KrisWorld', demo_portal: true};
+			}
+			case 'forget_signin': {
+				S.saved_signins = S.saved_signins.filter(x => x.ssid !== b.ssid);
+				S.uplinks.forEach(u => { if (u.ssid === b.ssid) u.remembered = false; });
+				break;
+			}
 			case 'speedtest': {
 				if (S.speedtest.running) break;
 				const t0 = Date.now(), net = (S.uplinks.find(u => u.state === 'online') || {}).ssid || 'iPhone';
@@ -138,7 +183,10 @@
 				break;
 			}
 			case 'login_stop': { S.login = null; const u = S.uplinks.find(x => x.state === 'login'); if (u) { u.state = 'online'; u.connections = 6; } break; }
-			case 'settings': Object.assign(S.settings, b); break;
+			case 'settings':
+				if ('wifi_range' in b && b.wifi_range !== 'normal' && b.wifi_range !== 'short') fail('Unknown Wi-Fi range.');
+				Object.assign(S.settings, b);
+				break;
 			case 'shared': {
 				const n = S.networks.shared;
 				n.enabled = b.enabled;
@@ -158,8 +206,13 @@
 			case 'forget_network': S.known_networks = S.known_networks.filter(n => n !== b.ssid); S.uplinks.forEach(u => { if (u.ssid === b.ssid) { u.ssid = ''; u.state = 'down'; } }); break;
 			case 'network': {
 				const sh = S.networks.shared;
-				if (b.net === 'home') { S.networks.home.ssid = b.ssid; if (!sh.custom_name) sh.ssid = follow(sh.exit); }
-				else if (b.ssid) { sh.custom_name = b.ssid !== follow(sh.exit); sh.ssid = b.ssid; }
+				if (b.net === 'home') {
+					if (b.ssid) { S.networks.home.ssid = b.ssid; if (!sh.custom_name) sh.ssid = follow(sh.exit); }
+					if ('hidden' in b) S.networks.home.hidden = !!b.hidden;
+				} else if (b.net === 'shared') {
+					if (b.ssid) { sh.custom_name = b.ssid !== follow(sh.exit); sh.ssid = b.ssid; }
+					if ('hidden' in b) sh.hidden = !!b.hidden;
+				}
 				break;
 			}
 			case 'shared_exit': {
@@ -185,9 +238,11 @@
 			}
 			case 'password': break;
 			case 'restart': case 'update': break;
-			case 'erase': load('setup'); break;
-			case 'join': { const w = S.uplinks[0]; w.ssid = b.ssid; w.secure = !!b.pass; w.state = 'portal'; w.connections = 0; if (!S.known_networks.includes(b.ssid)) S.known_networks.push(b.ssid); break; }
-			case 'setup_wifi': S.networks.home.ssid = b.home_ssid; S.networks.shared = {ssid: b.home_ssid + '-home', enabled: false, available: false, exit: 'home', custom_name: false}; S.setup.step = 2; break;
+			case 'install_usb_driver': S.usb_driver.busy = true; setTimeout(() => { S.usb_driver.busy = false; S.usb_driver.installed = true; }, 4000); break;
+			case 'remove_usb_driver': S.usb_driver.busy = true; setTimeout(() => { S.usb_driver.busy = false; S.usb_driver.installed = false; }, 4000); break;
+			case 'erase': load('setup'); S.saved_signins = []; break;
+			case 'join': { const w = S.uplinks.find(u => u.id === (b.uplink || 'wifi')) || S.uplinks[0]; w.ssid = b.ssid; w.secure = !!b.pass; w.state = 'portal'; w.connections = 0; if (!S.known_networks.includes(b.ssid)) S.known_networks.push(b.ssid); break; }
+			case 'setup_wifi': S.networks.home.ssid = b.home_ssid; S.networks.home.hidden = false; S.networks.shared = {ssid: b.home_ssid + '-home', enabled: false, available: false, exit: 'home', custom_name: false, hidden: false}; S.setup.step = 2; break;
 			case 'profile': S.has_profile = true; S.networks.shared.available = true; S.setup.step = Math.max(S.setup.step, 3); break;
 			case 'setup_done': S.setup.step = 4; break;
 			case 'signin': break;
@@ -201,6 +256,69 @@
 			bar.dataset.on = scenario;
 			bar.className = 'demo';
 			bar.innerHTML = '<span>Demo</span>' + Object.entries(scenarios).map(([k, v]) => `<button type="button" data-demo="${k}" aria-pressed="${k === scenario}">${v}</button>`).join('');
+		},
+		openPortal(uplink) {
+			const old = document.getElementById('demo-portal');
+			if (old) old.remove();
+			const u = S.uplinks.find(x => x.id === (uplink || 'wifi')) || S.uplinks[0];
+			const ssid = u.ssid || 'KrisWorld';
+			let remember = true;
+			const wrap = document.createElement('div');
+			wrap.id = 'demo-portal';
+			wrap.style.cssText = 'position:fixed;inset:0;z-index:40;background:#f5f6f8;overflow-y:auto;font-family:-apple-system,BlinkMacSystemFont,"SF Pro Text",system-ui,sans-serif;color:#111;';
+			wrap.innerHTML = `
+				<style>
+				#_smx_bar{position:sticky;top:0;z-index:50;height:44px;padding:0 14px;display:flex;align-items:center;justify-content:space-between;box-sizing:border-box;background:#f2f2f7;color:#000;border-bottom:.5px solid #d1d1d6;font:15px/1 -apple-system,BlinkMacSystemFont,"SF Pro Text",system-ui,sans-serif;}
+				#_smx_l{display:flex;align-items:center;gap:10px;font-weight:500;}
+				#_smx_sw{width:44px;height:26px;border-radius:13px;border:0;background:#d1d1d6;position:relative;padding:0;cursor:pointer;flex:none;transition:background .2s;}
+				#_smx_sw::after{content:"";position:absolute;top:2px;left:2px;width:22px;height:22px;border-radius:50%;background:#fff;box-shadow:0 1px 3px rgba(0,0,0,.22);transition:left .2s;}
+				#_smx_sw[aria-pressed=true]{background:#2fb34d;}
+				#_smx_sw[aria-pressed=true]::after{left:20px;}
+				#_smx_done{border:0;background:none;color:#0a66d6;font:600 16px/1 inherit;padding:8px 0 8px 12px;cursor:pointer;}
+				.air-hero{background:#00266b;color:#fff;padding:24px 20px 28px;border-bottom:4px solid #f2a900;}
+				.air-hero .brand{font-size:12px;letter-spacing:1.8px;text-transform:uppercase;color:#f2a900;font-weight:700;}
+				.air-hero h2{margin:6px 0 4px;font-size:24px;font-weight:600;letter-spacing:-.2px;}
+				.air-hero p{margin:0;font-size:14px;color:rgba(255,255,255,.82);}
+				.air-card{max-width:360px;margin:20px 16px;background:#fff;border-radius:10px;padding:20px;box-shadow:0 2px 10px rgba(0,0,0,.06);}
+				.air-card label{display:block;font-size:13px;font-weight:600;color:#444;margin:14px 0 6px;}
+				.air-card label:first-of-type{margin-top:0;}
+				.air-card input[type=text]{width:100%;box-sizing:border-box;font-size:16px;padding:11px 12px;border:1px solid #cfd4dc;border-radius:8px;background:#fff;color:#111;}
+				.air-card .chk{display:flex;align-items:center;gap:10px;margin:16px 0 18px;font-size:14px;color:#333;font-weight:400;}
+				.air-card .chk input{width:18px;height:18px;accent-color:#00266b;}
+				.air-btn{width:100%;height:46px;border:0;border-radius:8px;background:#00266b;color:#fff;font:600 16px/1 inherit;cursor:pointer;}
+				.air-err{color:#c62a23;font-size:13px;margin:10px 0 0;}
+				</style>
+				<div id="_smx_bar"><div id="_smx_l"><span>Remember Sign-In</span><button id="_smx_sw" type="button" aria-pressed="true" aria-label="Remember Sign-In"></button></div><button id="_smx_done" type="button">Done</button></div>
+				<div class="air-hero"><div class="brand">Inflight Wi-Fi</div><h2>${ssid}</h2><p>Complimentary onboard internet access</p></div>
+				<div class="air-card" id="air-card">
+					<form id="air-form">
+						<label for="air-seat">Seat Number</label>
+						<input id="air-seat" name="seat" type="text" value="14A" placeholder="e.g. 14A" autocomplete="off">
+						<label for="air-last">Last Name</label>
+						<input id="air-last" name="last_name" type="text" value="Tan" placeholder="As on boarding pass" autocomplete="off">
+						<label class="chk"><input id="air-terms" type="checkbox" checked> I agree to the inflight Wi-Fi terms</label>
+						<button class="air-btn" type="submit">Connect to Wi-Fi</button>
+						<div class="air-err" id="air-err"></div>
+					</form>
+				</div>`;
+			document.body.appendChild(wrap);
+			const sw = wrap.querySelector('#_smx_sw');
+			const done = wrap.querySelector('#_smx_done');
+			sw.onclick = () => { remember = !remember; sw.setAttribute('aria-pressed', remember ? 'true' : 'false'); };
+			done.onclick = () => { wrap.remove(); if (window.satmuxRefresh) window.satmuxRefresh(); };
+			wrap.querySelector('#air-form').onsubmit = e => {
+				e.preventDefault();
+				const seat = wrap.querySelector('#air-seat').value.trim();
+				const last = wrap.querySelector('#air-last').value.trim();
+				if (!seat || !last) { wrap.querySelector('#air-err').textContent = 'Enter your seat number and last name.'; return; }
+				u.state = 'online'; u.connections = 6; u.latency_ms = 640; u.remembered = remember;
+				S.latency.now_ms = 640;
+				if (remember && u.ssid && !S.saved_signins.some(x => x.ssid === u.ssid)) {
+					S.saved_signins.unshift({ssid: u.ssid, saved_at: now()});
+				}
+				wrap.remove();
+				if (window.satmuxRefresh) window.satmuxRefresh();
+			};
 		},
 	};
 	document.addEventListener('click', e => {

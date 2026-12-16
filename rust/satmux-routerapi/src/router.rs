@@ -7,6 +7,8 @@ use crate::sys::{jload, jload_obj, Sys};
 use std::net::Ipv4Addr;
 
 pub const PROFILE: &str = "/etc/satmux/profile";
+pub const SIGNIN_DIR: &str = "/etc/satmux/signin";
+pub const TMP: &str = "/tmp";
 pub const ADMIN: &str = "/etc/satmux/admin.json";
 pub const SPEEDTESTS: &str = "/etc/satmux/speedtests.json";
 pub const SESSIONS: &str = "/tmp/satmux-sessions.json";
@@ -16,11 +18,43 @@ pub const DAILY: &str = "/tmp/satmux-daily.json";
 pub const ACCT: &str = "/tmp/satmux-acct.json";
 pub const UPLINK_CACHE: &str = "/tmp/satmux-uplinks.json";
 pub const SPEED_RUN: &str = "/tmp/satmux-speedtest.json";
+pub const USB_DRIVER_RUN: &str = "/tmp/satmux-usb-driver.json";
 pub const LEASES: &str = "/tmp/dhcp.leases";
 /// Satmux Can't Connect: {"state": ok | blocked | direct, ...}
 pub const REACH: &str = "/tmp/satmux-reach.json";
+/// Captive-portal redirect: {"state": off | on | offline}
+pub const PORTAL_STATE: &str = "/tmp/satmux-portal.json";
+/// Redacted recording/replay trace for Diagnostics
+pub const SIGNIN_TRACE: &str = "/tmp/satmux-signin-trace.json";
+/// Per-uplink replay failure count
+pub const SIGNIN_STATE: &str = "/tmp/satmux-signin-state.json";
+/// Known in-flight Wi-Fi networks
+pub const PLANE_WIFI: &str = "/usr/share/satmux/plane-wifi.json";
+/// Per-uplink keepalive & satellite-gap backoff
+pub const PLANE_STATE: &str = "/tmp/satmux-plane-state.json";
+pub const PLANE_KEEPALIVE_URL: &str = "http://connectivitycheck.gstatic.com/generate_204";
+pub const PLANE_KEEPALIVE_S: i64 = 240;
+pub const PLANE_GAP_BASE_BACKOFF: i64 = 60;
+pub const PLANE_GAP_MAX_BACKOFF: i64 = 600;
+pub const PLANE_DESKTOP_UA: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 14_0) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Safari/605.1.15";
+pub const SIGNIN_PROBE_URL: &str = "http://captive.apple.com/hotspot-detect.html";
+pub const SIGNIN_REPLAY_TRIES: i64 = 2;
+pub const SIGNIN_TRACE_MAX: usize = 40;
+pub const ROUTER_HOST: &str = "satmux.router";
+pub const PORTAL_HOST: &str = "portal.satmux.router";
+pub const ROUTER_ORIGIN: &str = "http://satmux.router";
+pub const PORTAL_ORIGIN: &str = "http://portal.satmux.router";
+pub const PORTAL_PROXY_TTL: i64 = 900;
+pub const PORTAL_PROXY_PREFIX: &str = "/satmux/portal";
+pub const PORTAL_PROXY_MAX_HOSTS: usize = 16;
+pub const PORTAL_PROXY_BODY_MAX: usize = 65536;
+pub const SAMPLE_LOCK: &str = "/tmp/satmux-sample.lock";
+const WATCH_INTERVAL: f64 = 5.0;
+const WATCH_WINDOW: f64 = 50.0;
 /// Can't Connect: block, direct <iface>, off
 pub const GUARD: &str = "/usr/libexec/satmux/guard.sh";
+/// Captive-portal redirect: on, offline, off
+pub const PORTAL: &str = "/usr/libexec/satmux/portal.sh";
 /// tried on the relay before Can't Connect
 const RELAY_PORTS: [i64; 3] = [8444, 993, 443];
 /// uplinks in route-metric order (the one carrying traffic first)
@@ -38,7 +72,7 @@ const NFT_ACCT: &str = "satmux_acct";
 /// (network.shared, br-shared, firewall zone shared, wireless satmux_shared_*, satmux.shared).
 // Product and vendor defaults (not internal addresses): the -home network's fixed subnet, and the LAN
 // address GL.iNet routers ship with.
-const SHARED_NET: &str = "192.168.10.1";
+pub const SHARED_NET: &str = "192.168.10.1";
 const GL_LAN_IP: &str = "192.168.8.1";
 // OpenWrt's LAN interface and its DHCP pool (uci sections named "lan", not host names)
 const LAN_IP: &str = "network.lan.ipaddr"; // gitleaks:allow
@@ -48,7 +82,10 @@ const DHCP_LIMIT: &str = "dhcp.lan.limit"; // gitleaks:allow
 /// dBm for our own networks: a few rows, not the cabin.
 /// wifi reload, then our networks checked (and started again if a radio failed to)
 pub const WIFI_RELOAD: &str = "/usr/libexec/satmux/wifi-reload.sh";
+pub const USB_DRIVER: &str = "/usr/libexec/satmux/usb-wifi-driver.sh";
 pub const AP_TXPOWER: i64 = 12;
+pub const AP_TXPOWER_SHORT: i64 = 4;
+pub const AP_TXPOWER_MIN: i64 = 1;
 pub const SESSION_S: i64 = 7 * 86400;
 /// Characters of a new -home password (no 0/o, 1/l/i).
 const PASS_CHARS: &[u8] = b"abcdefghjkmnpqrstuvwxyz23456789";
@@ -231,7 +268,7 @@ fn check_pass(v: Option<&Value>, required: bool) -> R<()> {
     }
 }
 
-fn check_ssid(v: Option<&Value>) -> R<()> {
+pub(crate) fn check_ssid(v: Option<&Value>) -> R<()> {
     match v.and_then(Value::as_str) {
         Some(s) if !s.trim().is_empty() => {
             if s.len() > 32 {
@@ -241,6 +278,25 @@ fn check_ssid(v: Option<&Value>) -> R<()> {
             }
         }
         _ => err("Enter a name."),
+    }
+}
+
+pub fn iphone_preset(first_name: Option<&str>) -> Option<String> {
+    let name = first_name.map(str::trim).unwrap_or("");
+    if name.is_empty() {
+        return None;
+    }
+    let suffix = "’s iPhone"; // as an iPhone names its hotspot
+    let max_name = 27 - suffix.len();
+    let mut end = name.len().min(max_name);
+    while end > 0 && !name.is_char_boundary(end) {
+        end -= 1;
+    }
+    let trimmed = name[..end].trim_end();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(format!("{trimmed}{suffix}"))
     }
 }
 
@@ -384,6 +440,7 @@ pub fn follow_name(base: &str, slug: &str) -> String {
 
 /// The uplink carrying traffic.
 pub struct Uplink {
+    pub id: String,
     pub iface: String,
     pub dev: String,
     /// changes when the uplink network does (another uplink, or Wi-Fi joined to another network)
@@ -410,7 +467,9 @@ impl Lan {
 
 pub struct Ssids {
     pub home: Value,
+    pub home_hidden: bool,
     pub shared: Value,
+    pub shared_hidden: bool,
     pub shared_enabled: bool,
     pub sta: Option<Obj>,
     pub sta2: Option<Obj>,
@@ -432,6 +491,14 @@ pub struct Known {
 pub struct Login {
     pub dev: String,
     pub seconds: i64,
+    pub uplink: Option<String>,
+}
+
+pub struct UsbDriverCheck {
+    pub supported: bool,
+    pub installed: bool,
+    pub needs_driver: bool,
+    pub reason: String,
 }
 
 // ---------------------------------------------------------------- the API
@@ -821,7 +888,9 @@ impl Router<'_> {
     pub fn ssids(&self) -> Ssids {
         let mut out = Ssids {
             home: Value::Null,
+            home_hidden: false,
             shared: Value::Null,
+            shared_hidden: false,
             shared_enabled: false,
             sta: None,
             sta2: None,
@@ -830,12 +899,16 @@ impl Router<'_> {
             let Some(sec) = sec.as_obj() else { continue };
             let sname = sec_name(name);
             let ssid = sec.get("ssid").cloned().unwrap_or(Value::Null);
-            if sname.starts_with("satmux_home_") && out.home == Value::Null {
-                out.home = ssid;
+            if sname.starts_with("satmux_home_") {
+                if out.home == Value::Null {
+                    out.home = ssid;
+                }
+                out.home_hidden = out.home_hidden || sec.str("hidden") == "1";
             } else if sname.starts_with("satmux_shared_") {
                 if !out.shared.truthy() {
                     out.shared = ssid;
                 }
+                out.shared_hidden = out.shared_hidden || sec.str("hidden") == "1";
                 out.shared_enabled = out.shared_enabled
                     || sec.get("disabled").is_none_or(|d| d.as_str() != Some("1"));
             } else if sname == "satmux_sta" {
@@ -845,6 +918,65 @@ impl Router<'_> {
             }
         }
         out
+    }
+
+    /// Phone-hotspot-style Wi-Fi name suggestions for this router.
+    pub fn name_presets(&self, first_name: Option<&str>) -> Vec<String> {
+        let seed = format!("satmux-ap:{}", self.serial());
+        let h = crypto::sha256(seed.as_bytes());
+        let digits = (((h[0] as u16) << 8) | (h[1] as u16)) % 10000;
+        let mut out = vec![
+            "Pixel 9".to_string(),
+            "Galaxy S24".to_string(),
+            format!("AndroidAP_{digits:04}"),
+        ];
+        if let Some(iphone) = iphone_preset(first_name) {
+            out.push(iphone);
+        }
+        out
+    }
+
+    /// Wi-Fi Range setting: "normal" (default) or "short".
+    pub fn wifi_range(&self) -> &'static str {
+        if self.opt("satmux.main.wifi_range", "") == "short" {
+            "short"
+        } else {
+            "normal"
+        }
+    }
+
+    /// Low transmit power for Short Wi-Fi Range, clamped to the radio's hardware limits.
+    pub fn short_txpower(&self, radio: &str) -> i64 {
+        let arg = json::dumps(&Value::Obj(obj! {"device" => radio}));
+        let (rc, out) = self
+            .s
+            .run(&["ubus", "call", "iwinfo", "txpowerlist", &arg], None, 5.0);
+        if rc == 0 && !out.is_empty() {
+            if let Ok(doc) = json::loads(&out) {
+                if let Some(rows) = doc
+                    .as_obj()
+                    .and_then(|o| o.get("results"))
+                    .and_then(Value::as_list)
+                {
+                    let mut vals: Vec<i64> = rows
+                        .iter()
+                        .filter_map(Value::as_obj)
+                        .filter_map(|o| o.get("dbm").and_then(Value::num))
+                        .map(|n| n as i64)
+                        .filter(|&v| v >= AP_TXPOWER_MIN)
+                        .collect();
+                    vals.sort_unstable();
+                    vals.dedup();
+                    if let Some(&best) = vals
+                        .iter()
+                        .min_by_key(|&&v| ((v - AP_TXPOWER_SHORT).abs(), v))
+                    {
+                        return best;
+                    }
+                }
+            }
+        }
+        AP_TXPOWER_SHORT
     }
 
     /// The built-in radios (they serve our networks and the main Wi-Fi uplink).
@@ -896,24 +1028,28 @@ impl Router<'_> {
     }
 
     /// Our networks go on the radio the uplink doesn't use: 5 GHz while the uplink is on 2.4 GHz (or
-    /// not joined), 2.4 GHz when it is on 5 GHz. Low power there; full power for the uplink.
+    /// not joined), 2.4 GHz when it is on 5 GHz. In Short Wi-Fi Range, our networks stay on 5 GHz only
+    /// (2.4 GHz APs disabled; the 2.4 GHz radio may still be used as an uplink station) at lower power.
     pub fn place_aps(&self, sta: Option<&str>) {
         let radios = self.radios();
         if radios.is_empty() {
             return;
         }
         let w = self.s.uci_show("wireless");
-        let ap = match sta {
-            Some(st) if radios.len() > 1 && radios.iter().any(|r| r == st) => radios
-                .iter()
-                .find(|r| *r != st)
-                .cloned()
-                .unwrap_or_default(),
-            _ => radios
-                .iter()
-                .find(|r| self.radio_band(r) == 5)
-                .unwrap_or(&radios[0])
-                .clone(),
+        let short = self.wifi_range() == "short";
+        let radio5 = radios.iter().find(|r| self.radio_band(r) == 5).cloned();
+        // Short prefers 5 GHz, but never the uplink's radio: that one keeps full power
+        let ap = if short && radio5.is_some() && radio5.as_deref() != sta {
+            radio5.clone().unwrap_or_default()
+        } else {
+            match sta {
+                Some(st) if radios.len() > 1 && radios.iter().any(|r| r == st) => radios
+                    .iter()
+                    .find(|r| *r != st)
+                    .cloned()
+                    .unwrap_or_default(),
+                _ => radio5.unwrap_or_else(|| radios[0].clone()),
+            }
         };
         // Airplane Mode (the side switch) turns them off too; the uplink and Ethernet stay up
         let on = self.flag("satmux.main.wifi", true) && !self.flag("satmux.main.airplane", false);
@@ -931,10 +1067,35 @@ impl Router<'_> {
                 .and_then(Value::as_obj)
                 .is_some_and(|s| s.get("txpower").is_some());
             if *r == ap && Some(r.as_str()) != sta {
-                self.set(&format!("wireless.{r}.txpower={AP_TXPOWER}"));
+                let tx = if short {
+                    self.short_txpower(r)
+                } else {
+                    AP_TXPOWER
+                };
+                self.set(&format!("wireless.{r}.txpower={tx}"));
             } else if has_power {
                 self.s.uci(&["delete", &format!("wireless.{r}.txpower")]);
             }
+        }
+    }
+
+    /// Apply persisted satmux.main.wifi_range on boot/init; commit and reload only if changed.
+    pub fn apply_wifi_range(&self) -> bool {
+        let before = self.s.uci_show("wireless");
+        if !before
+            .iter()
+            .any(|(k, _)| k.starts_with("wireless.satmux_home_"))
+        {
+            return false;
+        }
+        self.place_aps(self.sta_radio().as_deref());
+        let after = self.s.uci_show("wireless");
+        if after != before {
+            self.commit(&["wireless"]);
+            self.s.spawn(&[WIFI_RELOAD]);
+            true
+        } else {
+            false
         }
     }
 
@@ -955,7 +1116,7 @@ impl Router<'_> {
     }
 
     // ---- uplinks: what each one is doing, checked like an iPhone does, cached for 15 s
-    fn iface_device(&self, iface: &str) -> (Option<String>, bool) {
+    pub(crate) fn iface_device(&self, iface: &str) -> (Option<String>, bool) {
         let (rc, out) = self.s.run(
             &[
                 "ubus",
@@ -1009,7 +1170,40 @@ impl Router<'_> {
         }
     }
 
+    pub fn usb_driver_check(&self) -> UsbDriverCheck {
+        let (rc, out) = self.s.run(&[USB_DRIVER, "check"], None, 20.0);
+        if rc == 0 {
+            if let Ok(Value::Obj(doc)) = json::loads(&out) {
+                return UsbDriverCheck {
+                    supported: doc.get("supported").is_some_and(Value::truthy),
+                    installed: doc.get("installed").is_some_and(Value::truthy),
+                    needs_driver: doc.get("needs_driver").is_some_and(Value::truthy),
+                    reason: doc
+                        .get("reason")
+                        .filter(|v| v.truthy())
+                        .map(Value::py_str)
+                        .unwrap_or_default(),
+                };
+            }
+        }
+        UsbDriverCheck {
+            supported: false,
+            installed: false,
+            needs_driver: false,
+            reason: String::new(),
+        }
+    }
+
+    pub fn usb_driver_busy(&self) -> bool {
+        let st = jload_obj(self.s, USB_DRIVER_RUN);
+        st.get("busy").is_some_and(Value::truthy) && num(&st, "t", 0.0) > self.s.now() - 600.0
+    }
+
     pub fn uplinks(&self, fresh: bool) -> R<Value> {
+        self.uplinks_with(fresh, None)
+    }
+
+    fn uplinks_with(&self, fresh: bool, drv: Option<&UsbDriverCheck>) -> R<Value> {
         let cache = jload_obj(self.s, UPLINK_CACHE);
         if !fresh && num(&cache, "t", 0.0) > self.s.now() - 15.0 {
             return cache.get("uplinks").cloned().ok_or_else(internal);
@@ -1018,13 +1212,32 @@ impl Router<'_> {
         let ssids = self.ssids();
         let usb = self.usb_radio();
         let status = jload_obj(self.s, STATUS);
+        let now = self.s.now();
+        let plane_st = self.plane_state();
         let mut out: Vec<Obj> = Vec::new();
         for (uid, kind, iface) in UPLINKS {
             if uid == "wifi2" && usb.is_none() {
+                let checked;
+                let d = match drv {
+                    Some(d) => d,
+                    None => {
+                        checked = self.usb_driver_check();
+                        &checked
+                    }
+                };
+                if d.needs_driver {
+                    out.push(obj! {
+                        "id" => "wifi2", "kind" => "wifi", "state" => "down",
+                        "ssid" => "", "secure" => false, "connections" => 0i64,
+                        "needs_driver" => true,
+                    });
+                }
                 continue;
             }
             let (dev, up) = self.iface_device(iface);
             let mut u = obj! {"id" => uid, "kind" => kind, "state" => "down"};
+            let mut plane: Option<Obj> = None;
+            let mut ssid_str = String::new();
             if kind == "wifi" {
                 let sta = if uid == "wifi2" {
                     &ssids.sta2
@@ -1033,13 +1246,23 @@ impl Router<'_> {
                 }
                 .clone()
                 .unwrap_or_default();
-                u.set("ssid", sta.get("ssid").cloned().unwrap_or("".into()));
+                let ssid_val = sta.get("ssid").cloned().unwrap_or("".into());
+                ssid_str = ssid_val.as_str().unwrap_or("").to_string();
+                let remembered = !ssid_str.is_empty() && self.has_signin(&ssid_str);
+                u.set("ssid", ssid_val);
                 u.set(
                     "secure",
                     sta.get("encryption")
                         .is_some_and(|e| e.as_str() != Some("none")),
                 );
                 u.set("connections", 0i64);
+                u.set("remembered", remembered);
+                plane = self.plane_wifi(&ssid_str);
+                if let Some(ref p) = plane {
+                    u.set("airline", p.str("airline").to_string());
+                    let pk = p.str("kind");
+                    u.set("plane_kind", if pk.is_empty() { "internet" } else { pk });
+                }
             }
             if kind == "phone" {
                 u.set("name", self.opt("satmux.main.phone_name", "Phone"));
@@ -1054,25 +1277,38 @@ impl Router<'_> {
             }
             let dev = dev.filter(|d| !d.is_empty());
             if let (Some(d), true) = (&dev, up) {
-                let state = self.captive(d);
-                u.set("state", state);
-                let carriers = status
-                    .get("uplinks")
-                    .and_then(Value::as_obj)
-                    .and_then(|x| x.get(d))
-                    .filter(|x| x.truthy())
-                    .and_then(Value::as_obj)
-                    .and_then(|x| x.get("carriers").cloned())
-                    .unwrap_or(Value::Int(0));
-                u.set("connections", carriers);
-                if state == "online" {
-                    if let Some(rtt) = status.get("rtt_ms").filter(|v| v.truthy()) {
-                        u.set("latency_ms", rtt.clone());
+                if plane
+                    .as_ref()
+                    .is_some_and(|p| p.str("kind") == "intranet-only")
+                {
+                    u.set("state", "intranet");
+                } else if plane.is_some()
+                    && crate::plane::in_plane_gap(&plane_st, uid, &ssid_str, now)
+                {
+                    u.set("state", "down");
+                    u.set("satellite_gap", true);
+                } else {
+                    self.clear_offline_dns()?;
+                    let state = self.captive(d);
+                    u.set("state", state);
+                    let carriers = status
+                        .get("uplinks")
+                        .and_then(Value::as_obj)
+                        .and_then(|x| x.get(d))
+                        .filter(|x| x.truthy())
+                        .and_then(Value::as_obj)
+                        .and_then(|x| x.get("carriers").cloned())
+                        .unwrap_or(Value::Int(0));
+                    u.set("connections", carriers);
+                    if state == "online" {
+                        if let Some(rtt) = status.get("rtt_ms").filter(|v| v.truthy()) {
+                            u.set("latency_ms", rtt.clone());
+                        }
                     }
                 }
             }
             if let Some(l) = &login {
-                if dev.as_deref() == Some(l.dev.as_str()) {
+                if dev.as_deref() == Some(l.dev.as_str()) || l.uplink.as_deref() == Some(uid) {
                     u.set("state", "login");
                 }
             }
@@ -1105,10 +1341,17 @@ impl Router<'_> {
             .s
             .run(&["/usr/libexec/satmux/login.sh", "--status"], None, 20.0);
         let parts: Vec<&str> = out.split_whitespace().collect();
-        if rc == 0 && parts.len() == 2 {
+        if rc == 0 && (parts.len() == 2 || parts.len() == 3) {
+            let uplink = parts.get(2).and_then(|iface| {
+                UPLINKS
+                    .iter()
+                    .find(|(_, _, i)| i == iface)
+                    .map(|(u, _, _)| (*u).to_string())
+            });
             return Ok(Some(Login {
                 dev: parts[0].to_string(),
                 seconds: py_int(&Value::from(parts[1]))?,
+                uplink,
             }));
         }
         Ok(None)
@@ -1203,6 +1446,7 @@ impl Router<'_> {
                 );
             }
             return Some(Uplink {
+                id: uid.to_string(),
                 iface: iface.to_string(),
                 dev,
                 key,
@@ -1264,11 +1508,149 @@ impl Router<'_> {
         Ok(())
     }
 
-    /// Every minute (cron). No carrier for a minute while the uplink reaches the internet (not a
-    /// login page) and no relay port answers: Can't Connect. Web pages go to the router page and
-    /// nothing else leaves, until Try Again, carriers come back, or Use Without Satmux (which lasts
-    /// until the uplink network changes).
+    // ---- captive-portal redirect: open the router page by itself when offline or sign-in needed
+    pub fn portal_state(&self) -> String {
+        jload_obj(self.s, PORTAL_STATE)
+            .get("state")
+            .and_then(Value::as_str)
+            .unwrap_or("off")
+            .to_string()
+    }
+
+    fn set_portal(&self, want: &'static str) -> R<&'static str> {
+        if self.portal_state() == want {
+            return Ok(want);
+        }
+        self.s.write(
+            PORTAL_STATE,
+            &json::dumps(&Value::Obj(obj! {"state" => want})),
+            0o644,
+        )?;
+        self.s.spawn(&[PORTAL, want]);
+        Ok(want)
+    }
+
+    /// Drop offline dnsmasq check-host entries before probing an uplink that just came up.
+    pub(crate) fn clear_offline_dns(&self) -> R<()> {
+        if self.portal_state() == "offline" {
+            self.s.run(&[PORTAL, "on"], None, 20.0);
+            self.s.write(
+                PORTAL_STATE,
+                &json::dumps(&Value::Obj(obj! {"state" => "on"})),
+                0o644,
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Turn the captive-portal redirect on when offline or an uplink needs sign-in, and off
+    /// when online, in Can't Connect (guard.sh handles that), Use Without Satmux, or login mode.
+    pub fn sync_portal(&self, fresh: bool) -> R<&'static str> {
+        self.sync_portal_with(fresh, &[])
+    }
+
+    pub fn sync_portal_with(
+        &self,
+        fresh: bool,
+        probed: &[(String, &'static str)],
+    ) -> R<&'static str> {
+        let now = self.s.now();
+        if matches!(
+            self.reach().get("state").and_then(Value::as_str),
+            Some("blocked" | "direct")
+        ) {
+            return self.set_portal("off");
+        }
+        if self.login_status()?.is_some() {
+            return self.set_portal("off");
+        }
+        let status = jload_obj(self.s, STATUS);
+        if num(&status, "time", 0.0) > now - 10.0
+            && status.get("carriers").is_some_and(Value::truthy)
+        {
+            return self.set_portal("off");
+        }
+        let usb = self.usb_radio();
+        let mut up_list: Vec<(&str, String)> = Vec::new();
+        for (uid, _, iface) in UPLINKS {
+            if uid == "wifi2" && usb.is_none() {
+                continue;
+            }
+            let (dev, up) = self.iface_device(iface);
+            if let (Some(d), true) = (dev.filter(|d| !d.is_empty()), up) {
+                up_list.push((uid, d));
+            }
+        }
+        if up_list.is_empty() {
+            return self.set_portal("offline");
+        }
+        self.clear_offline_dns()?;
+        let mut states: Option<Vec<String>> = None;
+        if !fresh {
+            let cache = jload_obj(self.s, UPLINK_CACHE);
+            if num(&cache, "t", 0.0) > now - 15.0 {
+                if let Some(list) = cache.get("uplinks").and_then(Value::as_list) {
+                    states = Some(
+                        list.iter()
+                            .filter_map(Value::as_obj)
+                            .map(|u| u.str("state").to_string())
+                            .collect(),
+                    );
+                }
+            }
+        }
+        let states = states.unwrap_or_else(|| {
+            let plane_st = self.plane_state();
+            let mut res = Vec::with_capacity(up_list.len());
+            for (uid, d) in &up_list {
+                if let Some((_, s)) = probed.iter().find(|(u, _)| u == uid) {
+                    res.push((*s).to_string());
+                    continue;
+                }
+                if *uid == "wifi" || *uid == "wifi2" {
+                    let sec = if *uid == "wifi2" {
+                        "satmux_sta2"
+                    } else {
+                        "satmux_sta"
+                    };
+                    let ssid = self.opt(&format!("wireless.{sec}.ssid"), "");
+                    if let Some(plane) = self.plane_wifi(&ssid) {
+                        if plane.str("kind") == "intranet-only" {
+                            res.push("intranet".to_string());
+                            continue;
+                        }
+                        if crate::plane::in_plane_gap(&plane_st, uid, &ssid, now) {
+                            res.push("gap".to_string());
+                            continue;
+                        }
+                    }
+                }
+                res.push(self.captive(d).to_string());
+            }
+            res
+        });
+        if states.iter().any(|s| s == "online" || s == "standby") {
+            return self.set_portal("off");
+        }
+        if !states.is_empty() && states.iter().all(|s| s == "gap") {
+            return self.set_portal("off");
+        }
+        self.set_portal("on")
+    }
+
+    /// Every minute (cron). Auto-joins known plane Wi-Fi when Wi-Fi uplinks are down, maintains
+    /// plane mode (keepalives, satellite-gap backoff), checks Can't Connect, replays saved
+    /// captive-portal sign-ins on drop and updates the captive-portal redirect.
     pub fn watch(&self) -> R<&'static str> {
+        let _ = self.auto_join_plane()?;
+        let probed = self.plane_maintain()?;
+        let res = self.watch_reach(&probed)?;
+        self.auto_signin_with(&probed)?;
+        let _ = self.sync_portal_with(true, &probed)?;
+        Ok(res)
+    }
+
+    fn watch_reach(&self, probed: &[(String, &'static str)]) -> R<&'static str> {
         let now = self.s.now();
         let reach = self.reach();
         let state = reach.get("state").and_then(Value::as_str).unwrap_or("ok");
@@ -1303,6 +1685,41 @@ impl Router<'_> {
         if !fresh {
             return Ok("ok");
         }
+        let mut active_up: Option<Uplink> = None;
+        if !self.plane_wifi_entries().is_empty() {
+            active_up = self.active_uplink();
+            if let Some(ref up) = active_up {
+                if up.id == "wifi" || up.id == "wifi2" {
+                    let sec = if up.id == "wifi2" {
+                        "satmux_sta2"
+                    } else {
+                        "satmux_sta"
+                    };
+                    let up_ssid = self.opt(&format!("wireless.{sec}.ssid"), "");
+                    if let Some(plane) = self.plane_wifi(&up_ssid) {
+                        if plane.str("kind") == "intranet-only" {
+                            return Ok("ok");
+                        }
+                        let is_gap = probed
+                            .iter()
+                            .find(|(u, _)| u == &up.id)
+                            .is_some_and(|(_, s)| *s == "gap")
+                            || crate::plane::in_plane_gap(
+                                &self.plane_state(),
+                                &up.id,
+                                &up_ssid,
+                                now,
+                            );
+                        if is_gap {
+                            if reach.contains("zero_since") {
+                                self.set_reach(obj! {"state" => "ok"})?;
+                            }
+                            return Ok("ok");
+                        }
+                    }
+                }
+            }
+        }
         let Some(zero) = reach.get("zero_since").and_then(Value::num) else {
             self.set_reach(obj! {"state" => "ok", "zero_since" => now})?;
             return Ok("ok");
@@ -1310,15 +1727,47 @@ impl Router<'_> {
         if now - zero < 50.0 {
             return Ok("ok");
         }
-        let Some(up) = self.active_uplink() else {
+        let Some(up) = active_up.or_else(|| self.active_uplink()) else {
             return Ok("ok");
         };
-        if self.captive(&up.dev) != "online" || self.relay_reachable(&up.dev) {
+        let cap = probed
+            .iter()
+            .find(|(u, _)| u == &up.id)
+            .map(|(_, s)| *s)
+            .unwrap_or_else(|| self.captive(&up.dev));
+        if cap != "online" || self.relay_reachable(&up.dev) {
             return Ok("ok");
         }
         self.set_reach(obj! {"state" => "blocked", "since" => now, "uplink" => up.key})?;
+        self.set_portal("off")?;
         self.s.spawn(&[GUARD, "block"]);
         Ok("blocked")
+    }
+
+    /// Per-minute cron run: latency, saved round trips and Can't Connect. While blocked, keep
+    /// checking every 5 s for ~50 s so recovery clears within seconds; a lock stops overlapping runs.
+    pub fn sample_run(&self) -> R<Option<&'static str>> {
+        if !self.s.try_lock(SAMPLE_LOCK) {
+            return Ok(None);
+        }
+        let res = (|| -> R<&'static str> {
+            let start = self.s.now();
+            self.sample()?;
+            let mut state = self.watch()?;
+            let mut slept = 0.0;
+            while state == "blocked" && slept < WATCH_WINDOW {
+                let elapsed = self.s.now() - start;
+                if !(0.0..WATCH_WINDOW).contains(&elapsed) {
+                    break;
+                }
+                self.s.sleep(WATCH_INTERVAL);
+                slept += WATCH_INTERVAL;
+                state = self.watch()?;
+            }
+            Ok(state)
+        })();
+        self.s.unlock(SAMPLE_LOCK);
+        res.map(Some)
     }
 
     /// The side switch (airplane.sh): Airplane Mode turns our networks off; the Wi-Fi uplink and
@@ -1717,7 +2166,8 @@ impl Router<'_> {
         let status = jload_obj(self.s, STATUS);
         let fresh = num(&status, "time", 0.0) > self.s.now() - 10.0;
         let login = self.login_status()?;
-        let uplinks = self.uplinks(false)?;
+        let drv = self.usb_driver_check();
+        let uplinks = self.uplinks_with(false, Some(&drv))?;
         let (_, daily) = self.sample()?;
         let speed = jload_obj(self.s, SPEED_RUN);
         let running = speed.get("running").is_some_and(Value::truthy)
@@ -1734,16 +2184,55 @@ impl Router<'_> {
             Value::Null
         };
         let has_profile = self.s.read(PROFILE).is_some_and(|p| !p.is_empty());
-        let login = login.map_or(Value::Null, |l| {
-            Value::Obj(obj! {"uplink" => "wifi", "seconds" => l.seconds})
-        });
+        let login = match login {
+            None => Value::Null,
+            Some(l) => {
+                let mut uid = l.uplink.or_else(|| {
+                    uplinks
+                        .as_list()
+                        .and_then(|list| {
+                            list.iter()
+                                .filter_map(Value::as_obj)
+                                .find(|u| u.str("state") == "login")
+                                .map(|u| u.str("id").to_string())
+                        })
+                        .filter(|s| !s.is_empty())
+                });
+                if uid.is_none() {
+                    for (u_id, _, iface) in UPLINKS {
+                        if u_id == "wifi2" && self.usb_radio().is_none() {
+                            continue;
+                        }
+                        let (dev, _) = self.iface_device(iface);
+                        if dev.as_deref().is_some_and(|d| !d.is_empty() && d == l.dev) {
+                            uid = Some(u_id.to_string());
+                            break;
+                        }
+                    }
+                }
+                Value::Obj(
+                    obj! {"uplink" => uid.unwrap_or_else(|| "wifi".into()), "seconds" => l.seconds},
+                )
+            }
+        };
+        let usb_driver = obj! {
+            "supported" => drv.supported,
+            "installed" => drv.installed,
+            "busy" => self.usb_driver_busy(),
+        };
         let networks = obj! {
-            "home" => obj! {"ssid" => if w.home.truthy() { w.home.clone() } else { format!("satmux-{suf}").into() }, "enabled" => true},
+            "home" => obj! {"ssid" => if w.home.truthy() { w.home.clone() } else { format!("satmux-{suf}").into() }, "enabled" => true, "hidden" => w.home_hidden},
             // the second network: only with a home connection; named after the main one and its exit
             // until given a name of its own
             "shared" => obj! {"ssid" => self.shared_ssid(), "available" => self.has_home(), "enabled" => w.shared_enabled && self.has_home(),
-                              "exit" => self.shared_exit(), "custom_name" => self.custom_name()},
+                              "exit" => self.shared_exit(), "custom_name" => self.custom_name(), "hidden" => w.shared_hidden},
         };
+        let name_presets = Value::List(
+            self.name_presets(None)
+                .into_iter()
+                .map(Value::from)
+                .collect(),
+        );
         let devices = self.devices()?;
         let lan = self.lan_info()?.to_value();
         let version = self
@@ -1754,11 +2243,14 @@ impl Router<'_> {
             .to_string();
         let settings = obj! {
             "use_phone" => self.flag("satmux.main.use_phone", true), "join_known" => self.flag("satmux.main.join_known", true),
+            "join_plane" => self.flag("satmux.main.join_plane", true),
+            "wifi_range" => self.wifi_range(),
             "auto_update" => self.flag("satmux.main.auto_update", true), "vpn" => self.flag("satmux.main.vpn", true),
             "version" => if version.is_empty() { "0.0.0".to_string() } else { version },
             "update_checked" => Value::Null, "update_available" => Value::Null,
         };
         let known = self.known_networks();
+        let saved_signins = self.saved_signins();
         let latency = self.latency()?;
         let stats = self.stats(&daily);
         let speedtest = obj! {
@@ -1789,9 +2281,9 @@ impl Router<'_> {
             "setup" => setup, "mode" => mode, "exit" => exit, "has_profile" => has_profile,
             "wifi" => self.flag("satmux.main.wifi", true), "airplane" => self.flag("satmux.main.airplane", false),
             "reach" => self.reach_state(), "reach_vpn" => self.reach_vpn(), "vpns" => self.router_vpns_value(),
-            "login" => login, "uplinks" => uplinks,
-            "networks" => networks, "exits" => self.exits_value(), "devices" => Value::List(devices), "lan" => lan, "settings" => settings,
-            "known_networks" => Value::List(known), "latency" => latency, "stats" => stats, "speedtest" => speedtest, "diag" => diag,
+            "login" => login, "uplinks" => uplinks, "usb_driver" => usb_driver,
+            "networks" => networks, "name_presets" => name_presets, "exits" => self.exits_value(), "devices" => Value::List(devices), "lan" => lan, "settings" => settings,
+            "known_networks" => Value::List(known), "saved_signins" => saved_signins, "latency" => latency, "stats" => stats, "speedtest" => speedtest, "diag" => diag,
         })
     }
 
@@ -2219,8 +2711,14 @@ impl Router<'_> {
         }
         let mut nets: Vec<(f64, Obj)> = seen.0.into_iter().map(|(_, v)| v).collect();
         for (_, n) in nets.iter_mut() {
-            let b = bands.get(n.str("ssid")).copied().unwrap_or(0);
+            let ssid = n.str("ssid").to_string();
+            let b = bands.get(&ssid).copied().unwrap_or(0);
             n.set("band", Value::Int(if b & 1 != 0 { 2 } else { 5 }));
+            if let Some(plane) = self.plane_wifi(&ssid) {
+                n.set("airline", plane.str("airline").to_string());
+                let pk = plane.str("kind");
+                n.set("plane_kind", if pk.is_empty() { "internet" } else { pk });
+            }
         }
         nets.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
         Value::Obj(
@@ -2235,6 +2733,9 @@ impl Router<'_> {
         if action == "shared" {
             return self.a_shared(b);
         }
+        if action == "portal_start" {
+            return self.a_portal_start(b);
+        }
         match action {
             "mode" => self.a_mode(b),
             "login" => self.a_login(b),
@@ -2245,6 +2746,7 @@ impl Router<'_> {
             "device" => self.a_device(b),
             "forget" => self.a_forget(b),
             "forget_network" => self.a_forget_network(b),
+            "forget_signin" => self.a_forget_signin(b),
             "lan" => self.a_lan(b),
             "password" => self.set_password(b.get("password")),
             "restart" => {
@@ -2252,6 +2754,7 @@ impl Router<'_> {
                 Ok(())
             }
             "erase" => {
+                self.clear_all_signins();
                 self.s
                     .spawn(&["sh", "-c", "sleep 2; firstboot -y && reboot"]);
                 Ok(())
@@ -2266,6 +2769,8 @@ impl Router<'_> {
                 Ok(())
             }
             "speedtest" => self.a_speedtest(),
+            "install_usb_driver" => self.a_install_usb_driver(),
+            "remove_usb_driver" => self.a_remove_usb_driver(),
             "shared_exit" => self.a_shared_exit(b),
             "try_again" => self.a_try_again(),
             "use_direct" => self.a_use_direct(),
@@ -2300,6 +2805,11 @@ impl Router<'_> {
         let Some((_, _, iface)) = UPLINKS.iter().find(|(u, _, _)| Some(*u) == up) else {
             return err("Unknown connection.");
         };
+        if let Some(u) = up {
+            if u == "wifi" || u == "wifi2" {
+                self.portal_proxy_close(u);
+            }
+        }
         let (rc, out) = self
             .s
             .run(&["/usr/libexec/satmux/login.sh", iface, "5"], None, 20.0);
@@ -2312,18 +2822,36 @@ impl Router<'_> {
             });
         }
         self.s.write(UPLINK_CACHE, "{}", 0o644)?;
+        self.set_portal("off")?;
         Ok(())
     }
 
     fn a_login_stop(&self) -> R<()> {
+        self.portal_proxy_close("wifi");
+        self.portal_proxy_close("wifi2");
         self.s
             .run(&["/usr/libexec/satmux/login.sh", "--stop"], None, 20.0);
         self.s.write(UPLINK_CACHE, "{}", 0o644)?;
+        self.sync_portal(true)?;
         Ok(())
     }
 
     fn a_settings(&self, b: &Obj) -> R<()> {
-        for k in ["use_phone", "join_known", "auto_update", "vpn"] {
+        let wifi_range = if let Some(v) = b.get("wifi_range") {
+            match v.as_str() {
+                Some(s @ ("normal" | "short")) => Some(s),
+                _ => return err("Unknown Wi-Fi range."),
+            }
+        } else {
+            None
+        };
+        for k in [
+            "use_phone",
+            "join_known",
+            "join_plane",
+            "auto_update",
+            "vpn",
+        ] {
             if let Some(v) = b.get(k) {
                 self.set(&format!(
                     "satmux.main.{k}={}",
@@ -2331,7 +2859,15 @@ impl Router<'_> {
                 ));
             }
         }
+        if let Some(wr) = wifi_range {
+            self.set(&format!("satmux.main.wifi_range={wr}"));
+        }
         self.commit(&["satmux"]);
+        if wifi_range.is_some() {
+            self.place_aps(self.sta_radio().as_deref());
+            self.commit(&["wireless"]);
+            self.s.spawn(&[WIFI_RELOAD]);
+        }
         if b.get("vpn").is_some() {
             // the router's UDP and VPN rules (uci only now)
             self.s.spawn(&["/etc/init.d/satmux", "restart"]);
@@ -2406,20 +2942,29 @@ impl Router<'_> {
         else {
             return err("Unknown network.");
         };
-        // the main network's name and password, or the second network's name and password. The second
+        // the main network's name, password or hidden flag, or the second network's. The second
         // network's name follows the main one and its exit until it is given a name of its own; typing
         // the followed name again makes it follow.
-        let named = net == "home" || b.get("ssid").is_some_and(|v| *v != Value::Null);
+        let hidden = b
+            .get("hidden")
+            .filter(|v| **v != Value::Null)
+            .map(Value::truthy);
+        let has_ssid = b.get("ssid").is_some_and(|v| *v != Value::Null);
+        let named = if hidden.is_some() {
+            has_ssid
+        } else {
+            net == "home" || has_ssid
+        };
         if named {
             check_ssid(b.get("ssid"))?;
         }
-        if net == "home" && b.str("ssid").trim().len() > 27 {
+        if net == "home" && named && b.str("ssid").trim().len() > 27 {
             return err("Name too long."); // room for "-home"
         }
-        check_pass(b.get("pass"), !named)?;
+        check_pass(b.get("pass"), !named && hidden.is_none())?;
         let w = self.s.uci_show("wireless");
         let ssid = named.then(|| b.str("ssid").trim().to_string());
-        let shared_ssid = if net == "home" && !self.custom_name() {
+        let shared_ssid = if net == "home" && named && !self.custom_name() {
             Some(self.follow_ssid(ssid.as_deref(), None))
         } else if net == "shared" {
             ssid.clone()
@@ -2439,6 +2984,14 @@ impl Router<'_> {
             if let Some(p) = &pass {
                 self.set(&format!("wireless.satmux_{net}_{r}.key={p}"));
             }
+            if let Some(h) = hidden {
+                if w.get(&format!("wireless.satmux_{net}_{r}")).is_some() {
+                    self.set(&format!(
+                        "wireless.satmux_{net}_{r}.hidden={}",
+                        if h { "1" } else { "0" }
+                    ));
+                }
+            }
         }
         if net == "shared" {
             if let Some(ssid) = &ssid {
@@ -2451,7 +3004,9 @@ impl Router<'_> {
             if pass.is_some() {
                 self.set("satmux.shared.keyed=1");
             }
-            self.commit(&["satmux"]);
+            if ssid.is_some() || pass.is_some() {
+                self.commit(&["satmux"]);
+            }
         }
         self.commit(&["wireless"]);
         self.s.spawn(&[WIFI_RELOAD]);
@@ -2501,6 +3056,7 @@ impl Router<'_> {
         let Some(up) = self.active_uplink() else {
             return err("No internet connection.");
         };
+        self.set_portal("off")?;
         self.s.spawn(&[GUARD, "direct", &up.iface]);
         self.set_reach(obj! {"state" => "direct", "since" => self.s.now(), "uplink" => up.key})?;
         Ok(())
@@ -2523,6 +3079,7 @@ impl Router<'_> {
             return err("No internet connection.");
         };
         let net = self.opt(&format!("satmux.{id}.network"), "");
+        self.set_portal("off")?;
         self.s.spawn(&[GUARD, "direct", &net]);
         self.set_reach(
             obj! {"state" => "direct", "since" => self.s.now(), "uplink" => up.key, "vpn" => id},
@@ -2676,10 +3233,12 @@ impl Router<'_> {
             }
         }
         if left {
+            self.plane_state_clear(None, Some(&ssid));
             self.place_aps(self.sta_radio().as_deref());
             self.commit(&["wireless"]);
             self.s.spawn(&[WIFI_RELOAD]);
             self.s.write(UPLINK_CACHE, "{}", 0o644)?;
+            self.sync_portal(true)?;
         }
         Ok(())
     }
@@ -2771,6 +3330,14 @@ impl Router<'_> {
             "add_list",
             &format!("dhcp.@dnsmasq[0].address=/satmux.router/{rip}"),
         ]);
+        self.s.uci(&[
+            "del_list",
+            &format!("dhcp.@dnsmasq[0].address=/portal.satmux.router/{old_ip}"),
+        ]);
+        self.s.uci(&[
+            "add_list",
+            &format!("dhcp.@dnsmasq[0].address=/portal.satmux.router/{rip}"),
+        ]);
         self.commit(&["network", "dhcp"]);
         self.s.spawn(&[
             "sh",
@@ -2793,12 +3360,12 @@ impl Router<'_> {
             .filter(|v| v.truthy())
             .cloned()
             .unwrap_or("wifi".into());
-        let (sec, network) = match uplink.as_str() {
-            Some("wifi") => ("satmux_sta", "wwan"),
-            Some("wifi2") => ("satmux_sta2", "wwan2"),
+        let uplink_str = match uplink.as_str() {
+            Some("wifi") => "wifi",
+            Some("wifi2") => "wifi2",
             _ => return err("Unknown connection."),
         };
-        let radio = if uplink.as_str() == Some("wifi2") {
+        let radio = if uplink_str == "wifi2" {
             match self.usb_radio() {
                 Some(r) => r,
                 None => return err("Connect a USB Wi-Fi adapter."),
@@ -2835,51 +3402,8 @@ impl Router<'_> {
                 .cloned()
                 .unwrap_or_else(|| "radio0".into())
         };
-        let enc = if pw.is_empty() { "none" } else { "psk2" };
-        for (k, v) in [
-            ("", "wifi-iface"),
-            ("device", &radio),
-            ("mode", "sta"),
-            ("network", network),
-            ("ssid", &ssid),
-            ("encryption", enc),
-            ("disabled", "0"),
-        ] {
-            self.set(&format!(
-                "wireless.{sec}{}={v}",
-                if k.is_empty() {
-                    String::new()
-                } else {
-                    format!(".{k}")
-                }
-            ));
-        }
-        if !pw.is_empty() {
-            self.set(&format!("wireless.{sec}.key={pw}"));
-        } else {
-            self.s.uci(&["delete", &format!("wireless.{sec}.key")]);
-        }
-        if uplink.as_str() == Some("wifi2") {
-            // the adapter's radio stays off until a network is joined on it
-            self.set(&format!("wireless.{radio}.disabled=0"));
-        } else {
-            self.place_aps(Some(&radio));
-        }
-        if !self
-            .known_networks()
-            .iter()
-            .any(|n| n.as_str() == Some(ssid.as_str()))
-        {
-            let nsec = format!("net_{}", &crypto::hex(&crypto::sha1(ssid.as_bytes()))[..10]);
-            self.set(&format!("satmux.{nsec}=network"));
-            self.set(&format!("satmux.{nsec}.ssid={ssid}"));
-            if !pw.is_empty() {
-                self.set(&format!("satmux.{nsec}.key={pw}"));
-            }
-        }
-        self.commit(&["wireless", "satmux"]);
-        self.s.write(UPLINK_CACHE, "{}", 0o644)?;
-        self.s.spawn(&[WIFI_RELOAD]);
+        self.join_uplink_cfg(uplink_str, &ssid, &pw, &radio, true)?;
+        self.sync_portal(true)?;
         Ok(())
     }
 
@@ -2993,6 +3517,12 @@ impl Router<'_> {
             ("firewall.satmux_shared_tcp.proto", "tcp"),
             ("firewall.satmux_shared_tcp.dest_port", "18082 18083"),
             ("firewall.satmux_shared_tcp.target", "ACCEPT"),
+            ("firewall.satmux_shared_portal", "rule"),
+            ("firewall.satmux_shared_portal.name", "satmux shared portal"),
+            ("firewall.satmux_shared_portal.src", "shared"),
+            ("firewall.satmux_shared_portal.proto", "tcp"),
+            ("firewall.satmux_shared_portal.dest_port", "8089"),
+            ("firewall.satmux_shared_portal.target", "ACCEPT"),
             ("satmux.shared", "lan"),
             ("satmux.shared.network", "shared"),
             ("satmux.shared.home", "0"),
@@ -3037,6 +3567,50 @@ impl Router<'_> {
         self.s
             .write(SPEED_RUN, &json::dumps(&Value::Obj(doc)), 0o644)?;
         self.s.spawn(&["python3", SPEEDTEST_PY, "speedtest"]);
+        Ok(())
+    }
+
+    fn a_install_usb_driver(&self) -> R<()> {
+        if self.usb_driver_busy() {
+            return Ok(());
+        }
+        let drv = self.usb_driver_check();
+        if !drv.supported {
+            return err(if drv.reason.is_empty() {
+                "Not supported."
+            } else {
+                &drv.reason
+            });
+        }
+        if !drv.reason.is_empty() {
+            return err(drv.reason);
+        }
+        let doc = obj! {"busy" => true, "action" => "install", "t" => self.s.now()};
+        self.s
+            .write(USB_DRIVER_RUN, &json::dumps(&Value::Obj(doc)), 0o644)?;
+        self.s.spawn(&[USB_DRIVER, "install"]);
+        Ok(())
+    }
+
+    fn a_remove_usb_driver(&self) -> R<()> {
+        if self.usb_driver_busy() {
+            return Ok(());
+        }
+        let drv = self.usb_driver_check();
+        if !drv.supported {
+            return err(if drv.reason.is_empty() {
+                "Not supported."
+            } else {
+                &drv.reason
+            });
+        }
+        if !drv.installed {
+            return err("Not installed.");
+        }
+        let doc = obj! {"busy" => true, "action" => "remove", "t" => self.s.now()};
+        self.s
+            .write(USB_DRIVER_RUN, &json::dumps(&Value::Obj(doc)), 0o644)?;
+        self.s.spawn(&[USB_DRIVER, "remove"]);
         Ok(())
     }
 

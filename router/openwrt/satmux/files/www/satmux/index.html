@@ -30,6 +30,7 @@ a.row:active,button.row:active{background:var(--fill)}
 .left>div{min-width:0}
 .name{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .sub{font-size:13px;color:var(--muted);margin-top:2px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.sub.wrap{white-space:normal}
 .value{color:var(--muted);display:flex;align-items:center;gap:6px;text-align:right;flex:none;max-width:60%}
 .value span.v{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .head{font-size:13px;color:var(--muted);margin:0 32px 8px;text-transform:uppercase;letter-spacing:.2px}
@@ -46,6 +47,9 @@ a.row:active,button.row:active{background:var(--fill)}
 .sw[aria-pressed=true]{background:var(--good)}
 .sw[aria-pressed=true]::after{left:22px}
 .sw:disabled{opacity:.5}
+.seg{display:inline-flex;background:var(--fill);border-radius:8px;padding:2px;gap:2px;flex:none}
+.seg button{border:0;background:transparent;color:var(--ink2);font:inherit;font-size:14px;font-weight:500;padding:5px 12px;border-radius:6px;cursor:pointer;line-height:1.1}
+.seg button[aria-pressed=true]{background:var(--card);color:var(--ink);font-weight:600;box-shadow:0 1px 3px rgba(0,0,0,.14)}
 .pill{height:30px;padding:0 14px;border-radius:15px;border:0;background:var(--accent);color:#fff;font:inherit;font-size:15px;font-weight:600;cursor:pointer;flex:none}
 .primary,.second{display:block;width:calc(100% - 32px);margin:8px 16px 0;height:50px;border-radius:12px;border:0;font:inherit;font-size:17px;font-weight:600;cursor:pointer}
 .primary{background:var(--accent);color:#fff}
@@ -62,7 +66,8 @@ textarea{width:100%;min-height:96px;border:0;background:transparent;color:var(--
 .banner{background:var(--warnbg);border-radius:12px;margin:0 16px 20px;padding:14px 16px}
 .banner b{font-size:17px;font-weight:600}
 .banner p{font-size:15px;line-height:20px;color:var(--ink2);margin:4px 0 12px}
-.banner .second{width:100%;margin:0;height:44px;border-radius:10px}
+.banner .actions{display:flex;gap:8px}
+.banner .primary,.banner .second{flex:1;width:auto;margin:0;height:44px;border-radius:10px;display:flex;align-items:center;justify-content:center;text-decoration:none}
 .banner.air{display:flex;align-items:center;gap:10px;font-size:15px}
 .banner.air svg{width:22px;height:22px;flex:none}
 .banner.air b{font-size:15px}

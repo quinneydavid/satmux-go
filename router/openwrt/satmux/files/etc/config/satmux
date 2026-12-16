@@ -21,10 +21,13 @@ config satmux 'main'
 	option vpn '1'
 	# 0: the router's own Wi-Fi networks are off (Ethernet only)
 	option wifi '1'
+	# normal | short (5 GHz only at lower transmit power)
+	option wifi_range 'normal'
 	# 1: Airplane Mode, set by the side switch (airplane.sh): our Wi-Fi networks off
 	option airplane '0'
 	option use_phone '1'
 	option join_known '1'
+	option join_plane '1'
 	option auto_update '1'
 	# 0: no home connection on this router (no second network)
 	option home_exit '1'

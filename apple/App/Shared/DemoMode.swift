@@ -158,7 +158,7 @@ enum DemoMode {
         let now = Date().timeIntervalSince1970
         let minutes = 0..<60
         let json: [String: Any] = [
-            "minutes": 60, "server": "satmux 0.9.3", "uptime": 1_036_800, "now": now,
+            "minutes": 60, "server": "satmux 0.9.4", "uptime": 1_036_800, "now": now,
             "window": ["wire_up": 52_000_000, "wire_down": 244_000_000, "payload_up": 70_000_000,
                        "payload_down": 342_000_000, "dwire_up": 52_000_000, "dwire_down": 244_000_000,
                        "rtt_saved": 1_284, "tun_packets_up": 12_880, "tun_packets_down": 18_402, "drops": 3,

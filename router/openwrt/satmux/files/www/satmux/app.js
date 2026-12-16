@@ -30,6 +30,7 @@ let scanFor = '';      // the uplink they are for (wifi, wifi2)
 let draft = {};        // form values being edited, per route
 let errors = {};
 let busy = false;
+let landed = false;    // initial auto-land on #wifi when no uplink is up
 
 // ---------- helpers ----------
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'}[c]));
@@ -150,25 +151,46 @@ const C = () => getComputedStyle(document.documentElement);
 function colors() { const c = C(); return {good: c.getPropertyValue('--good').trim(), warn: c.getPropertyValue('--warn').trim(), muted: c.getPropertyValue('--muted').trim(), accent: c.getPropertyValue('--accent').trim()}; }
 
 function uplinkName(u) { return u.id === 'wifi2' ? 'USB Wi-Fi' : {wifi: 'Wi-Fi', phone: u.name || 'Phone', ethernet: 'Ethernet'}[u.kind]; }
+function wifiLabel(u) {
+	if (!u || !u.ssid) return '';
+	if (!u.airline || u.airline.toLowerCase() === u.ssid.toLowerCase()) return u.ssid;
+	return `${u.airline} · ${u.ssid}`;
+}
 
 function uplinkRow(u) {
 	const k = colors();
 	const icon = {wifi: I.wifi, phone: I.phone, ethernet: I.eth}[u.kind];
 	const on = u.state === 'online';
 	const bg = on ? (u.kind === 'phone' ? k.good : k.accent) : (u.kind === 'phone' && u.state === 'standby' ? k.good : '#8e8e93');
-	let sub = '', right = '';
+	let sub = '', sub2 = '', right = '';
 	if (u.kind === 'wifi') {
-		sub = u.ssid ? [u.ssid, {online: u.latency_ms ? ms(u.latency_ms) : '', down: 'Out of range'}[u.state]].filter(Boolean).join(' · ') : 'Not joined';
+		const label = wifiLabel(u);
+		if (u.needs_driver) sub = 'Needs driver';
+		else if (u.state === 'intranet') { sub = label; sub2 = 'No Internet on This Plane'; }
+		else if (u.ssid) {
+			const detail = u.satellite_gap ? 'Waiting for Signal'
+				: {online: !u.airline && u.latency_ms ? ms(u.latency_ms) : '', portal: 'Sign In Required', down: 'Out of range'}[u.state];
+			sub = [label, detail].filter(Boolean).join(' · ');
+			if (on && u.airline) sub2 = [u.latency_ms ? ms(u.latency_ms) : '', u.remembered ? 'Remembered' : ''].filter(Boolean).join(' · ');
+			else if (on && u.remembered) sub2 = 'Signed in · Remembered';
+		} else sub = 'Not joined';
 	} else if (u.kind === 'phone') {
 		sub = !u.plugged ? 'Not plugged in' : u.state === 'standby' ? 'USB · standby' : `USB${u.carrier ? ' · ' + u.carrier : ''}${u.latency_ms ? ' · ' + ms(u.latency_ms) : ''} · ${bytes(u.today)} today`;
 	} else sub = 'WAN port';
-	if (u.state === 'portal') right = `<button class="pill" type="button" data-act="login" data-id="${u.id}">Log In</button>`;
-	else if (u.state === 'login') right = `<span class="value"><span class="dot" style="background:${k.warn}"></span>Logging In</span>`;
+	if (u.needs_driver) right = `<span class="value">${I.chev}</span>`;
+	else if (u.state === 'intranet') right = `<span class="value">${I.chev}</span>`;
+	else if (u.state === 'portal') right = `<button class="pill" type="button" data-act="portal_open" data-id="${u.id}">Sign In</button>`;
+	else if (u.state === 'login') right = `<span class="value"><span class="dot" style="background:${k.warn}"></span>Signing In</span>`;
 	else if (on) right = `<span class="value"><span class="dot" style="background:${k.good}"></span>Online${u.kind === 'wifi' ? I.chev : ''}</span>`;
 	else if (u.state === 'standby') right = '<span class="value">Ready</span>';
-	else right = `<span class="value">${u.kind === 'phone' && !u.plugged ? '—' : 'Not Connected'}${u.kind === 'wifi' ? I.chev : ''}</span>`;
-	const inner = `<div class="left">${ico(icon, bg)}<div><div class="name">${uplinkName(u)}</div><div class="sub">${esc(sub)}</div></div></div>${right}`;
-	return u.kind === 'wifi' && u.state !== 'portal' ? `<a class="row" href="#${u.id}">${inner}</a>` : `<div class="row">${inner}</div>`;
+	else right = `<span class="value">${u.satellite_gap ? 'Waiting' : u.kind === 'phone' && !u.plugged ? '—' : 'Not Connected'}${u.kind === 'wifi' ? I.chev : ''}</span>`;
+	const inner = `<div class="left">${ico(icon, bg)}<div><div class="name">${uplinkName(u)}</div><div class="sub${u.airline ? ' wrap' : ''}">${esc(sub)}</div>${sub2 ? `<div class="sub">${esc(sub2)}</div>` : ''}</div></div>${right}`;
+	if (u.kind === 'wifi' && u.state === 'portal') {
+		const multi = (S.uplinks || []).filter(x => x.state === 'portal').length > 1;
+		const fallback = multi ? `Open ${uplinkName(u)} in Browser` : 'Open in Browser';
+		return `<div class="row">${inner}</div><button class="row textbtn" type="button" data-act="login" data-id="${u.id}">${esc(fallback)}</button>`;
+	}
+	return u.kind === 'wifi' ? `<a class="row" href="#${u.id}">${inner}</a>` : `<div class="row">${inner}</div>`;
 }
 
 // Satmux Can't Connect: the uplink reaches the internet, no relay does. Every device on the main
@@ -187,28 +209,36 @@ function screenBlocked() {
 function screenHome() {
 	if (S.reach === 'blocked') return screenBlocked();
 	const k = colors();
-	const up = S.uplinks.find(u => u.state === 'online');
+	const ups = S.uplinks.filter(u => u.state === 'online');
+	const up = ups[0];
+	const portals = S.uplinks.filter(u => u.state === 'portal' || u.state === 'login');
+	const gaps = S.uplinks.filter(u => u.satellite_gap);
+	const intranets = S.uplinks.filter(u => u.state === 'intranet');
 	const login = S.login;
 	let title, detail, color, ok = true;
 	if (S.mode === 'off') { title = 'Off'; detail = 'Not Connected'; color = k.muted; ok = false; }
 	else if (S.reach === 'direct' && S.reach_vpn) { title = 'Connected'; detail = S.reach_vpn; color = k.good; }
 	else if (S.reach === 'direct') { title = 'Not Protected'; detail = 'Without Satmux'; color = k.warn; ok = false; }
-	else if (up) { title = 'Connected'; detail = uplinkName(up); color = k.good; }
-	else if (S.uplinks.some(u => u.state === 'portal' || u.state === 'login')) { const p = S.uplinks.find(u => u.state === 'portal' || u.state === 'login'); title = 'Login Required'; detail = p.ssid; color = k.warn; ok = false; }
+	else if (up) { title = 'Connected'; detail = ups.map(u => u.airline ? wifiLabel(u) : uplinkName(u)).join(' · '); color = k.good; }
+	else if (portals.length) { const p = portals[0]; title = 'Sign In Required'; detail = portals.length > 1 ? portals.map(uplinkName).join(' · ') : (p.airline ? wifiLabel(p) : [uplinkName(p), p.ssid].filter(Boolean).join(' · ')); color = k.warn; ok = false; }
+	else if (gaps.length) { const gp = gaps[0]; title = 'Waiting for Signal'; detail = wifiLabel(gp) || uplinkName(gp); color = k.warn; ok = false; }
+	else if (intranets.length) { const ip = intranets[0]; title = 'No Internet on This Plane'; detail = wifiLabel(ip) || uplinkName(ip); color = k.muted; ok = false; }
 	else { title = 'No Internet Connection'; detail = 'Join Wi-Fi or connect a phone'; color = k.warn; ok = false; }
 	const devs = S.devices.filter(d => d.online);
 	const now = devs.reduce((a, d) => a + d.rx_rate + d.tx_rate, 0);
 	let h = '<h1>Satmux Router</h1>';
 	if (S.airplane) h += `<div class="banner air" role="status">${I.plane}<span><b>Airplane Mode.</b> Wi-Fi is off.</span></div>`;
 	if (login) {
-		const u = S.uplinks.find(x => x.id === login.uplink) || {};
-		h += `<div class="banner" role="status"><b>Log In to ${esc(u.ssid || 'Wi-Fi')}</b><p>Open any website to log in. Ends in ${Math.max(1, Math.ceil(login.seconds / 60))} min.</p><button class="second" type="button" data-act="login_stop">Done</button></div>`;
+		const u = S.uplinks.find(x => x.id === login.uplink) || {id: login.uplink, kind: 'wifi'};
+		const openBtn = window.satmuxDemo ? '' : '<a class="primary" href="http://captive.apple.com/hotspot-detect.html">Sign In</a>';
+		const uLbl = wifiLabel(u);
+		h += `<div class="banner" role="status"><b>Sign In on ${esc(uplinkName(u))}</b><p>${uLbl ? esc(uLbl) + ' · ' : ''}Ends in ${Math.max(1, Math.ceil(login.seconds / 60))} min.</p><div class="actions">${openBtn}<button class="second" type="button" data-act="login_stop">Done</button></div></div>`;
 	}
 	h += `<div class="card status">${I.shield(color, ok)}<div class="t">${esc(title)}</div><div class="d">${esc(detail)}</div></div>`;
 	const lat = S.latency;
 	const g = S.diag;
 	if (lat && lat.now_ms != null && S.mode !== 'off' && up) {
-		h += `<div class="head">Latency</div><a class="card latency" href="#stats" aria-label="Latency ${ms(lat.now_ms)}, open Statistics"><div class="lat-top"><b class="tab">${ms(lat.now_ms)}</b><span class="sub">${lat.typical_ms ? `Usually ${lat.typical_ms[0]}–${lat.typical_ms[1]} ms` : ''}</span>${I.chev}</div>${latencyChart(lat.series, 120)}<div class="lat-stats"><div><span class="sub">Quality</span><b style="color:${quality(g) === 'Good' ? 'inherit' : k.warn}">${quality(g)}</b></div><div><span class="sub">Time Saved Today</span><b class="tab">${saved(lat)}</b></div></div></a><div class="gap"></div>`;
+		h += `<div class="head">Latency</div><a class="card latency" href="#stats" aria-label="Latency ${ms(lat.now_ms)}, open Details"><div class="lat-top"><b class="tab">${ms(lat.now_ms)}</b><span class="sub">${lat.typical_ms ? `Usually ${lat.typical_ms[0]}–${lat.typical_ms[1]} ms` : ''}</span>${I.chev}</div>${latencyChart(lat.series, 120)}<div class="lat-stats"><div><span class="sub">Quality</span><b style="color:${quality(g) === 'Good' ? 'inherit' : k.warn}">${quality(g)}</b></div><div><span class="sub">Time Saved Today</span><b class="tab">${saved(lat)}</b></div></div></a><div class="gap"></div>`;
 	}
 	if (S.reach === 'direct') h += '<div class="group"><button class="row textbtn" type="button" data-act="try_again">Try Again</button></div><div class="gap"></div>';
 	h += '<div class="head">Internet</div><div class="group">' + S.uplinks.map(uplinkRow).join('') + '</div>';
@@ -225,7 +255,7 @@ function screenHome() {
 		if (n.shared.available) h += linkRow(n.shared.ssid, '#second', n.shared.enabled ? plural(devs.filter(d => d.network === 'shared').length, 'device') : 'Off');
 	}
 	h += '</div><div class="gap"></div>';
-	h += '<div class="group">' + linkRow('Settings', '#prefs') + linkRow('Statistics', '#stats') + linkRow('Diagnostics', '#diag') + '</div><div class="gap"></div>';
+	h += '<div class="group">' + linkRow('Settings', '#prefs') + linkRow('Details', '#stats') + linkRow('Diagnostics', '#diag') + '</div><div class="gap"></div>';
 	h += `<div class="group"><button class="row textbtn" type="button" data-act="power">${S.mode === 'off' ? 'Turn On Satmux' : 'Turn Off Satmux'}</button></div>`;
 	return h;
 }
@@ -331,7 +361,18 @@ function screenKnownNet(ssid) {
 function screenWifi(id) {
 	const w = S.uplinks.find(u => u.id === id) || {};
 	let h = back('#', 'Satmux Router') + `<h1>${id === 'wifi2' ? 'USB Wi-Fi' : 'Wi-Fi'}</h1>`;
-	if (w.ssid) h += `<div class="group"><a class="row" href="#known/${encodeURIComponent(w.ssid)}"><div class="left"><span style="color:var(--accent)">${I.check}</span><span class="name">${esc(w.ssid)}</span></div><span class="value">${w.secure ? I.lock : ''}<span class="ico" style="width:20px;height:20px;color:var(--ink2)">${I.wifi}</span></span></a></div><div class="gap"></div>`;
+	if (id === 'wifi2' && w.needs_driver) {
+		const linked = S.usb_driver && S.usb_driver.supported;
+		h += '<div class="group">' + (linked
+			? `<a class="row" href="#usb-driver"><span class="name">Needs the USB Wi-Fi driver.</span><span class="value">${I.chev}</span></a>`
+			: '<div class="row"><span class="name">Needs the USB Wi-Fi driver.</span></div>') + '</div>';
+		return h;
+	}
+	if (w.ssid) {
+		const wsub = w.state === 'intranet' || w.plane_kind === 'intranet-only' ? 'No Internet on This Plane'
+			: w.satellite_gap ? 'Waiting for Signal' : '';
+		h += `<div class="group"><a class="row" href="#known/${encodeURIComponent(w.ssid)}"><div class="left"><span style="color:var(--accent)">${I.check}</span><div><div class="name">${esc(wifiLabel(w))}</div>${wsub ? `<div class="sub">${esc(wsub)}</div>` : ''}</div></div><span class="value">${w.secure ? I.lock : ''}<span class="ico" style="width:20px;height:20px;color:var(--ink2)">${I.wifi}</span></span></a></div><div class="gap"></div>`;
+	}
 	if (draft.join) {
 		const j = draft.join;
 		h += `<div class="head">Join “${esc(j.ssid)}”</div><div class="group">${field('Password', 'join_pass', j.pass || '', {type: 'password'})}</div>${errLine(['join_pass'])}`;
@@ -340,7 +381,7 @@ function screenWifi(id) {
 	h += '<div class="head">Networks</div><div class="group">';
 	if (!scan) h += '<div class="wait"><span class="spin" aria-hidden="true"></span>Looking for networks…</div>';
 	else if (!scan.length) h += '<div class="empty">No networks found</div>';
-	else h += scan.filter(n => n.ssid !== w.ssid).map(n => `<button class="row" type="button" data-act="join" data-ssid="${esc(n.ssid)}" data-secure="${n.secure ? 1 : 0}"><span class="name">${esc(n.ssid)}</span><span class="value">${n.secure ? I.lock : ''}<span class="ico" style="width:20px;height:20px;color:var(--ink2);opacity:${0.35 + n.signal * 0.65}">${I.wifi}</span></span></button>`).join('');
+	else h += scan.filter(n => n.ssid !== w.ssid).map(n => `<button class="row" type="button" data-act="join" data-ssid="${esc(n.ssid)}" data-secure="${n.secure ? 1 : 0}"><div class="left"><div><div class="name">${esc(wifiLabel(n))}</div>${n.plane_kind === 'intranet-only' ? '<div class="sub">No Internet on This Plane</div>' : ''}</div></div><span class="value">${n.secure ? I.lock : ''}<span class="ico" style="width:20px;height:20px;color:var(--ink2);opacity:${0.35 + n.signal * 0.65}">${I.wifi}</span></span></button>`).join('');
 	h += '</div><div class="gap"></div>';
 	if (id === 'wifi2') return h;
 	h += `<div class="group">${toggleRow('Join Known Networks', 'join_known', S.settings.join_known)}${linkRow('Known Networks', '#known', String(S.known_networks.length))}</div><div class="gap"></div>`;
@@ -350,12 +391,33 @@ function screenWifi(id) {
 
 function screenSettings() {
 	const n = S.networks;
+	const wr = S.settings.wifi_range === 'short' ? 'short' : 'normal';
+	const rangeRow = `<div class="row"><span>Wi-Fi Range</span><div class="seg" role="group" aria-label="Wi-Fi Range"><button type="button" data-act="wifi_range" data-range="normal" aria-pressed="${wr === 'normal' ? 'true' : 'false'}">Normal</button><button type="button" data-act="wifi_range" data-range="short" aria-pressed="${wr === 'short' ? 'true' : 'false'}">Short</button></div></div>`;
 	let h = back('#', 'Satmux Router') + '<h1>Settings</h1>';
-	h += `<div class="head">Wi-Fi</div><div class="group">${toggleRow('Wi-Fi', 'wifi', wifiOn(), S.airplane ? 'disabled' : '')}${wifiOn() ? linkRow('Name', '#edit-home', n.home.ssid) + linkRow('Password', '#edit-home') : ''}</div>${wifiOn() ? '<div class="gap"></div>' : '<div class="foot">Connect devices with Ethernet.</div>'}`;
+	h += `<div class="head">Wi-Fi</div><div class="group">${toggleRow('Wi-Fi', 'wifi', wifiOn(), S.airplane ? 'disabled' : '')}${wifiOn() ? linkRow('Name', '#edit-home', n.home.ssid) + linkRow('Password', '#edit-home') + rangeRow : ''}</div>${wifiOn() ? '<div class="gap"></div>' : '<div class="foot">Connect devices with Ethernet.</div>'}`;
 	if (n.shared.available && wifiOn()) h += `<div class="group">${linkRow('Second Network', '#second', n.shared.enabled ? 'On' : 'Off')}</div><div class="gap"></div>`;
-	h += `<div class="head">Router</div><div class="group">${linkRow('Network', '#lan', S.lan.router_ip)}${linkRow('Router Password', '#password')}${toggleRow('Phone Backup', 'use_phone', S.settings.use_phone)}${valueRow('Side Switch', 'Wi-Fi')}</div><div class="gap"></div>`;  // gitleaks:allow
-	h += `<div class="head">Software</div><div class="group"><div class="row"><div><div>Satmux ${esc(S.settings.version)}</div><div class="sub">${S.settings.update_checked ? 'Checked ' + since(S.settings.update_checked) : ''}</div></div>${S.settings.update_available ? `<button class="pill" type="button" data-act="update">Update to ${esc(S.settings.update_available)}</button>` : '<span class="value">Up to Date</span>'}</div>${toggleRow('Automatic Updates', 'auto_update', S.settings.auto_update)}</div><div class="gap"></div>`;
+	const signinsCount = (S.saved_signins || []).length;
+	h += `<div class="head">Router</div><div class="group">${linkRow('Network', '#lan', S.lan.router_ip)}${linkRow('Router Password', '#password')}${linkRow('Sign-Ins', '#signins', signinsCount ? String(signinsCount) : '')}${toggleRow('Join Plane Wi-Fi Automatically', 'join_plane', S.settings.join_plane !== false)}${toggleRow('Phone Backup', 'use_phone', S.settings.use_phone)}${valueRow('Side Switch', 'Wi-Fi')}</div><div class="gap"></div>`;  // gitleaks:allow
+	const drv = S.usb_driver;
+	const drvRow = drv && drv.supported ? linkRow('USB Wi-Fi Driver', '#usb-driver', drv.busy ? (drv.installed ? 'Removing…' : 'Installing…') : drv.installed ? 'Installed' : 'Not Installed') : '';
+	h += `<div class="head">Software</div><div class="group"><div class="row"><div><div>Satmux ${esc(S.settings.version)}</div><div class="sub">${S.settings.update_checked ? 'Checked ' + since(S.settings.update_checked) : ''}</div></div>${S.settings.update_available ? `<button class="pill" type="button" data-act="update">Update to ${esc(S.settings.update_available)}</button>` : '<span class="value">Up to Date</span>'}</div>${toggleRow('Automatic Updates', 'auto_update', S.settings.auto_update)}${drvRow}</div><div class="gap"></div>`;
 	h += '<div class="group"><button class="row textbtn" type="button" data-act="restart">Restart Router</button><button class="row textbtn danger" type="button" data-act="erase">Erase Router</button></div>';
+	return h;
+}
+
+function screenUsbDriver() {
+	const d = S.usb_driver || {};
+	let h = back('#prefs', 'Settings') + '<h1>USB Wi-Fi Driver</h1>';
+	if (!d.supported) return h + '<div class="card empty">Not Supported</div>';
+	const status = d.busy ? (d.installed ? 'Removing…' : 'Installing…') : d.installed ? 'Installed' : 'Not Installed';
+	h += `<div class="group">${valueRow('Status', status)}</div><div class="gap"></div>`;
+	if (d.busy) {
+		h += `<div class="card wait"><span class="spin" aria-hidden="true"></span><span>${status}</span></div>`;
+	} else if (d.installed) {
+		h += '<div class="group"><button class="row textbtn danger" type="button" data-act="remove_usb_driver">Remove</button></div>';
+	} else {
+		h += '<button class="primary" type="button" data-act="install_usb_driver">Install</button>';
+	}
 	return h;
 }
 
@@ -381,13 +443,26 @@ function screenSecondExit() {
 	return h;
 }
 
+function iphonePreset(first) {
+	let name = String(first || '').trim();
+	if (!name) return '';
+	const suffix = '’s iPhone', enc = new TextEncoder(), max = 27 - enc.encode(suffix).length;
+	while (name && enc.encode(name).length > max) name = name.slice(0, -1).trimEnd();
+	return name ? name + suffix : '';
+}
+
 function screenEditNet(which) {
 	const n = S.networks[which];
-	const f = draft['net:' + which] || (draft['net:' + which] = {ssid: n.ssid, pass: ''});
+	const f = draft['net:' + which] || (draft['net:' + which] = {ssid: n.ssid, pass: '', first_name: ''});
+	const presets = (S.name_presets && S.name_presets.length) ? S.name_presets : ['Pixel 9', 'Galaxy S24', 'AndroidAP_4821'];
+	const iphone = iphonePreset(f.first_name);
+	const presetRow = (p, id = '') => `<button class="row" type="button"${id ? ` id="${id}"` : ''} data-act="net_preset" data-net="${which}" data-ssid="${esc(p)}"><span class="name">${esc(p)}</span>${f.ssid === p ? `<span style="color:var(--accent)">${I.check}</span>` : ''}</button>`;
 	let h = which === 'home' ? back('#prefs', 'Settings') : back('#second', 'Second Network');
 	h += `<h1>${esc(n.ssid)}</h1>`;
 	h += `<div class="group">${field('Name', 'ssid', f.ssid)}${field('Password', 'pass', f.pass, {type: 'password', placeholder: 'Unchanged'})}</div>${errLine(['ssid', 'pass'])}`;
 	h += '<div class="foot">Devices will need to rejoin.</div>';
+	h += `<div class="head">Suggestions</div><div class="group" id="net-presets">${presets.map(p => presetRow(p)).join('')}${field('First Name', 'first_name', f.first_name || '', {placeholder: 'Optional'})}${iphone ? presetRow(iphone, 'iphone-preset') : ''}</div><div class="gap"></div>`;
+	h += `<div class="group">${toggleRow('Hide Network Name', 'net_hidden', !!n.hidden, `data-net="${which}"`)}</div><div class="gap"></div>`;
 	h += `<button class="primary" type="button" data-act="net_save" data-net="${which}">Save</button>`;
 	return h;
 }
@@ -416,7 +491,7 @@ function screenPassword() {
 
 function screenStats() {
 	const s = S.stats;
-	let h = back('#', 'Satmux Router') + '<h1>Statistics</h1>';
+	let h = back('#', 'Satmux Router') + '<h1>Details</h1>';
 	h += `<div class="head">Today</div><div class="card big"><div><b>${bytes(s.today_rx)}</b><span>Downloaded</span></div><div><b>${bytes(s.today_tx)}</b><span>Uploaded</span></div></div><div class="gap"></div>`;
 	const lat = S.latency;
 	if (lat) {
@@ -430,12 +505,21 @@ function screenStats() {
 	return h;
 }
 
+function screenSignins() {
+	const list = S.saved_signins || [];
+	let h = back('#prefs', 'Settings') + '<h1>Sign-Ins</h1><div class="group">';
+	h += list.length
+		? list.map(s => `<div class="row"><div class="left"><div><div class="name">${esc(s.ssid)}</div><div class="sub">Remembered</div></div></div><button class="textbtn danger" type="button" data-act="forget_signin" data-ssid="${esc(s.ssid)}">Forget</button></div>`).join('')
+		: '<div class="empty">No Remembered Sign-Ins</div>';
+	return h + '</div>';
+}
+
 function screenDiag() {
 	const g = S.diag;
 	let h = back('#', 'Satmux Router') + '<h1>Diagnostics</h1>';
 	h += `<div class="head">Connection</div><div class="group">${valueRow('Server', g.relay || '—')}${valueRow('Quality', quality(g))}${valueRow('Links', `${g.carriers} of ${g.wanted}`)}${valueRow('Fast Opens Today', (S.stats.opens || 0).toLocaleString())}${valueRow('Round Trip', g.rtt_ms ? `Usually ${g.rtt_ms[0]}–${g.rtt_ms[1]} ms` : '—')}</div><div class="gap"></div>`;
 	h += `<div class="head">Router</div><div class="group">${valueRow('Model', g.model)}${valueRow('Serial Number', g.serial)}${valueRow('Firmware', g.firmware)}${valueRow('Uptime', g.uptime)}${valueRow('Memory Free', g.mem_free)}</div><div class="gap"></div>`;
-	if (!window.satmuxDemo) h += '<div class="group"><a class="row textbtn" href="/cgi-bin/satmux-api/diagnostics.txt" download>Download Diagnostics</a></div>';
+	if (!window.satmuxDemo) h += '<div class="group"><a class="row textbtn" href="/cgi-bin/satmux-api/diagnostics.txt" download>Download Diagnostics</a><a class="row textbtn" href="/cgi-bin/satmux-api/signin-trace.json" download>Download Sign-In Trace</a></div>';
 	return h;
 }
 
@@ -488,10 +572,12 @@ function render() {
 	else if (r === 'devices') html = screenDevices();
 	else if (r === 'speed') html = screenSpeed();
 	else if (r.startsWith('device-')) html = screenDevice(macFrom(r.slice(7)));
-	else if (r === 'wifi' || r === 'wifi2') { if (scanFor !== r) { scan = null; scanFor = r; } html = screenWifi(r); if (!scan) loadScan(); }
+	else if (r === 'wifi' || r === 'wifi2') { const w = S.uplinks.find(u => u.id === r) || {}; if (scanFor !== r) { scan = null; scanFor = r; } html = screenWifi(r); if (!scan && !w.needs_driver) loadScan(); }
 	else if (r === 'known') html = screenKnown();
 	else if (r.startsWith('known/')) html = screenKnownNet(decodeURIComponent(r.slice(6)));
 	else if (r === 'prefs') html = screenSettings();
+	else if (r === 'signins') html = screenSignins();
+	else if (r === 'usb-driver') html = screenUsbDriver();
 	else if (r === 'second') html = screenSecond();
 	else if (r === 'second-exit') html = screenSecondExit();
 	else if (r.startsWith('edit-')) html = screenEditNet(r.slice(5) === 'shared' ? 'shared' : 'home');
@@ -507,8 +593,18 @@ function render() {
 	if (window.satmuxDemo && window.satmuxDemo.renderBar) window.satmuxDemo.renderBar();
 }
 
+function maybeAutoLand() {
+	if (landed || !S || S.signin || (S.setup && S.setup.step < 4)) return;
+	landed = true;
+	if (route() !== '' && route() !== '/') return;
+	if (S.mode === 'off' || S.reach === 'blocked' || S.reach === 'direct' || S.login) return;
+	const active = (S.uplinks || []).some(u => u.state === 'online' || u.state === 'portal' || u.state === 'login' || u.state === 'standby' || u.state === 'intranet' || u.satellite_gap);
+	if (!active) location.hash = '#wifi';
+}
+
 async function refresh() {
 	try { S = await API.get('state'); } catch (e) { $('#app').innerHTML = `<h1>Satmux Router</h1><div class="card empty">Can’t connect to the router.</div>`; return; }
+	maybeAutoLand();
 	const editing = document.activeElement && document.activeElement.dataset && document.activeElement.dataset.field;
 	if (!editing) render();
 }
@@ -548,7 +644,36 @@ document.addEventListener('input', e => {
 	if (S && S.setup && S.setup.step === 1) draft.setup[k] = v;
 	else if (S && S.setup && S.setup.step === 2 && k === 'paste') draft.paste = v;
 	else if (r.startsWith('device-')) { draft['dev:' + macFrom(r.slice(7))][k] = v; const b = $('[data-act="device_save"]'); if (b) b.disabled = false; }
-	else if (r.startsWith('edit-')) draft['net:' + (r.slice(5) === 'shared' ? 'shared' : 'home')][k] = v;
+	else if (r.startsWith('edit-')) {
+		const w = r.slice(5) === 'shared' ? 'shared' : 'home';
+		const f = draft['net:' + w];
+		f[k] = v;
+		if (k === 'first_name') {
+			const box = $('#net-presets');
+			if (box) {
+				const p = iphonePreset(v);
+				let row = $('#iphone-preset');
+				if (p) {
+					if (!row) {
+						row = document.createElement('button');
+						row.className = 'row';
+						row.type = 'button';
+						row.id = 'iphone-preset';
+						row.dataset.act = 'net_preset';
+						row.dataset.net = w;
+						box.appendChild(row);
+					}
+					row.dataset.ssid = p;
+					row.innerHTML = `<span class="name">${esc(p)}</span>${f.ssid === p ? `<span style="color:var(--accent)">${I.check}</span>` : ''}`;
+				} else if (row) row.remove();
+			}
+		} else if (k === 'ssid') {
+			document.querySelectorAll('[data-act="net_preset"]').forEach(btn => {
+				const p = btn.dataset.ssid;
+				btn.innerHTML = `<span class="name">${esc(p)}</span>${v === p ? `<span style="color:var(--accent)">${I.check}</span>` : ''}`;
+			});
+		}
+	}
 	else if (r === 'lan') draft.lan[k] = v;  // gitleaks:allow
 	else if (r === 'password') draft.pw[k] = v;
 	else if ((r === 'wifi' || r === 'wifi2') && draft.join) draft.join.pass = v;
@@ -574,11 +699,43 @@ document.addEventListener('click', async e => {
 	case 'use_vpn': await act('use_vpn', {id: el.dataset.id}); break;
 	case 'exit': if (el.dataset.id !== S.networks.shared.exit && await act('shared_exit', {exit: el.dataset.id})) location.hash = '#second'; break;
 	case 'power': await act('mode', {mode: S.mode === 'off' ? 'satmux' : 'off'}); break;
-	case 'login': await act('login', {uplink: el.dataset.id}); break;
+	case 'portal_open': {
+		const up = el.dataset.id;
+		const res = await act('portal_start', {uplink: up});
+		if (!res) break;
+		if (res.online) { toast('Signed in'); break; }
+		if (res.error) { toast(res.error); break; }
+		if (res.demo_portal && window.satmuxDemo && window.satmuxDemo.openPortal) {
+			window.satmuxDemo.openPortal(up);
+			break;
+		}
+		if (res.url) location.href = res.url;
+		break;
+	}
+	case 'forget_signin': if (await ask(`Forget sign-in for “${el.dataset.ssid}”?`, 'Forget', true)) await act('forget_signin', {ssid: el.dataset.ssid}, 'Forgotten'); break;
+	case 'login': if (await act('login', {uplink: el.dataset.id}) && !window.satmuxDemo) location.href = 'http://captive.apple.com/hotspot-detect.html'; break;
 	case 'login_stop': await act('login_stop'); break;
 	case 'speedtest': await act('speedtest'); speedPoll(); break;
-	case 'use_phone': case 'join_known': case 'auto_update':
+	case 'use_phone': case 'join_known': case 'join_plane': case 'auto_update':
 		await act('settings', {[a]: !S.settings[a]}); break;
+	case 'wifi_range': {
+		const cur = S.settings.wifi_range === 'short' ? 'short' : 'normal';
+		if (el.dataset.range !== cur) await act('settings', {wifi_range: el.dataset.range});
+		break;
+	}
+	case 'net_hidden': {
+		const w = el.dataset.net, n = S.networks[w];
+		await act('network', {net: w, hidden: !n.hidden});
+		break;
+	}
+	case 'net_preset': {
+		const w = el.dataset.net;
+		const f = draft['net:' + w] || (draft['net:' + w] = {ssid: S.networks[w].ssid, pass: '', first_name: ''});
+		f.ssid = el.dataset.ssid;
+		delete errors.ssid;
+		render();
+		break;
+	}
 	case 'wifi':
 		if (wifiOn()) await act('wifi', {enabled: false}, 'Wi-Fi off');
 		else if (await ask('Turn on Wi-Fi? Some airlines don’t allow personal hotspots.', 'Turn On')) await act('wifi', {enabled: true}, 'Wi-Fi on');
@@ -655,6 +812,8 @@ document.addEventListener('click', async e => {
 	case 'restart': if (await ask('Restart router? Devices will be offline for about a minute.', 'Restart')) await act('restart', {}, 'Restarting…'); break;
 	case 'erase': if (await ask('Erase router? All settings will be removed.', 'Erase Router', true)) { draft = {}; await act('erase', {}, 'Erased'); location.hash = '#'; } break;
 	case 'update': await act('update', {}, 'Updating…'); break;
+	case 'install_usb_driver': if (await ask('Install USB Wi-Fi driver? The router restarts. Unplug the adapter first.', 'Install')) await act('install_usb_driver', {}, 'Installing…'); break;
+	case 'remove_usb_driver': if (await ask('Remove USB Wi-Fi driver? The router restarts.', 'Remove', true)) await act('remove_usb_driver', {}, 'Removing…'); break;
 	case 'join': draft.join = {ssid: el.dataset.ssid, secure: el.dataset.secure === '1', pass: ''}; if (!draft.join.secure) { const j = draft.join; draft.join = null; await act('join', {ssid: j.ssid, uplink: route()}, `Joining ${j.ssid}…`); location.hash = '#'; } else { render(); const i = $('[data-field="join_pass"]'); if (i) i.focus(); } break;
 	case 'join_go': { const j = draft.join; checkPass('join_pass', j.pass); if (errors.join_pass) { render(); break; } if (await act('join', {ssid: j.ssid, pass: j.pass, uplink: route()}, `Joining ${j.ssid}…`)) { draft.join = null; location.hash = '#'; } break; }
 	case 'join_cancel': draft.join = null; render(); break;

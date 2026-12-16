@@ -1,5 +1,5 @@
 #!/bin/sh
 # The router page API: the Rust one when its package is installed (satmux-routerapi), else routerapi.py.
-#   routerapi [serve|sample|speedtest]   no argument: the CGI
+#   routerapi [serve|sample|portal|airplane|speedtest]   no argument: the CGI
 [ -x /usr/bin/satmux-routerapi ] && exec /usr/bin/satmux-routerapi "$@"
 exec /usr/bin/python3 /usr/share/satmux/routerapi.py "$@"
